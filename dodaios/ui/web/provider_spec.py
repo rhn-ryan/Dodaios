@@ -552,6 +552,21 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         recommended=True,
     ),
     ProviderSpec(
+        id="chatgpt-web",
+        label="ChatGPT (web backend)",
+        tier="brain",
+        auth_mode="none",
+        secret_keys=(),
+        dashboard_url="https://chatgpt.com",
+        signup_url="https://chatgpt.com",
+        credential_help=(
+            "Optional conversational backend that talks to ChatGPT's web chat "
+            "over your authenticated browser session. Configure the cookies "
+            "file / access token in jarvis.toml. Billed against your ChatGPT "
+            "plan."
+        ),
+    ),
+    ProviderSpec(
         id="codex",
         label="OpenAI Codex",
         tier="brain",
