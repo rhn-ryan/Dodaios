@@ -68,8 +68,8 @@ log = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
-class ChatGPTWebConfig:
-    """Configurable safeguards and limits for the ChatGPT web backend."""
+class WebChatConfig:
+    """Generic configurable safeguards and limits for a web chat backend."""
 
     # Per-message character cap sent to the web composer.
     max_input_chars: int = 4000
@@ -87,6 +87,12 @@ class ChatGPTWebConfig:
     duplicate_window_s: float = 10.0
     # Request tracking retention.
     request_retention: int = 256
+
+
+@dataclass(slots=True)
+class ChatGPTWebConfig(WebChatConfig):
+    """ChatGPT-specific configuration (HTTP transport settings)."""
+
     # HTTP transport settings (used by HttpChatGPTWebTransport).
     base_url: str = "https://chatgpt.com"
     model: str = "gpt-4o"
@@ -330,12 +336,13 @@ class RequestTracker:
 # ---------------------------------------------------------------------------
 
 
-class ChatGPTWebTransport:
-    """Abstract transport for sending a prompt and receiving a reply.
+class WebChatTransport:
+    """Clean transport contract for a web chat backend.
 
-    The default implementation is honest: it reports that no automation layer
-    is configured. A real implementation (persistent authenticated browser
-    session, CDP, managed profile) overrides ``send_and_receive``.
+    Implementations may drive an HTTP API, a browser session, or any other
+    mechanism. The default implementation is honest: it reports that no
+    automation layer is configured. Polling/timeout parameters are advisory;
+    transports may ignore them when not applicable.
     """
 
     async def is_authenticated(self) -> bool:
@@ -359,12 +366,15 @@ class ChatGPTWebTransport:
         return None
 
 
+# Backwards-compatible alias for the legacy transport name.
+ChatGPTWebTransport = WebChatTransport
+
 # ---------------------------------------------------------------------------
 # HTTP transport (ChatGPT web backend API)
 # ---------------------------------------------------------------------------
 
 
-class HttpChatGPTWebTransport(ChatGPTWebTransport):
+class HttpChatGPTWebTransport(WebChatTransport):
     """Transport that talks to ChatGPT's web backend over HTTP.
 
     This reuses the existing HTTP stack (httpx) instead of duplicating a
@@ -561,11 +571,11 @@ class ChatGPTWebSession:
     def __init__(
         self,
         config: ChatGPTWebConfig | None = None,
-        transport: ChatGPTWebTransport | None = None,
+        transport: WebChatTransport | None = None,
         shared_context: str = "",
     ) -> None:
         self.config = config or ChatGPTWebConfig()
-        self.transport = transport or ChatGPTWebTransport()
+        self.transport = transport or WebChatTransport()
         self.shared_context = shared_context
         self.registry = ConversationRegistry()
         self.tracker = RequestTracker(retention=self.config.request_retention)
@@ -743,7 +753,7 @@ class ChatGPTWebBrain(Brain):
         self,
         model: str | None = None,
         config: ChatGPTWebConfig | None = None,
-        transport: ChatGPTWebTransport | None = None,
+        transport: WebChatTransport | None = None,
         shared_context: str = "",
         conversation_id: str | None = None,
         http: bool = False,
@@ -815,9 +825,221 @@ class ChatGPTWebBrain(Brain):
 ChatGPTWebBackend = ChatGPTWebBrain
 ChatGPTWebProvider = ChatGPTWebBrain
 
+# ---------------------------------------------------------------------------
+# Browser transport (optional Playwright) — generic web chat UI driver
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class WebChatBrowserConfig(WebChatConfig):
+    """Configuration for driving a chat page through a browser."""
+
+    url: str = ""
+    headless: bool = True
+    user_data_dir: str = ""
+    timeout_ms: int = 30_000
+    input_selector: str = ""
+    send_selector: str = ""
+    response_selector: str = ""
+    submit_via_enter: bool = False
+    settle_ms: int = 300
+
+
+class BrowserWebChatTransport(WebChatTransport):
+    """Optional browser-based transport using Playwright.
+
+    Playwright is imported lazily so the core package does not depend on it.
+    Persistent profiles are supported via ``user_data_dir``.
+    """
+
+    def __init__(self, config: WebChatBrowserConfig | None = None) -> None:
+        self.config = config or WebChatBrowserConfig()
+        self._playwright = None
+        self._browser = None
+        self._context = None
+        self._page = None
+
+    def _require_playwright(self):
+        try:
+            from playwright.async_api import async_playwright
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                "Playwright is not installed. Install with: pip install playwright && playwright install chromium"
+            ) from exc
+        return async_playwright
+
+    async def _ensure_page(self):
+        if self._page is not None:
+            return self._page
+        async_playwright = self._require_playwright()
+        self._playwright = await async_playwright().start()
+        if self.config.user_data_dir:
+            self._context = await self._playwright.chromium.launch_persistent_context(
+                self.config.user_data_dir,
+                headless=self.config.headless,
+            )
+            self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
+        else:
+            self._browser = await self._playwright.chromium.launch(headless=self.config.headless)
+            self._context = await self._browser.new_context()
+            self._page = await self._context.new_page()
+        if self.config.url:
+            await self._page.goto(self.config.url, timeout=self.config.timeout_ms)
+            await self._page.wait_for_load_state("domcontentloaded")
+        return self._page
+
+    async def _resolve_selectors(self, page) -> tuple[str, str, str]:
+        inp = self.config.input_selector
+        send = self.config.send_selector
+        resp = self.config.response_selector
+        if not inp:
+            for cand in ("textarea", "input[type='text']", "[contenteditable='true']"):
+                if await page.locator(cand).count() > 0:
+                    inp = cand
+                    break
+        if not send:
+            for cand in ("button[type='submit']", "button:has-text('Send')", "button:has-text('Send message')"):
+                try:
+                    if await page.locator(cand).count() > 0:
+                        send = cand
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+        if not resp:
+            # Best-effort candidates; final selection happens after sending,
+            # because response elements may not exist yet on an empty page.
+            resp = ""
+        if not inp:
+            raise RuntimeError("could not discover an input element")
+        if not self.config.submit_via_enter and not send:
+            raise RuntimeError("could not discover a send button; set submit_via_enter=True")
+        return inp, send, resp
+
+    async def is_authenticated(self) -> bool:
+        try:
+            await self._ensure_page()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def send_and_receive(
+        self,
+        conversation_id: str,
+        prompt: str,
+        *,
+        poll_interval_s: float = 1.0,
+        poll_timeout_s: float = 120.0,
+        max_polls: int = 120,
+    ) -> str:
+        page = await self._ensure_page()
+        inp, send, resp = await self._resolve_selectors(page)
+        candidates = [resp] if resp else [
+            "[data-role='assistant']",
+            ".assistant",
+            ".response",
+            ".message.assistant",
+        ]
+        # Filter candidates to valid selectors.
+        valid_candidates = []
+        for c in candidates:
+            try:
+                await page.locator(c).count()
+                valid_candidates.append(c)
+            except Exception:  # noqa: BLE001
+                continue
+        if not valid_candidates:
+            valid_candidates = candidates
+        before_counts = {}
+        for c in valid_candidates:
+            try:
+                before_counts[c] = await page.locator(c).count()
+            except Exception:  # noqa: BLE001
+                before_counts[c] = 0
+        await page.locator(inp).fill(prompt)
+        if self.config.submit_via_enter or not send:
+            await page.locator(inp).press("Enter")
+        else:
+            await page.locator(send).click()
+        # Wait for a new response element among candidates.
+        chosen = None
+        deadline = asyncio.get_event_loop().time() + poll_timeout_s
+        while asyncio.get_event_loop().time() < deadline:
+            for c in valid_candidates:
+                try:
+                    cnt = await page.locator(c).count()
+                except Exception:  # noqa: BLE001
+                    cnt = 0
+                if cnt > before_counts.get(c, 0):
+                    chosen = c
+                    break
+            if chosen:
+                break
+            await asyncio.sleep(poll_interval_s)
+        if chosen is None:
+            # Fall back to the last candidate if any new element appeared.
+            for c in valid_candidates:
+                try:
+                    if await page.locator(c).count() > before_counts.get(c, 0):
+                        chosen = c
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+        if chosen is None:
+            raise RuntimeError("timed out waiting for a response element")
+        resp = chosen
+        # Allow the response to settle.
+        await asyncio.sleep(self.config.settle_ms / 1000.0)
+        locators = page.locator(resp)
+        count = await locators.count()
+        before = before_counts.get(resp, 0)
+        if count <= before:
+            raise RuntimeError("response element did not appear")
+        text = await locators.nth(count - 1).inner_text()
+        text = (text or "").strip()
+        if not text:
+            raise RuntimeError("empty response extracted")
+        return text
+
+    async def close(self) -> None:
+        try:
+            if self._context is not None:
+                await self._context.close()
+            if self._browser is not None:
+                await self._browser.close()
+            if self._playwright is not None:
+                await self._playwright.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self._page = None
+            self._context = None
+            self._browser = None
+            self._playwright = None
+
+
+# Generic aliases (preferred going forward; ChatGPT names remain for compatibility).
+WebChatMessage = ChatGPTWebMessage
+WebChatConversation = ChatGPTWebConversation
+WebChatRequest = ChatGPTWebRequest
+WebChatSession = ChatGPTWebSession
+WebChatBrain = ChatGPTWebBrain
+WebChatBackend = ChatGPTWebBackend
+WebChatProvider = ChatGPTWebProvider
 
 __all__ = [
+    "WebChatConfig",
+    "WebChatMessage",
+    "WebChatConversation",
+    "WebChatRequest",
+    "WebChatSession",
+    "WebChatBrain",
+    "WebChatBackend",
+    "WebChatProvider",
+    "WebChatTransport",
+    "WebChatBrowserConfig",
+    "BrowserWebChatTransport",
     "ChatGPTWebConfig",
+    "ChatGPTWebMessage",
     "ChatGPTWebMessage",
     "ChatGPTWebConversation",
     "ConversationRegistry",
