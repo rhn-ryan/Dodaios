@@ -5,7 +5,7 @@ import json
 import ast
 from pathlib import Path
 
-REPO_ROOT = Path("/mnt/6C7CE26A7CE22E90/Dodaios-dev")
+REPO_ROOT = Path(__file__).resolve().parents[1]
 DODAIOS_ROOT = REPO_ROOT / "dodaios"
 EXCLUDE_DIRS = {"__pycache__", ".pytest_cache", "node_modules", ".git", "dist", ".venv", ".freebuff", ".knowledge"}
 
