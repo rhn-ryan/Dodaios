@@ -302,7 +302,7 @@ def _computer(cid: str, host: str, *, hostname: str | None = None, port: int = 2
 
 def test_suggestions_match_by_reported_hostname_or_known_address() -> None:
     peers = tailscale.parse_status(json.dumps(STATUS))
-    by_name = _computer("c_a", "192.168.1.20", hostname="VPS-01.fritz.box", port=2222)
+    by_name = _computer("c_a", "192.168.1.20", hostname="VPS-01.home.arpa", port=2222)
     by_ip = _computer("c_b", "100.64.0.9")
     stranger = _computer("c_c", "10.0.0.1", hostname="other")
     already = _computer("c_d", "192.168.1.30", hostname="vps-01").model_copy(

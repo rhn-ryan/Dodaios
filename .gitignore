@@ -68,6 +68,9 @@ dodaios/ui/web/.frontend-*
 # Jarvis Runtime-Daten (nie committen)
 data/*
 data/**/
+# Instance-specific runtime data directories (never commit)
+data-original/
+data-fresh/
 # The dev instance's runtime data (dodaios/core/instance.py) — same rule as data/.
 data-dev/
 *.db
@@ -534,3 +537,13 @@ eval-results/
 /unreal/
 /art/verse/
 /dodaios/ui/web/frontend/public/verse/
+
+# Knowledge-system runtime state: records the local checkout path, so it must
+# never be published (it leaked /mnt/<volume-id> on pushed branches).
+.knowledge/workspace/
+.knowledge/inventory/repository.json
+
+# Knowledge-system runtime state: records the local checkout path, so it must
+# never be published (it leaked /mnt/<volume-id> on pushed branches).
+.knowledge/workspace/
+.knowledge/inventory/repository.json

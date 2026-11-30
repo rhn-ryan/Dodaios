@@ -92,7 +92,7 @@ def test_wall_includes_pull_authors_and_unlinked_names_without_emails() -> None:
         {
             "type": "Anonymous",
             "name": "Joana Lütke",  # i18n-allow
-            "email": "secret@joanas-mbp.fritz.box",
+            "email": "secret@dev-laptop.local",
             "contributions": 14,
         },
         {
@@ -143,7 +143,7 @@ def test_wall_includes_pull_authors_and_unlinked_names_without_emails() -> None:
     assert people[2]["contributions"] == 8
 
     block = update_contributors.render(people)
-    assert "secret@joanas-mbp" not in block
+    assert "secret@dev-laptop" not in block
     assert "one@local" not in block
     assert "claude" not in block
     assert "dependabot" not in block

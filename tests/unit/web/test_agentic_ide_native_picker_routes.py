@@ -75,10 +75,10 @@ async def test_the_chosen_folder_is_returned(monkeypatch: pytest.MonkeyPatch) ->
     )
 
     result = await routes.open_native_picker(
-        _request(), routes.NativePickRequest(start="/home/ruben")
+        _request(), routes.NativePickRequest(start="/home/user")
     )
 
-    assert result.path == "/picked//home/ruben"
+    assert result.path == "/picked//home/user"
     assert result.cancelled is False
 
 
