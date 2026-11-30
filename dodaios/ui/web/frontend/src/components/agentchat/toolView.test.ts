@@ -23,7 +23,7 @@ describe("agentToolView", () => {
     // A Grep shows WHAT was searched for, not the folder it looked in — the
     // path alone reads as the wrong call next to the agent's log.
     const grep = agentToolView("Grep", {
-      path: "C:\\Users\\Administrator\\Desktop",
+      path: "C:\\Users\\Ada\\Desktop",
       pattern: "permissionMode",
     });
     expect(grep.label).toBe("Grep");
