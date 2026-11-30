@@ -219,7 +219,7 @@ class TestCuFailureReadback:
         # answer must never contain a filesystem path or an image filename.
         detail = (
             "steps=3 total=9.5s act=3.0s observe=0.3s plan=1.6s think=4.6s\n"
-            "'C:\\Users\\Administrator\\Desktop\\Personal Jarvis\\pythonw_TPMHbe4vdZ.png'"
+            "'C:\\Users\\Ada\\Desktop\\Personal Jarvis\\pythonw_TPMHbe4vdZ.png'"
         )
         out = cu_failure_readback("en", error="exit 5", exit_code=5, detail=detail)
         assert ".png" not in out.lower(), out
@@ -626,7 +626,7 @@ class TestCuSuccessReadback:
         done_en = action_phrase("cu_done", "en")
         for proof in (
             "steps=3 total=9.5s act=3.0s observe=0.3s plan=1.6s think=4.6s",
-            "saved C:\\Users\\Administrator\\Desktop\\Personal Jarvis\\pythonw_x.png",
+            "saved C:\\Users\\Ada\\Desktop\\Personal Jarvis\\pythonw_x.png",
             "see screenshot pythonw_TPMHbe4vdZ.png",
         ):
             stdout = f"[cu] done at step 3 (verified: {proof})\n"

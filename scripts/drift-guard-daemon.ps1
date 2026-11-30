@@ -13,7 +13,7 @@
     Guard-Skript. Daemon-Lifecycle-Events tragen Praefix "DAEMON".
 
 .PARAMETER RepoRoot
-    Pfad zum Repo-Root. Default: C:\Users\Administrator\Desktop\Personal Jarvis
+    Pfad zum Repo-Root. Default: C:\Users\Ada\Desktop\Personal Jarvis
 
 .PARAMETER IntervalSeconds
     Wartezeit zwischen Guard-Laeufen. Default: 300 (5 Min).
@@ -29,7 +29,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$RepoRoot        = "C:\Users\Administrator\Desktop\Personal Jarvis",
+    [string]$RepoRoot        = "C:\Users\Ada\Desktop\Personal Jarvis",
     [int]   $IntervalSeconds = 300
 )
 
