@@ -32,7 +32,7 @@ describe("parseConnection", () => {
   });
 
   it("pulls address and private key out of an agent's whole answer", () => {
-    const answer = `Here is your new key.\n\n${KEY}\n\nPublic key (already in C:\\Users\\Administrator\\.ssh\\authorized_keys):\n\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleexampleexample dev@workstation\n\nConnection:\n\nssh -i ~/.ssh/id_ed25519 dev@192.0.2.10\n`;
+    const answer = `Here is your new key.\n\n${KEY}\n\nPublic key (already in C:\\Users\\Ada\\.ssh\\authorized_keys):\n\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleexampleexample dev@workstation\n\nConnection:\n\nssh -i ~/.ssh/id_ed25519 dev@192.0.2.10\n`;
     const parsed = parseConnection(answer);
     expect(parsed).toMatchObject({ user: "dev", host: "192.0.2.10", port: null, fromSetupPrompt: false });
     expect(parsed.privateKey).toContain("BEGIN OPENSSH PRIVATE KEY");
