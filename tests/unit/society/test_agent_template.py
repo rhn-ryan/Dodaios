@@ -30,9 +30,9 @@ def _agent(**overrides: object) -> AgentRecord:
         "name": "Inbox Butler",
         "title": "Keeps the inbox at zero",
         "description": (
-            "You own the inbox of ruben.example@gmail.com.\n\n"
+            "You own the inbox of ada.example@gmail.com.\n\n"
             "Sort mail into Action, Waiting and Read later. Save drafts to "
-            "C:\\Users\\ruben\\Documents\\drafts. Never send without approval."
+            "C:\\Users\\ada\\Documents\\drafts. Never send without approval."
         ),
         "tier": "specialist",
         "state": "active",
@@ -100,7 +100,7 @@ def test_instructions_are_scrubbed_and_every_cut_is_listed() -> None:
     draft = build_draft(_agent())
     instructions = draft.template["instructions"]
     assert "gmail.com" not in instructions and "[email]" in instructions
-    assert "C:\\Users\\ruben" not in instructions and "[folder]" in instructions
+    assert "C:\\Users\\ada" not in instructions and "[folder]" in instructions
     kinds = {(f.kind, f.field) for f in draft.findings}
     assert ("email", "instructions") in kinds
     assert ("path", "instructions") in kinds
@@ -116,7 +116,7 @@ def test_instructions_are_scrubbed_and_every_cut_is_listed() -> None:
         ("The NAS is at 192.168.1.20.", "address", "192.168.1.20"),
         ("Fetch https://x.test/feed?token=abcd1234efgh", "secret", "abcd1234efgh"),
         ("Notes live in /home/user/notes.", "path", "/home/user"),
-        ("Notes live in /Users/ruben/notes.", "path", "/Users/ruben"),
+        ("Notes live in /Users/ada/notes.", "path", "/Users/ada"),
     ],
 )
 def test_scrub_removes_personal_details(text: str, kind: str, gone: str) -> None:

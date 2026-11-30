@@ -928,7 +928,7 @@ class FoldersResponse(BaseModel):
     parent: str | None
     entries: list[FolderItem]
     error: str | None = None
-    # Human-facing name of this machine ("Ruben's MacBook"), so the picker can
+    # Human-facing name of this machine ("Ada's MacBook"), so the picker can
     # label the start points with the device rather than the account folder
     # ("Administrator" tells the user nothing about which computer this is).
     device_name: str | None = None
