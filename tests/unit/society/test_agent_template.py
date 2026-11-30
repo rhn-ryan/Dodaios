@@ -115,7 +115,7 @@ def test_instructions_are_scrubbed_and_every_cut_is_listed() -> None:
         ("Call me on +49 151 2345 6789.", "phone", "2345 6789"),
         ("The NAS is at 192.168.1.20.", "address", "192.168.1.20"),
         ("Fetch https://x.test/feed?token=abcd1234efgh", "secret", "abcd1234efgh"),
-        ("Notes live in /home/ruben/notes.", "path", "/home/ruben"),
+        ("Notes live in /home/user/notes.", "path", "/home/user"),
         ("Notes live in /Users/ruben/notes.", "path", "/Users/ruben"),
     ],
 )
@@ -189,7 +189,7 @@ def test_validate_refuses_what_a_stranger_template_must_not_carry() -> None:
     assert validate_template({**template, "tier": "lead"})
     assert validate_template({**template, "avatar": {"model": "/x.glb"}})
     assert validate_template({**template, "instructions": f"use {SECRET}"})
-    assert validate_template({**template, "instructions": "files in /home/ruben/x"})
+    assert validate_template({**template, "instructions": "files in /home/user/x"})
 
 
 def test_create_fields_start_from_safe_defaults() -> None:
