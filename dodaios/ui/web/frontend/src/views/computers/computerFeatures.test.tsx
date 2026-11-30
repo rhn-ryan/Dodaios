@@ -118,7 +118,7 @@ describe("machine kind", () => {
   });
 
   it("tells home-network addresses apart", () => {
-    for (const host of ["10.0.0.4", "192.168.178.132", "172.20.1.1", "nas.local", "pi.fritz.box"]) {
+    for (const host of ["10.0.0.4", "192.168.178.132", "172.20.1.1", "nas.local", "pi.lan"]) {
       expect(isLanHost(host)).toBe(true);
     }
     for (const host of ["203.0.113.4", "172.32.0.1", "box.tail1234.ts.net", "example.com"]) {

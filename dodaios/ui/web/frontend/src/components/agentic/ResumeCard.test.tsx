@@ -35,7 +35,7 @@ function pane(
 
 const WORKSPACE: ResumeWorkspaceOffer = {
   session_id: "ide_1",
-  folder: "/home/ruben/code/project",
+  folder: "/home/user/code/project",
   folder_name: "project",
   name: "",
   folder_exists: true,
@@ -91,7 +91,7 @@ describe("ResumeCard", () => {
         {
           ...WORKSPACE,
           session_id: "ide_2",
-          folder: "/home/ruben/code/other",
+          folder: "/home/user/code/other",
           folder_name: "other",
         },
       ],
@@ -252,7 +252,7 @@ describe("ResumeCard", () => {
         {
           ...WORKSPACE,
           session_id: "ide_2",
-          folder: "/home/ruben/code/deleted",
+          folder: "/home/user/code/deleted",
           folder_name: "deleted",
           folder_exists: false,
           available: false,

@@ -29,21 +29,21 @@ import {
 import { foldCrumbs, isFolderName, matchByName, parentPath, typedParts } from "./folderPaths";
 import * as api from "@/lib/agenticIdeApi";
 
-const HOME = "/home/ruben";
+const HOME = "/home/user";
 
 /** The folders of a small pretend machine: path -> names of its sub-folders. */
 const DISK: Record<string, string[]> = {
   "/": ["home", "srv"],
   "/home": ["ruben"],
-  "/home/ruben": ["webshop", "notes"],
-  "/home/ruben/webshop": ["src"],
-  "/home/ruben/webshop/src": [],
-  "/home/ruben/notes": [],
+  "/home/user": ["webshop", "notes"],
+  "/home/user/webshop": ["src"],
+  "/home/user/webshop/src": [],
+  "/home/user/notes": [],
   "/srv": ["deploy"],
   "/srv/deploy": [],
 };
 
-const REPOS = new Set(["/home/ruben/webshop"]);
+const REPOS = new Set(["/home/user/webshop"]);
 
 function item(path: string) {
   return {
@@ -168,9 +168,9 @@ function dataTransfer(opts: {
 describe("extractDropPayload", () => {
   it("prefers a real path from the URI list", () => {
     const payload = extractDropPayload(
-      dataTransfer({ uriList: "file:///home/ruben/webshop\r\n" }),
+      dataTransfer({ uriList: "file:///home/user/webshop\r\n" }),
     );
-    expect(payload.path).toBe("file:///home/ruben/webshop");
+    expect(payload.path).toBe("file:///home/user/webshop");
   });
 
   it("falls back to plain text", () => {
@@ -211,7 +211,7 @@ describe("the start view", () => {
       device_name: "Rubens MacBook",
       recents: [
         {
-          path: "/home/ruben/webshop",
+          path: "/home/user/webshop",
           name: "webshop",
           terminals: 3,
           agents: { claude: 2, codex: 1 },
@@ -228,7 +228,7 @@ describe("the start view", () => {
     // The same folder is a place too; it is listed once, as the recent one.
     expect(screen.getAllByText("webshop")).toHaveLength(1);
     fireEvent.click(icon.closest("button")!);
-    expect(onSelect).toHaveBeenCalledWith("/home/ruben/webshop");
+    expect(onSelect).toHaveBeenCalledWith("/home/user/webshop");
     expect(onSelectRecent).toHaveBeenCalledWith(
       expect.objectContaining({ terminals: 3, agents: { claude: 2, codex: 1 } }),
     );
@@ -270,9 +270,9 @@ describe("clicking through folders", () => {
 
     fireEvent.click(screen.getByText("webshop"));
 
-    expect(onSelect).toHaveBeenCalledWith("/home/ruben/webshop");
+    expect(onSelect).toHaveBeenCalledWith("/home/user/webshop");
     expect(await screen.findByText("src")).toBeTruthy();
-    expect(api.fetchFolders).toHaveBeenLastCalledWith("/home/ruben/webshop", false);
+    expect(api.fetchFolders).toHaveBeenLastCalledWith("/home/user/webshop", false);
   });
 
   it("shows only the folder clicked last when answers arrive out of order", async () => {
@@ -282,7 +282,7 @@ describe("clicking through folders", () => {
     await open();
     let releaseSlow: () => void = () => {};
     vi.mocked(api.fetchFolders).mockImplementation(async (target, hidden, base) => {
-      if (target === "/home/ruben/webshop") {
+      if (target === "/home/user/webshop") {
         await new Promise<void>((resolve) => {
           releaseSlow = resolve;
         });
@@ -305,7 +305,7 @@ describe("clicking through folders", () => {
     const onSelect = await open();
     let release: () => void = () => {};
     vi.mocked(api.fetchFolders).mockImplementation(async (target, hidden, base) => {
-      if (target === "/home/ruben/webshop") {
+      if (target === "/home/user/webshop") {
         await new Promise<void>((resolve) => {
           release = resolve;
         });
@@ -333,7 +333,7 @@ describe("clicking through folders", () => {
   it("opens a crumb and chooses it, the same as opening a folder", async () => {
     const onSelect = await open();
     fireEvent.click(screen.getByText("notes"));
-    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/ruben/notes"));
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/user/notes"));
 
     fireEvent.click(screen.getByRole("button", { name: "home" }));
 
@@ -349,7 +349,7 @@ describe("clicking through folders", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Go up one folder" }));
 
-    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith("/home/ruben"));
+    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith("/home/user"));
   });
 
   it("goes up on Backspace in the empty field, but not on a held key", async () => {
@@ -362,7 +362,7 @@ describe("clicking through folders", () => {
     expect(onSelect).not.toHaveBeenCalled();
 
     fireEvent.keyDown(field(), { key: "Backspace" });
-    expect(onSelect).toHaveBeenCalledWith("/home/ruben");
+    expect(onSelect).toHaveBeenCalledWith("/home/user");
   });
 
   it("lists hidden folders only once the switch is on", async () => {
@@ -388,7 +388,7 @@ describe("typing a name", () => {
     const onSelect = await open();
     type("not");
     fireEvent.keyDown(field(), { key: "Enter" });
-    expect(onSelect).toHaveBeenCalledWith("/home/ruben/notes");
+    expect(onSelect).toHaveBeenCalledWith("/home/user/notes");
     // The field is ready for the next name, the way a terminal is.
     expect(field().value).toBe("");
   });
@@ -400,7 +400,7 @@ describe("typing a name", () => {
     vi.mocked(api.fetchRecents).mockResolvedValue({
       device_name: "Rubens MacBook",
       recents: [
-        { path: "/home/ruben/notes/drafts", name: "drafts", terminals: 1, agents: {}, last_used: 1, exists: true },
+        { path: "/home/user/notes/drafts", name: "drafts", terminals: 1, agents: {}, last_used: 1, exists: true },
       ],
     });
     const onSelect = await open();
@@ -409,14 +409,14 @@ describe("typing a name", () => {
     type("cd notes");
     fireEvent.keyDown(field(), { key: "Enter" });
 
-    expect(onSelect).toHaveBeenCalledWith("/home/ruben/notes");
+    expect(onSelect).toHaveBeenCalledWith("/home/user/notes");
   });
 
   it("reads a leading cd the way a shell does", async () => {
     const onSelect = await open();
     type("cd webshop");
     fireEvent.keyDown(field(), { key: "Enter" });
-    expect(onSelect).toHaveBeenCalledWith("/home/ruben/webshop");
+    expect(onSelect).toHaveBeenCalledWith("/home/user/webshop");
   });
 
   it("moves through the list with the arrow keys", async () => {
@@ -424,7 +424,7 @@ describe("typing a name", () => {
     fireEvent.keyDown(field(), { key: "ArrowDown" });
     fireEvent.keyDown(field(), { key: "ArrowDown" });
     fireEvent.keyDown(field(), { key: "Enter" });
-    expect(onSelect).toHaveBeenCalledWith("/home/ruben/notes");
+    expect(onSelect).toHaveBeenCalledWith("/home/user/notes");
   });
 
   it("also finds folders of that name elsewhere on the machine", async () => {
@@ -482,7 +482,7 @@ describe("typing a name", () => {
 
   it("confirms the choice on Enter in the empty field", async () => {
     const onConfirm = vi.fn();
-    render(<FolderPicker selected="/home/ruben/notes" onSelect={vi.fn()} onConfirm={onConfirm} />);
+    render(<FolderPicker selected="/home/user/notes" onSelect={vi.fn()} onConfirm={onConfirm} />);
     await screen.findByText("webshop");
 
     fireEvent.keyDown(field(), { key: "Enter" });
@@ -499,8 +499,8 @@ describe("typing a name", () => {
 
 describe("typing a path", () => {
   it("splits what was typed into a folder and what to match", () => {
-    expect(splitTypedPath("/home/ruben/web")).toEqual({
-      dir: "/home/ruben/",
+    expect(splitTypedPath("/home/user/web")).toEqual({
+      dir: "/home/user/",
       leaf: "web",
     });
     expect(splitTypedPath("C:\\work\\sh")).toEqual({ dir: "C:\\work\\", leaf: "sh" });
@@ -517,9 +517,9 @@ describe("typing a path", () => {
     // The UI may well be open on a different machine than the backend, so
     // asking the browser which OS this is would answer about the wrong one.
     expect(separatorOf("C:\\work\\shop")).toBe("\\");
-    expect(separatorOf("/home/ruben")).toBe("/");
+    expect(separatorOf("/home/user")).toBe("/");
     expect(joinPath("C:\\work", "shop")).toBe("C:\\work\\shop");
-    expect(joinPath("/home/ruben/", "webshop")).toBe("/home/ruben/webshop");
+    expect(joinPath("/home/user/", "webshop")).toBe("/home/user/webshop");
   });
 
   it("reads what was typed the way a shell would", () => {
@@ -559,11 +559,11 @@ describe("typing a path", () => {
     expect(resolveTypedPath("cd haral\\.personal-jarvis", "C:\\Users")).toBe(
       "C:\\Users\\haral\\.personal-jarvis",
     );
-    expect(resolveTypedPath("notes", "/home/ruben")).toBe("/home/ruben/notes");
-    expect(resolveTypedPath("/srv/deploy", "/home/ruben")).toBe("/srv/deploy");
+    expect(resolveTypedPath("notes", "/home/user")).toBe("/home/user/notes");
+    expect(resolveTypedPath("/srv/deploy", "/home/user")).toBe("/srv/deploy");
     // Nothing on screen yet: the text goes through as typed.
     expect(resolveTypedPath("projects/shop", null)).toBe("projects/shop");
-    expect(resolveTypedPath("cd", "/home/ruben")).toBe("");
+    expect(resolveTypedPath("cd", "/home/user")).toBe("");
   });
 
   it("opens a relative path from the home folder on the start view", async () => {
@@ -572,21 +572,21 @@ describe("typing a path", () => {
     type("cd webshop/src");
     fireEvent.keyDown(field(), { key: "Enter" });
 
-    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/ruben/webshop/src"));
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/user/webshop/src"));
     // The backend resolves it, against the home folder: it knows `..` and `~`.
-    expect(api.fetchFolders).toHaveBeenCalledWith("webshop/src", false, "/home/ruben");
+    expect(api.fetchFolders).toHaveBeenCalledWith("webshop/src", false, "/home/user");
   });
 
   it("opens a relative path from the folder on screen", async () => {
     const onSelect = await open();
     fireEvent.click(screen.getByText("notes"));
-    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/ruben/notes"));
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/user/notes"));
 
     type("cd ../webshop");
     fireEvent.keyDown(field(), { key: "Enter" });
 
-    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith("/home/ruben/webshop"));
-    expect(api.fetchFolders).toHaveBeenCalledWith("../webshop", false, "/home/ruben/notes");
+    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith("/home/user/webshop"));
+    expect(api.fetchFolders).toHaveBeenCalledWith("../webshop", false, "/home/user/notes");
   });
 
   it("goes up on cd ..", async () => {
@@ -596,19 +596,19 @@ describe("typing a path", () => {
     type("cd ..");
     fireEvent.keyDown(field(), { key: "Enter" });
 
-    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith("/home/ruben"));
+    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith("/home/user"));
   });
 
   it("goes back to the folder before on cd -", async () => {
     const onSelect = await open();
     fireEvent.click(screen.getByText("webshop"));
     fireEvent.click(await screen.findByText("src"));
-    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith("/home/ruben/webshop/src"));
+    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith("/home/user/webshop/src"));
 
     type("cd -");
     fireEvent.keyDown(field(), { key: "Enter" });
 
-    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith("/home/ruben/webshop"));
+    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith("/home/user/webshop"));
   });
 
   it("uses a full path exactly as typed", async () => {
@@ -624,10 +624,10 @@ describe("typing a path", () => {
   it("lists the folders a half-typed path could mean", async () => {
     await open();
 
-    type("/home/ruben/web");
+    type("/home/user/web");
 
     // The list under the field is the completion: only what matches.
-    expect(await screen.findByText("Folders in /home/ruben")).toBeTruthy();
+    expect(await screen.findByText("Folders in /home/user")).toBeTruthy();
     expect(screen.getByText("webshop")).toBeTruthy();
     expect(screen.queryByText("notes")).toBeNull();
   });
@@ -648,9 +648,9 @@ describe("typing a path", () => {
     // get that folder, not the one chosen before.
     const onSelect = await open();
 
-    type("/home/ruben/webshop");
+    type("/home/user/webshop");
 
-    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/ruben/webshop"), {
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/user/webshop"), {
       timeout: 2000,
     });
     expect(api.searchFolders).not.toHaveBeenCalled();
@@ -680,12 +680,12 @@ describe("typing a path", () => {
 
   it("offers to create the folder when the last part does not exist yet", async () => {
     vi.mocked(api.createFolder).mockResolvedValue({
-      folder: { name: "newshop", path: "/home/ruben/newshop", is_project: false, is_repo: false },
+      folder: { name: "newshop", path: "/home/user/newshop", is_project: false, is_repo: false },
       error: null,
     });
     const onSelect = await open();
 
-    type("/home/ruben/newshop");
+    type("/home/user/newshop");
 
     const offer = await screen.findByTestId("create-offer", {}, { timeout: 2000 });
     expect(offer.textContent).toContain("newshop");
@@ -696,9 +696,9 @@ describe("typing a path", () => {
 
     fireEvent.click(offer);
     await waitFor(() =>
-      expect(api.createFolder).toHaveBeenCalledWith({ parent: "/home/ruben", name: "newshop" }),
+      expect(api.createFolder).toHaveBeenCalledWith({ parent: "/home/user", name: "newshop" }),
     );
-    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/ruben/newshop"));
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/user/newshop"));
   });
 
   it("knows what can be the name of one new folder", () => {
@@ -714,22 +714,22 @@ describe("typing a path", () => {
 describe("a dropped folder", () => {
   it("is resolved through the backend", async () => {
     vi.mocked(api.resolveDroppedFolder).mockResolvedValue({
-      resolved: "/home/ruben/webshop",
+      resolved: "/home/user/webshop",
       candidates: [],
       detail: "",
     });
     const onSelect = await open();
 
     fireEvent.drop(screen.getByTestId("folder-drop-zone"), {
-      dataTransfer: dataTransfer({ uriList: "file:///home/ruben/webshop" }),
+      dataTransfer: dataTransfer({ uriList: "file:///home/user/webshop" }),
     });
 
     await waitFor(() =>
       expect(api.resolveDroppedFolder).toHaveBeenCalledWith({
-        path: "file:///home/ruben/webshop",
+        path: "file:///home/user/webshop",
       }),
     );
-    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/ruben/webshop"));
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/user/webshop"));
   });
 
   it("offers a choice when its name matches several folders", async () => {
@@ -838,7 +838,7 @@ describe("the system folder window", () => {
 
     expect(await screen.findByText(/folder window has opened/i)).toBeTruthy();
     await act(async () => {
-      release({ path: "/home/ruben/webshop" });
+      release({ path: "/home/user/webshop" });
     });
   });
 
@@ -859,12 +859,12 @@ describe("the system folder window", () => {
   it("opens the window at the folder already chosen", async () => {
     vi.mocked(api.fetchNativePickerSupport).mockResolvedValue({ available: true });
     vi.mocked(api.openNativePicker).mockResolvedValue({ cancelled: true });
-    render(<FolderPicker selected="/home/ruben/webshop" onSelect={vi.fn()} />);
+    render(<FolderPicker selected="/home/user/webshop" onSelect={vi.fn()} />);
 
     fireEvent.click(await screen.findByTestId("native-browse"));
 
     await waitFor(() =>
-      expect(api.openNativePicker).toHaveBeenCalledWith("/home/ruben/webshop"),
+      expect(api.openNativePicker).toHaveBeenCalledWith("/home/user/webshop"),
     );
   });
 });
@@ -872,7 +872,7 @@ describe("the system folder window", () => {
 describe("a new folder", () => {
   it("is made in the folder on screen and becomes the selection", async () => {
     vi.mocked(api.createFolder).mockResolvedValue({
-      folder: { name: "shop2", path: "/home/ruben/notes/shop2", is_project: false, is_repo: false },
+      folder: { name: "shop2", path: "/home/user/notes/shop2", is_project: false, is_repo: false },
       error: null,
     });
     const onSelect = await open();
@@ -883,14 +883,14 @@ describe("a new folder", () => {
     fireEvent.submit(screen.getByTestId("new-folder-form"));
 
     await waitFor(() =>
-      expect(api.createFolder).toHaveBeenCalledWith({ parent: "/home/ruben/notes", name: "shop2" }),
+      expect(api.createFolder).toHaveBeenCalledWith({ parent: "/home/user/notes", name: "shop2" }),
     );
-    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/ruben/notes/shop2"));
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith("/home/user/notes/shop2"));
   });
 
   it("goes into the home folder from the start view", async () => {
     vi.mocked(api.createFolder).mockResolvedValue({
-      folder: { name: "fresh", path: "/home/ruben/fresh", is_project: false, is_repo: false },
+      folder: { name: "fresh", path: "/home/user/fresh", is_project: false, is_repo: false },
       error: null,
     });
     await open();
@@ -930,10 +930,10 @@ describe("the address bar", () => {
       { label: "Users", path: "C:\\Users" },
       { label: "me", path: "C:\\Users\\me" },
     ]);
-    expect(pathCrumbs("/home/ruben")).toEqual([
+    expect(pathCrumbs("/home/user")).toEqual([
       { label: "/", path: "/" },
       { label: "home", path: "/home" },
-      { label: "ruben", path: "/home/ruben" },
+      { label: "user", path: "/home/user" },
     ]);
     // A server alone is not a folder anyone can open: the share is the root.
     expect(pathCrumbs("\\\\server\\share\\dir")).toEqual([
@@ -964,10 +964,10 @@ describe("the address bar", () => {
 
 describe("the chosen folder", () => {
   it("is named under the list", async () => {
-    render(<FolderPicker selected="/home/ruben/webshop" onSelect={vi.fn()} />);
+    render(<FolderPicker selected="/home/user/webshop" onSelect={vi.fn()} />);
     const strip = await screen.findByTestId("folder-selection");
     expect(strip.textContent).toContain("webshop");
-    expect(strip.textContent).toContain("/home/ruben/webshop");
+    expect(strip.textContent).toContain("/home/user/webshop");
   });
 
   it("says plainly when nothing is chosen yet", async () => {

@@ -537,3 +537,8 @@ eval-results/
 /unreal/
 /art/verse/
 /dodaios/ui/web/frontend/public/verse/
+
+# Knowledge-system runtime state: records the local checkout path, so it must
+# never be published (it leaked /mnt/<volume-id> on pushed branches).
+.knowledge/workspace/
+.knowledge/inventory/repository.json

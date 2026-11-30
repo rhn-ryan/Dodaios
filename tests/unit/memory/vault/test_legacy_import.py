@@ -13,14 +13,14 @@ from dodaios.memory.vault.store import MemoryVault
 USER_PAGE = """---
 type: entity
 entity_kind: person
-slug: ruben
-aliases: [Ruben]
+slug: ada
+aliases: [Ada]
 ---
 
-# Ruben
+# Ada
 
 ## Summary
-Ruben is the primary user.
+Ada is the primary user.
 
 ## Facts
 - Proficient in English.
@@ -35,14 +35,14 @@ Ruben is the primary user.
 TOOL_PAGE = """---
 type: entity
 entity_kind: tool
-slug: bridgemind
+slug: acme
 ---
 
-# BridgeMind
+# Acme
 
 ## Facts
 - It is a desktop application.
-- BridgeMind has a Discord server.
+- Acme has a Discord server.
 """
 
 PROJECT_ACTIVE = """---
@@ -60,8 +60,8 @@ PROJECT_DONE = PROJECT_ACTIVE.replace("active", "done").replace("Taiwan", "Peru"
 
 PROFILE = """---
 identity:
-  name: Ruben
-  preferred_address: Ruben
+  name: Ada
+  preferred_address: Ada
   primary_language: de
   timezone: Europe/Berlin
 ---
@@ -75,8 +75,8 @@ def sources(tmp_path: Path) -> tuple[Path, Path]:
     wiki = tmp_path / "wiki"
     (wiki / "entities").mkdir(parents=True)
     (wiki / "projects").mkdir()
-    (wiki / "entities" / "ruben.md").write_text(USER_PAGE, encoding="utf-8")
-    (wiki / "entities" / "bridgemind.md").write_text(TOOL_PAGE, encoding="utf-8")
+    (wiki / "entities" / "ada.md").write_text(USER_PAGE, encoding="utf-8")
+    (wiki / "entities" / "acme.md").write_text(TOOL_PAGE, encoding="utf-8")
     (wiki / "projects" / "taiwan-travel.md").write_text(PROJECT_ACTIVE, encoding="utf-8")
     (wiki / "projects" / "peru.md").write_text(PROJECT_DONE, encoding="utf-8")
     data = tmp_path / "data"
@@ -109,15 +109,15 @@ def test_imports_every_source_with_kinds_and_provenance(tmp_path, sources):
     assert "Proficient in English." in texts
     assert texts["Proficient in English."].kind == "profile"
     assert texts["Owner of Math Exam Prep"].kind == "profile"
-    assert texts["BridgeMind: It is a desktop application."].entities == ("BridgeMind",)
-    assert "BridgeMind has a Discord server." in texts
+    assert texts["Acme: It is a desktop application."].entities == ("Acme",)
+    assert "Acme has a Discord server." in texts
     assert texts["Taiwan Travel: Plan a trip to Taiwan in spring."].kind == "project"
     assert not any("Peru" in t for t in texts)
-    assert texts["The user's name is Ruben."].kind == "profile"
+    assert texts["The user's name is Ada."].kind == "profile"
     assert texts["Drinks coffee black."].origin == "imported"
     assert texts["Experienced a heartbreak on 2026-06-28."].sensitivity == "sensitive"
     assert not any("Algieba" in t for t in texts)
-    assert texts["Proficient in English."].source["file"] == "entities/ruben.md"
+    assert texts["Proficient in English."].source["file"] == "entities/ada.md"
     assert report.by_source["wiki"] >= 5
 
 
