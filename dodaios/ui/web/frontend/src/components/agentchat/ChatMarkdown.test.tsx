@@ -165,7 +165,7 @@ describe("shared chat media", () => {
   });
 
   it.each([
-    ["[Clip](file:///C:/Users/Administrator/Downloads/Clip.mp4)", "C:/Users/Administrator/Downloads/Clip.mp4"],
+    ["[Clip](file:///C:/Users/ada/Downloads/Clip.mp4)", "C:/Users/ada/Downloads/Clip.mp4"],
     ["[notes.md](notes.md)", "notes.md"],
     ["[shot.png](shot.png)", "shot.png"],
   ])("opens %s on this computer", (markdown, path) => {
