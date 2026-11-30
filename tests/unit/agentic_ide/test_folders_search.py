@@ -111,10 +111,10 @@ def test_device_name_falls_back_to_the_hostname(
     monkeypatch.setattr(device.sys, "platform", host_platform)
     monkeypatch.setattr(device, "_run", lambda argv: None)
     monkeypatch.setattr(Path, "read_text", no_etc_hostname)
-    monkeypatch.setattr(device.platform, "node", lambda: "Rubens-MacBook-Pro.local")
+    monkeypatch.setattr(device.platform, "node", lambda: "Adas-MacBook-Pro.local")
     monkeypatch.delenv("COMPUTERNAME", raising=False)
     try:
-        assert device.device_name() == "Rubens MacBook Pro"
+        assert device.device_name() == "Adas MacBook Pro"
     finally:
         device.reset_cache()
 
@@ -122,8 +122,8 @@ def test_device_name_falls_back_to_the_hostname(
 def test_device_name_prefers_the_friendly_macos_name(monkeypatch: pytest.MonkeyPatch) -> None:
     device.reset_cache()
     monkeypatch.setattr(device.sys, "platform", "darwin")
-    monkeypatch.setattr(device, "_run", lambda argv: "Ruben’s MacBook")
-    assert device.device_name() == "Ruben’s MacBook"
+    monkeypatch.setattr(device, "_run", lambda argv: "Ada’s MacBook")
+    assert device.device_name() == "Ada’s MacBook"
     device.reset_cache()
 
 

@@ -92,7 +92,7 @@ export interface FoldersResponse {
   parent: string | null;
   entries: FolderItem[];
   error?: string | null;
-  /** Human-facing name of this machine ("Ruben's MacBook"). */
+  /** Human-facing name of this machine ("Ada's MacBook"). */
   device_name?: string | null;
   /** The home folder: what a relative path is read against on the start view. */
   home?: string | null;
