@@ -73,7 +73,7 @@ async function fakeFolders(target?: string | null, _hidden?: boolean, base?: str
       path: null,
       parent: null,
       entries: DISK[HOME].map((name) => item(`${HOME}/${name}`)),
-      device_name: "Rubens MacBook",
+      device_name: "Adas MacBook",
       home: HOME,
     };
   }
@@ -86,7 +86,7 @@ async function fakeFolders(target?: string | null, _hidden?: boolean, base?: str
       parent,
       entries: [],
       error: `There is no folder called ${path}. Check the spelling, or pick a folder from the list.`,
-      device_name: "Rubens MacBook",
+      device_name: "Adas MacBook",
       home: HOME,
     };
   }
@@ -94,7 +94,7 @@ async function fakeFolders(target?: string | null, _hidden?: boolean, base?: str
     path,
     parent,
     entries: names.map((name) => item(path === "/" ? `/${name}` : `${path}/${name}`)),
-    device_name: "Rubens MacBook",
+    device_name: "Adas MacBook",
     home: HOME,
   };
 }
@@ -102,7 +102,7 @@ async function fakeFolders(target?: string | null, _hidden?: boolean, base?: str
 beforeEach(() => {
   vi.mocked(api.fetchFolders).mockImplementation(fakeFolders);
   vi.mocked(api.fetchRecents).mockResolvedValue({
-    device_name: "Rubens MacBook",
+    device_name: "Adas MacBook",
     recents: [],
   });
   vi.mocked(api.searchFolders).mockResolvedValue({
@@ -203,12 +203,12 @@ describe("extractDropPayload", () => {
 describe("the start view", () => {
   it("labels the machine by its own name, not the account folder", async () => {
     await open();
-    expect(screen.getByText("Rubens MacBook")).toBeTruthy();
+    expect(screen.getByText("Adas MacBook")).toBeTruthy();
   });
 
   it("offers recent workspaces and replays their layout", async () => {
     vi.mocked(api.fetchRecents).mockResolvedValue({
-      device_name: "Rubens MacBook",
+      device_name: "Adas MacBook",
       recents: [
         {
           path: "/home/user/webshop",
@@ -236,7 +236,7 @@ describe("the start view", () => {
 
   it("shows recent folders on the start view only", async () => {
     vi.mocked(api.fetchRecents).mockResolvedValue({
-      device_name: "Rubens MacBook",
+      device_name: "Adas MacBook",
       recents: [
         { path: "/srv/deploy", name: "deploy", terminals: 1, agents: {}, last_used: 1, exists: true },
       ],
@@ -398,7 +398,7 @@ describe("typing a name", () => {
     // in its PATH, was listed above the Desktop itself, and "cd Desktop"
     // followed by Enter opened one of them.
     vi.mocked(api.fetchRecents).mockResolvedValue({
-      device_name: "Rubens MacBook",
+      device_name: "Adas MacBook",
       recents: [
         { path: "/home/user/notes/drafts", name: "drafts", terminals: 1, agents: {}, last_used: 1, exists: true },
       ],
