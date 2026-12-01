@@ -12,6 +12,9 @@ List of bundled skills:
   - memory-save       "remember that ..." saved to memory-MCP
   - skill-creator     meta-skill for building further skills
   - agent-brief       how Dodaios writes the prompt it hands to another agent
+  - personal-data-hygiene
+                      keeps real names, paths, hosts, emails and credentials
+                      out of tracked files, commits and published artifacts
   - plugin-<id>       Paired skills for marketplace plugins (2026-06-07): each
                       teaches the router which voice/chat intents reach the
                       connected plugin's tools (gmail, github, stripe, ...).
@@ -99,6 +102,13 @@ BUILTIN_SKILL_NAMES: tuple[str, ...] = (
     # defect the plugin list carries its own warning about.
     "dodaios-doc-author",
     "agent-brief",
+    # personal-data-hygiene (2026-12-01): the standing rule that keeps real
+    # names, home directories, hostnames, personal emails, mount paths and
+    # credentials out of tracked files and commits. A repo was cleaned three
+    # times and still had leaks, because each pass scanned what the previous
+    # one had named. Shipped as a skill so the rule is in every install and
+    # listed in every chat prompt instead of living in one maintainer's head.
+    "personal-data-hygiene",
 ) + _PLUGIN_PAIRED_SKILLS
 
 
