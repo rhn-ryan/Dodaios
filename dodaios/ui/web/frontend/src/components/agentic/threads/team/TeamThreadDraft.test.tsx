@@ -13,9 +13,9 @@ vi.mock("@/i18n", async (importOriginal) => ({
 // Plain stand-ins for the pickers, so a test can pick an option by its words.
 vi.mock("@/components/ui/select", () => ({
   BrandedSelect: ({ options, onValueChange, testId, value, disabled }: {
-    options: { value: string; label: string }[]; onValueChange: (value: string) => void; testId: string; value: string; disabled?: boolean;
+    options: { value: string; label: string; badge?: string }[]; onValueChange: (value: string) => void; testId: string; value: string; disabled?: boolean;
   }) => <div data-testid={testId} data-value={value} data-disabled={disabled ? "true" : "false"}>
-    {options.map((option) => <button key={option.value} type="button" onClick={() => onValueChange(option.value)}>{option.label}</button>)}
+    {options.map((option) => <button key={option.value} type="button" onClick={() => onValueChange(option.value)}>{option.label}{option.badge ? ` ${option.badge}` : ""}</button>)}
   </div>,
 }));
 vi.mock("@/components/ui/combobox", () => ({
@@ -58,6 +58,95 @@ const SEATS = {
     },
   ],
   default: [{ provider: "claude-api", model: "" }, { provider: "openai-codex", model: "" }],
+  min_members: 2,
+  max_members: 8,
+};
+
+const SEATS_WITH_FREEBUFF = {
+  seats: [
+    {
+      provider: "claude-api", label: "Claude", family: "claude", runner: "claude-cli", agent: "claude", model: "", ready: true, local: false,
+      models: ["claude-opus-5-5", "claude-sonnet-5-5"],
+      model_options: [
+        { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: [] },
+        { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", efforts: ["low", "medium"] },
+      ],
+      efforts: ["low", "medium", "high"],
+    },
+    {
+      provider: "freebuff", label: "Freebuff", family: "freebuff", runner: "freebuff-cli", agent: "freebuff", model: "", ready: true, local: false,
+      models: ["deepseek-v4.1-flash-efficient", "beam-1.0", "deepseek-v4.1-flash"],
+      model_options: [
+        { id: "deepseek-v4.1-flash-efficient", label: "DeepSeek V4.1 Flash Efficient • low", efforts: [], tier: "session-limited", note: "STANDARD · 1x usage (5 hrs/day), Promotional, Recommended" },
+        { id: "beam-1.0", label: "Beam 1.0 • high", efforts: [], tier: "session-limited", note: "STANDARD · 3x usage (5 hrs/day), Reflection, coding, New" },
+        { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash • high", efforts: [], tier: "unlimited", note: "UNLIMITED · Free, no session limits" },
+      ],
+      efforts: [],
+    },
+    {
+      provider: "gemini", label: "Gemini", family: "gemini", runner: "api", agent: "", model: "", ready: true, local: false,
+      models: [], model_options: [], efforts: [],
+    },
+  ],
+  default: [{ provider: "claude-api", model: "" }, { provider: "freebuff", model: "" }],
+  min_members: 2,
+  max_members: 8,
+};
+
+const SEATS_WITH_FREEBUFF_UNAVAILABLE = {
+  seats: [
+    {
+      provider: "claude-api", label: "Claude", family: "claude", runner: "claude-cli", agent: "claude", model: "", ready: true, local: false,
+      models: ["claude-opus-5-5", "claude-sonnet-5-5"],
+      model_options: [
+        { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: [] },
+        { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", efforts: ["low", "medium"] },
+      ],
+      efforts: ["low", "medium", "high"],
+    },
+    {
+      provider: "freebuff", label: "Freebuff", family: "freebuff", runner: "freebuff-cli", agent: "freebuff", model: "", ready: false, local: false,
+      models: ["deepseek-v4.1-flash-efficient"],
+      model_options: [
+        { id: "deepseek-v4.1-flash-efficient", label: "DeepSeek V4.1 Flash Efficient • low", efforts: [], tier: "session-limited", note: "STANDARD · 1x usage (5 hrs/day)" },
+      ],
+      efforts: [],
+    },
+    {
+      provider: "gemini", label: "Gemini", family: "gemini", runner: "api", agent: "", model: "", ready: true, local: false,
+      models: [], model_options: [], efforts: [],
+    },
+  ],
+  default: [{ provider: "claude-api", model: "" }],
+  min_members: 2,
+  max_members: 8,
+};
+
+const SEATS_WITH_FREEBUFF_WAITING = {
+  seats: [
+    {
+      provider: "claude-api", label: "Claude", family: "claude", runner: "claude-cli", agent: "claude", model: "", ready: true, local: false,
+      models: ["claude-opus-5-5", "claude-sonnet-5-5"],
+      model_options: [
+        { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: [] },
+        { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", efforts: ["low", "medium"] },
+      ],
+      efforts: ["low", "medium", "high"],
+    },
+    {
+      provider: "freebuff", label: "Freebuff", family: "freebuff", runner: "freebuff-cli", agent: "freebuff", model: "", ready: true, local: false,
+      models: ["deepseek-v4.1-flash-efficient"],
+      model_options: [
+        { id: "deepseek-v4.1-flash-efficient", label: "DeepSeek V4.1 Flash Efficient • low", efforts: [], tier: "session-limited", note: "STANDARD · 1x usage (5 hrs/day)" },
+      ],
+      efforts: [],
+    },
+    {
+      provider: "gemini", label: "Gemini", family: "gemini", runner: "api", agent: "", model: "", ready: true, local: false,
+      models: [], model_options: [], efforts: [],
+    },
+  ],
+  default: [{ provider: "claude-api", model: "" }, { provider: "freebuff", model: "" }],
   min_members: 2,
   max_members: 8,
 };
@@ -178,4 +267,99 @@ it("grows into a swarm of up to eight members and says what that costs", async (
   fireEvent.click(screen.getByTestId("team-draft-remove-7"));
   expect(screen.queryByTestId("team-draft-member-7")).toBeNull();
   expect(screen.getByTestId("team-draft-add")).toBeTruthy();
+});
+
+describe("Freebuff seat in team thread draft", () => {
+  function mountWithSeats(seats: typeof SEATS) {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/seats")) return { ok: true, json: async () => seats };
+      return { ok: true, json: async () => ({ team_id: "t9", members: [], entries: [] }) };
+    }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><TeamThreadDraft project={project} /></QueryClientProvider>);
+  }
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows Freebuff in the agents group when installed", async () => {
+    mountWithSeats(SEATS_WITH_FREEBUFF);
+    await screen.findByTestId("team-draft-member-1");
+
+    // Freebuff should appear in the agents group
+    expect(screen.getByTestId("team-draft-select-0-group-agents").textContent).toContain("Freebuff");
+    expect(screen.getByTestId("team-draft-select-1").dataset.value).toBe("freebuff");
+  });
+
+  it("shows tier badges (Unlimited/Session-limited) in Freebuff model dropdown options", async () => {
+    mountWithSeats(SEATS_WITH_FREEBUFF);
+    await screen.findByTestId("team-draft-member-1");
+
+    // Open the model dropdown for Freebuff (member 1)
+    fireEvent.click(screen.getByTestId("team-draft-model-1"));
+    
+    // The BrandedSelect mock renders options as buttons in a div with testId
+    // Find all option buttons and check their text content for tier badges
+    const optionButtons = screen.getAllByRole("button", { name: /DeepSeek|Beam/ });
+    const optionTexts = optionButtons.map(btn => btn.textContent || "");
+    
+    // Check that tier badges appear in the option labels
+    const hasUnlimited = optionTexts.some(text => text.includes("Unlimited"));
+    const hasSessionLimited = optionTexts.some(text => text.includes("Session-limited"));
+    expect(hasUnlimited).toBe(true);
+    expect(hasSessionLimited).toBe(true);
+  });
+
+  it("shows Freebuff as unavailable when not installed (not in default team)", async () => {
+    mountWithSeats(SEATS_WITH_FREEBUFF_UNAVAILABLE);
+    
+    // With Freebuff not ready, the default team should only have Claude
+    await screen.findByTestId("team-draft-member-0");
+    expect(screen.queryByTestId("team-draft-member-1")).toBeNull();
+    
+    // Freebuff should not appear in the picker when not ready
+    expect(screen.getByTestId("team-draft-select-0-group-agents").textContent).not.toContain("Freebuff");
+    expect(screen.getByTestId("team-draft-select-0-group-providers").textContent).not.toContain("Freebuff");
+  });
+
+  it("shows Freebuff seat available for selection when installed", async () => {
+    mountWithSeats(SEATS_WITH_FREEBUFF_WAITING);
+    await screen.findByTestId("team-draft-member-1");
+
+    // The member should be in the team (Freebuff is ready)
+    expect(screen.getByTestId("team-draft-select-1").dataset.value).toBe("freebuff");
+    
+    // Verify the model dropdown shows Freebuff models
+    fireEvent.click(screen.getByTestId("team-draft-model-1"));
+    const optionButtons = screen.getAllByRole("button", { name: /DeepSeek/ });
+    expect(optionButtons.length).toBeGreaterThan(0);
+  });
+
+  it("shows tier badges in model dropdown for Freebuff session-limited and unlimited models", async () => {
+    mountWithSeats(SEATS_WITH_FREEBUFF);
+    await screen.findByTestId("team-draft-member-1");
+
+    // Open the model dropdown for Freebuff
+    fireEvent.click(screen.getByTestId("team-draft-model-1"));
+    
+    // Get all option buttons and check their text content
+    const optionButtons = screen.getAllByRole("button", { name: /DeepSeek|Beam/ });
+    const optionTexts = optionButtons.map(btn => btn.textContent || "");
+    
+    // Verify both tier badges appear in option labels
+    const hasUnlimited = optionTexts.some(text => text.includes("Unlimited"));
+    const hasSessionLimited = optionTexts.some(text => text.includes("Session-limited"));
+    expect(hasUnlimited).toBe(true);
+    expect(hasSessionLimited).toBe(true);
+    
+    // Verify specific models appear
+    const hasEfficient = optionTexts.some(text => text.includes("DeepSeek V4.1 Flash Efficient"));
+    const hasBeam = optionTexts.some(text => text.includes("Beam 1.0"));
+    const hasFlash = optionTexts.some(text => text.includes("DeepSeek V4.1 Flash"));
+    expect(hasEfficient).toBe(true);
+    expect(hasBeam).toBe(true);
+    expect(hasFlash).toBe(true);
+  });
 });

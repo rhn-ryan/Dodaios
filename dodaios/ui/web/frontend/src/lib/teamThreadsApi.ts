@@ -60,6 +60,10 @@ export interface TeamModelOption {
   label: string;
   /** Empty: the seat's own levels apply. */
   efforts: string[];
+  /** Model tier: "unlimited" (free, no quota) or "session-limited" (quota with multiplier). */
+  tier?: "unlimited" | "session-limited" | "";
+  /** Human-readable note about the model (e.g., "STANDARD · 1x usage (5 hrs/day)"). */
+  note?: string;
 }
 
 export interface TeamSeatPick {
