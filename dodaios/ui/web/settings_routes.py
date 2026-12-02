@@ -1842,7 +1842,7 @@ class WakeActivationFeedbackBody(BaseModel):
 
 
 @router.get("/wake-word/activations")
-async def wake_word_activations(limit: int = 20) -> dict[str, object]:
+def wake_word_activations(limit: int = 20) -> dict[str, object]:
     """Recent wake candidates with the gate state that decided each one.
 
     Phase 0 of ``docs/plans/wake-false-activation.md``. Newest first; the ring
@@ -1860,7 +1860,7 @@ async def wake_word_activations(limit: int = 20) -> dict[str, object]:
 
 
 @router.post("/wake-word/activations/{candidate_id}/feedback")
-async def wake_word_activation_feedback(
+def wake_word_activation_feedback(
     candidate_id: str, body: WakeActivationFeedbackBody
 ) -> dict[str, object]:
     """Mark one activation as really the person, or as a false activation."""
