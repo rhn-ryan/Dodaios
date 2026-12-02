@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { browserPlaybackIsActive } from "@/lib/voiceOutputLevel";
 import type { MessageRole } from "@/types/messages";
 import { readCachedAssistantName } from "@/lib/assistantNameCache";
+import { useSettingsJump } from "@/store/settingsJump";
 import { reuseHistoryRows } from "@/lib/historyRequests";
 import {
   finalizeThinkingSteps,
@@ -237,6 +238,35 @@ export function initialSectionFromSearch(search: string): SectionId {
   const view = resolveSectionId(params.get("view"));
   if (view !== null) return view;
   return params.has("doc") ? "docs" : "chats";
+}
+
+/**
+ * Windows opened at a PATH — typed into the address bar or bookmarked, rather
+ * than clicked in the nav.
+ *
+ * The screen has always lived in `?view=` (see lib/sectionUrl), so a path named
+ * nothing and the shell opened on the default section: `/activations` showed the
+ * chat and no activations at all (asked live 2026-12-03). Recent wake
+ * activations have no screen of their own — they are the bottom row of the Wake
+ * Word card in Settings — and that address is what a person reasonably guesses
+ * for them, so it lands on that row.
+ */
+const PATH_DEEP_LINKS: Readonly<Record<string, { section: SectionId; jump?: string }>> = {
+  "/activations": { section: "settings", jump: "wake-word-activations" },
+};
+
+/** The screen `pathname` names, or null when it names none. */
+export function deepLinkFromPath(
+  pathname: string,
+): { section: SectionId; jump?: string } | null {
+  const path = pathname.trim().toLowerCase().replace(/\/+$/, "");
+  return PATH_DEEP_LINKS[path] ?? null;
+}
+
+/** The section a window opens on: its path when it names one, else `?view=`. */
+export function initialSectionFromLocation(pathname: string, search: string): SectionId {
+  const link = deepLinkFromPath(pathname);
+  return link ? landingSection(link.section) : initialSectionFromSearch(search);
 }
 
 /**
@@ -749,7 +779,8 @@ export const useEventStore = create<EventStore>((set, get) => ({
   voiceReady: false,
   connected: false,
   wsWarming: true,
-  activeSection: initialSectionFromSearch(
+  activeSection: initialSectionFromLocation(
+    typeof window === "undefined" ? "" : window.location.pathname,
     typeof window === "undefined" ? "" : window.location.search,
   ),
   solo: soloWindowFromSearch(
@@ -1031,3 +1062,27 @@ export const useEventStore = create<EventStore>((set, get) => ({
 
   setPendingInstallCliName: (name) => set({ pendingInstallCliName: name }),
 }));
+
+/*
+ * A path deep link also names the Settings row to scroll to (`/activations` →
+ * the activations list). Parked here, before React mounts, so the hub takes it
+ * over on its first render — the same one-shot hand-off the quick switcher
+ * uses. The address is then rewritten to the plain `?view=` form: the section
+ * hook keeps writing that parameter, and a stale `/activations` path would send
+ * the NEXT reload back to Settings after the person had navigated away.
+ */
+if (typeof window !== "undefined") {
+  const deepLink = deepLinkFromPath(window.location.pathname);
+  if (deepLink?.jump) {
+    useSettingsJump.getState().request(deepLink.jump);
+    try {
+      window.history.replaceState(
+        window.history.state,
+        "",
+        `/${window.location.search}${window.location.hash}`,
+      );
+    } catch {
+      /* the row is still the one the hub opens; only the tidy address is lost */
+    }
+  }
+}

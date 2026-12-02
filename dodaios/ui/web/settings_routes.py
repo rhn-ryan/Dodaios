@@ -1452,6 +1452,10 @@ def get_wake_word(request: Request) -> dict[str, object]:
         # The activation master switch: True = always-on wake word (needs a local
         # model), False = Call shortcut only.
         "enabled": enabled,
+        # Phase 4's opt-in Strict mode: on = a wake waits for a spoken follow-up
+        # before a session opens (media-talking rooms). Off by default.
+        "strict_mode": bool(getattr(ww, "strict_mode", False)),
+        "strict_followup_s": float(getattr(ww, "strict_followup_s", 4.0) or 4.0),
     }
 
 
@@ -1463,6 +1467,18 @@ async def put_wake_word(body: WakeWordBody, request: Request) -> dict[str, objec
     from dodaios.speech.wake_phrase import resolve_wake_plan
 
     engine = body.engine.strip().lower()
+    # Phase 4 product guard: a phrase the room itself says cannot be told apart
+    # from one the person says. Reported, never enforced — the runtime gates
+    # decide, and the phrase stays the person's choice (AP-27).
+    from dodaios.speech.wake_phrase_quality import assess_phrase_quality
+
+    phrase_quality = assess_phrase_quality(body.phrase)
+    if phrase_quality is not None:
+        log.info(
+            "wake-word quality hint (%s) for the saved phrase: %s",
+            phrase_quality.code,
+            phrase_quality.message,
+        )
     if engine not in WAKE_ENGINES:
         raise HTTPException(
             status_code=400,
@@ -1605,6 +1621,11 @@ async def put_wake_word(body: WakeWordBody, request: Request) -> dict[str, objec
         # the user's language (``WAKE_PLAN_MESSAGE_CODES``); ``message`` stays.
         "message_code": plan.message_code if plan is not None else "",
         "message_params": dict(plan.message_params) if plan is not None else {},
+        # None = no hint. A dict = the saved phrase is a media quote or made of
+        # everyday words; the Settings panel shows it next to the saved phrase.
+        "phrase_quality": (
+            phrase_quality.to_dict() if phrase_quality is not None else None
+        ),
         "persisted": persisted,
         # When live-applied, the running pipeline already swapped the detector;
         # no restart needed. Otherwise it takes effect on the next voice start.
@@ -1747,6 +1768,115 @@ async def download_wake_model(request: Request) -> dict[str, object]:
         ),
         "message_code": "model_ready" if present else "model_download_failed",
     }
+
+
+class WakeStrictModeBody(BaseModel):
+    enabled: bool
+
+
+@router.post("/wake-word/strict-mode")
+def set_wake_strict_mode(body: WakeStrictModeBody, request: Request) -> dict[str, object]:
+    """Turn the opt-in Strict mode ON/OFF (Phase 4, docs/plans/wake-false-activation.md).
+
+    Strict mode delays opening a voice session until the person speaks a short
+    follow-up, so a TV in the room saying the wake phrase cannot open one on its
+    own. Off by default: it costs a pause on every genuine bare wake, which is
+    only worth it in a room whose media talks.
+
+    Persisting is best-effort and reported, exactly like the activation switch
+    (an unwritable jarvis.toml must never end a settings save with a 500). The
+    live apply is a flip on the armed detector, never a microphone reload.
+    """
+    persisted = False
+    try:
+        from dodaios.core import config_writer
+
+        config_writer.set_wake_strict_mode(bool(body.enabled))
+        persisted = True
+    except Exception:  # noqa: BLE001 — best-effort, reported not raised
+        log.warning("wake strict-mode persist failed", exc_info=True)
+    # Best-effort in-memory update so a later cfg read agrees pre-restart.
+    cfg = _config(request)
+    ww = getattr(getattr(cfg, "trigger", None), "wake_word", None)
+    if ww is not None:
+        try:
+            ww.strict_mode = bool(body.enabled)
+        except Exception as exc:  # noqa: BLE001 — frozen model is not an error
+            log.debug("in-memory strict_mode update skipped: %s", exc)
+    applied_live = False
+    pipeline = getattr(request.app.state, "speech_pipeline", None)
+    if pipeline is not None and hasattr(pipeline, "set_wake_strict_mode"):
+        try:
+            applied_live = bool(pipeline.set_wake_strict_mode(bool(body.enabled)))
+        except Exception as exc:  # noqa: BLE001 — persistence already succeeded
+            log.warning("wake strict-mode live-apply failed: %s", exc)
+    followup_s = 4.0
+    if ww is not None:
+        try:
+            followup_s = float(getattr(ww, "strict_followup_s", 4.0) or 4.0)
+        except (TypeError, ValueError):
+            followup_s = 4.0
+    return {
+        "ok": True,
+        "enabled": bool(body.enabled),
+        "strict_followup_s": followup_s,
+        "applied_live": applied_live,
+        # A live-applied toggle works right now even when the file write failed;
+        # it just will not survive the next start. Both facts are reported.
+        "restart_required": not applied_live,
+        "persisted": persisted,
+        "message": (
+            ""
+            if persisted
+            else f"The setting could not be saved to jarvis.toml. {LOG_HINT}"
+        ),
+        "message_code": "" if persisted else "activation_not_persisted",
+    }
+
+
+class WakeActivationFeedbackBody(BaseModel):
+    #: "me" = the person really said the phrase, "not_me" = false activation.
+    verdict: Literal["me", "not_me"] = Field(
+        ..., description="Whether this activation was the person (me) or not."
+    )
+
+
+@router.get("/wake-word/activations")
+async def wake_word_activations(limit: int = 20) -> dict[str, object]:
+    """Recent wake candidates with the gate state that decided each one.
+
+    Phase 0 of ``docs/plans/wake-false-activation.md``. Newest first; the ring
+    is bounded (default 50), so an old entry may age out — that is fine for
+    diagnosis and is why feedback on an absent id is a 404, not an error state.
+    """
+    from dodaios.speech.wake_candidates import candidate_log
+
+    try:
+        records = candidate_log().recent(max(1, min(50, int(limit))))
+    except Exception as exc:  # noqa: BLE001 — diagnostics never fail the UI
+        log.debug("wake activations unavailable: %s", exc)
+        records = []
+    return {"ok": True, "count": len(records), "activations": records}
+
+
+@router.post("/wake-word/activations/{candidate_id}/feedback")
+async def wake_word_activation_feedback(
+    candidate_id: str, body: WakeActivationFeedbackBody
+) -> dict[str, object]:
+    """Mark one activation as really the person, or as a false activation."""
+    from dodaios.speech.wake_candidates import candidate_log
+
+    record_log = candidate_log()
+    try:
+        found = record_log.set_feedback(candidate_id, body.verdict)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not found:
+        raise HTTPException(
+            status_code=404,
+            detail="No such wake activation — it may have aged out of the list.",
+        )
+    return {"ok": True, "id": candidate_id, "feedback": body.verdict}
 
 
 @router.post("/wake-word/self-test")
