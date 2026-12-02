@@ -235,11 +235,16 @@ def _model_options(row: dict[str, Any]) -> list[dict[str, Any]]:
         model_id = str(model.get("id") or "")
         if not model_id or model_id in hidden:
             continue
+        # Extract tier from note (e.g., "STANDARD · 1x usage (5 hrs/day)" or "UNLIMITED · Free")
+        note = str(model.get("note") or "")
+        tier = "unlimited" if "UNLIMITED" in note else "session-limited" if "STANDARD" in note else ""
         options.append(
             {
                 "id": model_id,
                 "label": str(model.get("label") or model_id),
                 "efforts": _efforts(model.get("efforts")),
+                "tier": tier,
+                "note": note,
             }
         )
     return options

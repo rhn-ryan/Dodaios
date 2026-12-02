@@ -213,3 +213,69 @@ def discover_codex_models(
     except (OSError, ValueError, TimeoutError) as exc:
         log.debug("Codex model discovery unavailable (%s)", type(exc).__name__)
         return None
+
+
+# Freebuff model catalog (static since Freebuff has no headless model list API)
+_FREEBUFF_MODELS: Rows = [
+    {
+        "id": "deepseek-v4.1-flash-efficient",
+        "label": "DeepSeek V4.1 Flash Efficient • low",
+        "tier": "session-limited",
+        "note": "STANDARD · 1x usage (5 hrs/day), Promotional, Recommended",
+        "multiplier": 1,
+    },
+    {
+        "id": "beam-1.0",
+        "label": "Beam 1.0 • high",
+        "tier": "session-limited",
+        "note": "STANDARD · 3x usage (5 hrs/day), Reflection, coding, New",
+        "multiplier": 3,
+    },
+    # UNLIMITED tier models (from probe fold)
+    {
+        "id": "deepseek-v4.1-flash",
+        "label": "DeepSeek V4.1 Flash • high",
+        "tier": "unlimited",
+        "note": "UNLIMITED · Free, no session limits",
+        "multiplier": 0,
+    },
+]
+
+
+async def _freebuff_doctor_check(argv: list[str], env: dict[str, str], cwd: Path) -> bool:
+    """Run `freebuff doctor` to verify install/auth. Returns True if healthy."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            "doctor",
+            env=env,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=NO_WINDOW_CREATIONFLAGS,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        return proc.returncode == 0
+    except (OSError, TimeoutError, asyncio.TimeoutError):
+        return False
+
+
+def discover_freebuff_models(
+    argv: list[str], env: dict[str, str], cwd: Path, timeout_s: float = 10.0
+) -> Rows | None:
+    """Discover Freebuff models by running `freebuff doctor` health check.
+    
+    Since Freebuff has no headless model list API, we return a static catalog
+    after verifying the CLI is installed and authenticated via `doctor`.
+    """
+    async def bounded() -> Rows | None:
+        healthy = await asyncio.wait_for(_freebuff_doctor_check(argv, env, cwd), timeout_s)
+        if not healthy:
+            return None
+        return _FREEBUFF_MODELS
+
+    try:
+        return asyncio.run(bounded())
+    except (OSError, ValueError, TimeoutError) as exc:
+        log.debug("Freebuff model discovery unavailable (%s)", type(exc).__name__)
+        return None

@@ -75,6 +75,7 @@ Runner = Literal[
     "glm-cli",
     "dsh-cli",
     "cursor-cli",
+    "freebuff-cli",
     # A CLI the user added themselves (``dodaios.workspace.custom_clis``) that
     # declares a headless command; one generic runner serves all of them.
     "custom-cli",
@@ -358,6 +359,21 @@ PROVIDER_ROWS: Final[tuple[ProviderRow, ...]] = (
         # model flag, no session to resume, no tool stream.
         default_model="",
         agent="deepseek-harness",
+    ),
+    ProviderRow(
+        id="freebuff",
+        label="Freebuff",
+        family="freebuff",
+        runner="freebuff-cli",
+        models_source="curated",
+        curated_models=(
+            CuratedModel("deepseek-v4.1-flash-efficient", "DeepSeek V4.1 Flash Efficient • low", note="STANDARD · 1x usage (5 hrs/day), Promotional, Recommended"),
+            CuratedModel("beam-1.0", "Beam 1.0 • high", note="STANDARD · 3x usage (5 hrs/day), Reflection, coding, New"),
+            CuratedModel("deepseek-v4.1-flash", "DeepSeek V4.1 Flash • high", note="UNLIMITED · Free, no session limits"),
+        ),
+        default_model="deepseek-v4.1-flash-efficient",
+        native_resume=True,
+        agent="freebuff",
     ),
     ProviderRow(id="openai", label="OpenAI", family="openai", runner="api", models_source="live"),
     ProviderRow(
