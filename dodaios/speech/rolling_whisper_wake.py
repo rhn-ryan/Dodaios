@@ -43,6 +43,17 @@ from dodaios.plugins.stt.fwhisper import FasterWhisperProvider, TranscribeBusy
 # wake word (design 2026-07-07), so every caller passes the configured
 # phrase's matcher from the wake plan — the same object the prefix verifier
 # uses, so the two STT wake paths can never drift apart (BUG-008).
+from dodaios.speech.wake_candidates import (
+    DECISION_FIRED,
+    DECISION_SUPPRESSED_ECHO,
+    DECISION_SUPPRESSED_NO_FOLLOWUP,
+    DECISION_SUPPRESSED_NO_SPEECH,
+    DECISION_SUPPRESSED_ROOM_NOISE,
+    DECISION_SUPPRESSED_SILENCE,
+    CandidateLog,
+    WakeCandidate,
+    candidate_log,
+)
 from dodaios.speech.wake_constants import (
     STT_HALLUCINATION_RE,
     normalize_phrase_for_match,
@@ -64,6 +75,13 @@ DEBUG_DIR = Path(os.environ.get("JARVIS_DEBUG_DIR", "./data/wake_debug"))
 _DEBUG_WAVS_ENV = os.environ.get("JARVIS_WAKE_DEBUG_WAVS", "").strip().lower() in (
     "1", "true", "yes", "on",
 )
+
+# Strict mode (Phase 4, opt-in) judges the follow-up on audio recorded AFTER
+# the phrase, never on the window that contains the phrase itself — that window
+# always carries the person's speech, so measuring it would confirm every wake
+# instantly and make the mode a no-op. Half a second of fresh audio is enough
+# for the Silero verdict to mean something without eating the whole window.
+_STRICT_MIN_FRESH_S = 0.5
 
 # After this many CONSECUTIVE transcription failures (a timeout = the local
 # Whisper hung, or a "busy" skip because a prior call is wedged holding the
@@ -158,6 +176,30 @@ _RMS_GATE_ABS_MIN = 0.001
 _PEAK_GATE_K = 2.5
 _PEAK_GATE_ABS_MIN = 0.002
 
+# Ambient estimate that can RISE (Phase 3 of the wake RCA). SessionNoiseFloor is
+# deliberately lower-only — it exists to keep a quiet mic working — so it can
+# never describe a LOUD room, which is exactly the reported false-activation
+# condition (charger on, fans at full tilt, TV playing). This second estimate
+# follows the room in both directions, which lets one gate say "this matched
+# window carries no more energy than the room it sits in".
+#
+# Scope is the important part: the gate only applies once the ambient is
+# genuinely loud (``_LOUD_ROOM_AMBIENT``, ~the level where the old echo-confirm
+# bypass kicked in). A quiet room can never be "too loud to wake", so the
+# quiet-mic recall contract is untouched by construction. The margin is
+# deliberately small (1.15x, ~1.2 dB) rather than a textbook 6 dB: a genuine
+# wake over a loud room measured live at 0.027-0.12 rms against ~0.02 room
+# noise is only 1.35x-6x, and a 2x bar would have suppressed real wakes. The
+# gate is a floor on "is there any speech energy above the room", not a
+# voice-activity classifier — the speech-likeness gate above it does that job.
+# Slow attack, faster release (the order matters). A person speaking over a
+# loud room must NOT drag the estimate up to their own voice, or the wake ends
+# up "too loud to hear" — the reason the rise is a fifth of the fall.
+_AMBIENT_ALPHA_RISE = 0.02   # slow toward a louder room
+_AMBIENT_ALPHA_FALL = 0.08   # quicker back down when the room calms
+_LOUD_ROOM_AMBIENT = 0.012
+_LOUD_ROOM_SNR_MIN = 1.15
+
 
 class SessionNoiseFloor:
     """EMA estimate of the session's noise floor over per-window RMS values.
@@ -195,6 +237,67 @@ class SessionNoiseFloor:
         if configured <= 0.0:
             return configured
         return min(configured, max(k * self._floor, abs_min))
+
+
+class AmbientNoise:
+    """Session-relative ambient level that may RISE as well as fall.
+
+    ``SessionNoiseFloor`` is lower-only on purpose (a quiet mic must keep
+    working), so it can never describe a loud room — the reported
+    false-activation condition. This estimate follows the room both ways and
+    answers one question at the match site: does this matched window carry any
+    more energy than the room it sits in?
+
+    Counting runs on the RAW per-window RMS, before peak normalisation, for
+    every polled window (speech included): in a loud room most windows are
+    noise, so the estimate converges on the room and a genuine wake still lands
+    above it, while the slow fall-back keeps a second of silence from erasing
+    what the room is actually doing.
+    """
+
+    def __init__(
+        self,
+        initial: float = _FLOOR_INIT,
+        alpha_rise: float = _AMBIENT_ALPHA_RISE,
+        alpha_fall: float = _AMBIENT_ALPHA_FALL,
+        abs_min: float = _FLOOR_ABS_MIN,
+    ) -> None:
+        self._ambient = float(initial)
+        self._alpha_rise = float(alpha_rise)
+        self._alpha_fall = float(alpha_fall)
+        self._abs_min = float(abs_min)
+
+    @property
+    def ambient(self) -> float:
+        return self._ambient
+
+    @property
+    def is_loud(self) -> bool:
+        """True once the room is loud enough for the room-noise gate to apply."""
+        return self._ambient >= _LOUD_ROOM_AMBIENT
+
+    def update(self, rms: float) -> None:
+        alpha = self._alpha_rise if rms > self._ambient else self._alpha_fall
+        self._ambient = max(
+            (1.0 - alpha) * self._ambient + alpha * float(rms), self._abs_min
+        )
+
+    def snr(self, rms: float) -> float:
+        """Window RMS relative to the ambient estimate (1.0 = at the room level)."""
+        if self._ambient <= 0.0:
+            return float("inf")
+        return float(rms) / self._ambient
+
+    def is_room_noise(self, rms: float, reference: float | None = None) -> bool:
+        """True when a LOUD room's matched window is indistinguishable from it.
+
+        ``reference`` lets the caller judge a window against the room level as
+        it was BEFORE that window contributed to the estimate.
+        """
+        level = self._ambient if reference is None else float(reference)
+        if level < _LOUD_ROOM_AMBIENT:
+            return False
+        return float(rms) < level * _LOUD_ROOM_SNR_MIN
 
 
 def _save_wav(pcm_bytes: bytes, sample_rate: int, path: Path) -> None:
@@ -335,6 +438,31 @@ class RollingWhisperWake:
         # carries a speech burst above this floor (see _MATCH_MIN_SPEECH_RMS).
         # <= 0 disables the gate (tests that inject pre-transcribed text).
         match_min_rms: float = _MATCH_MIN_SPEECH_RMS,
+        # Speech-likeness scorer (Phase 2): any object exposing
+        # ``measure(float32 samples) -> SpeechWindow | None``. ``None`` builds
+        # the bundled-Silero default; a scorer that cannot measure returns
+        # ``None`` and every gate that needs it passes (fail-open — a missing
+        # VAD must never brick the wake word). Tests inject a stub here.
+        speech_likelihood: Any | None = None,
+        # Candidate diagnostics ring (Phase 0). Defaults to the process-wide
+        # log under the app data dir; None-value records are never written.
+        candidates: CandidateLog | None = None,
+        # The configured wake phrase, recorded with each candidate so a log line
+        # explains itself after the phrase is renamed.
+        phrase: str = "",
+        # Phase 4 optional Strict mode (docs/plans/wake-false-activation.md).
+        # OFF by default. When on, a match that passed EVERY gate does not fire
+        # yet: the person hears ``on_followup_needed`` and must speak within
+        # ``strict_followup_s``; if the window stays speechless the match was
+        # the room (a TV saying the phrase) and no session opens. This is for
+        # media-talking rooms — it costs a pause on every genuine bare wake.
+        strict_mode: bool = False,
+        strict_followup_s: float = 4.0,
+        # Played once when a match enters the Strict-mode confirmation window.
+        # The cue is what makes the delay fair: without it the person cannot
+        # know that speaking is what confirms the wake. Async, awaited in the
+        # poll loop; any failure is swallowed (an earcon must never cost a wake).
+        on_followup_needed: Any | None = None,
     ) -> None:
         self._stt = stt
         self._pattern = pattern
@@ -362,6 +490,24 @@ class RollingWhisperWake:
         self._match_min_rms = float(match_min_rms)
         # Session-relative gate calibration — see SessionNoiseFloor above.
         self._noise_floor = SessionNoiseFloor()
+        # Room level that may rise, for the loud-room gate (see AmbientNoise).
+        self._ambient = AmbientNoise()
+        self._phrase = str(phrase or "")
+        # Injected scorer, or the bundled-Silero default (constructed lazily —
+        # it only loads its ONNX session on first measurement).
+        if speech_likelihood is None:
+            from dodaios.audio.vad import SpeechLikelihood
+
+            speech_likelihood = SpeechLikelihood()
+        self._speech = speech_likelihood
+        self._candidates = candidates if candidates is not None else candidate_log()
+        # Strict mode (Phase 4, opt-in). The window is clamped for the same
+        # reason the config field is: a 0 s window is a silent no-op and a
+        # 30 s one keeps the microphone "confirming" long after the person
+        # walked away.
+        self._strict_mode = bool(strict_mode)
+        self._strict_followup_s = min(10.0, max(1.0, float(strict_followup_s)))
+        self._on_followup_needed = on_followup_needed
         # Statistics for the heartbeat
         self._chunks_seen = 0
         self._total_bytes = 0
@@ -385,6 +531,44 @@ class RollingWhisperWake:
         self._stat_suppressed_cooldown = 0
         self._stat_suppressed_echo = 0
         self._stat_suppressed_silence = 0
+        self._stat_suppressed_no_speech = 0
+        self._stat_suppressed_room_noise = 0
+        self._stat_suppressed_no_followup = 0
+
+    def _record_candidate(self, candidate: WakeCandidate) -> None:
+        """Log one candidate decision and keep it for the Settings list.
+
+        Phase 0 of the wake RCA: a false activation must be diagnosable after
+        the fact. One INFO line carries every gate input, so a live log answers
+        "why did that fire" without a debugger, and the same record lands in the
+        bounded ring the API/UI reads. Diagnostics only — every failure here is
+        swallowed, because losing a log line must never cost a wake.
+        """
+        try:
+            if len(candidate.transcript) > 240:
+                candidate.transcript = candidate.transcript[:240] + "…"
+            log.info(
+                "wake-candidate: %s match=%r rms=%.4f peak=%.3f gate=%.4f "
+                "floor=%.4f ambient=%.4f snr=%.2f speech=%dms cov=%.2f "
+                "conf=%.2f echo=%s transcript=%r reason=%s",
+                candidate.decision or "unknown",
+                candidate.match,
+                candidate.rms,
+                candidate.peak,
+                candidate.match_gate,
+                candidate.noise_floor,
+                candidate.ambient,
+                candidate.snr,
+                candidate.speech_ms,
+                candidate.speech_coverage,
+                candidate.confidence,
+                candidate.echo_confirm or "-",
+                candidate.transcript,
+                candidate.reason,
+            )
+            self._candidates.record(candidate)
+        except Exception as exc:  # noqa: BLE001 — a record must never break the wake
+            log.debug("wake-candidate not recorded: %s", exc)
 
     def _effective_min_rms(self) -> float:
         return self._noise_floor.gate(self._min_rms, _RMS_GATE_K, _RMS_GATE_ABS_MIN)
@@ -420,11 +604,20 @@ class RollingWhisperWake:
             "suppressed_cooldown": self._stat_suppressed_cooldown,
             "suppressed_echo": self._stat_suppressed_echo,
             "suppressed_silence": self._stat_suppressed_silence,
+            "suppressed_no_speech": self._stat_suppressed_no_speech,
+            "suppressed_room_noise": self._stat_suppressed_room_noise,
+            "suppressed_no_followup": self._stat_suppressed_no_followup,
         }
 
     async def _is_prompt_echo(
-        self, match: Any, window_text: str, pcm_bytes: bytes, *, window_rms: float
-    ) -> bool:
+        self,
+        match: Any,
+        window_text: str,
+        pcm_bytes: bytes,
+        *,
+        window_rms: float,
+        speech: Any = None,
+    ) -> tuple[bool, str]:
         """True when a matched candidate is the bias prompt ECHOING, not speech.
 
         Ghost-activation forensic (live log 2026-07-02, five activations in
@@ -451,19 +644,40 @@ class RollingWhisperWake:
         genuine wake (live recall-kill 2026-07-02). "Heard any real speech" is
         the only safe test here; the word-agnostic SILENCE guard is the raw
         energy gate at the match site (``_match_min_rms``), not this transcript.
+
+        Returns ``(is_echo, what_the_confirm_did)`` — the second value exists so
+        the candidate record (Phase 0) can show whether the confirm ran or was
+        skipped, which is the one thing that made the loud-room misfires
+        undiagnosable.
         """
         bias = getattr(self._stt, "bias_prompt", None)
         if not bias:
-            return False  # unprimed model -> echoes are impossible
-        # Latency fast-path: a clearly-loud window is real speech, not a silence
-        # echo — accept without the ~0.5 s second transcription. Below the bar
-        # the confirm still runs (the borderline band).
-        if window_rms >= _ECHO_CONFIRM_SKIP_RMS:
-            return False
+            return False, "unsupported"  # unprimed model -> echoes are impossible
         window_tokens = normalize_phrase_for_match(window_text)
         matched_tokens = normalize_phrase_for_match(match.group(0))
         if len(window_tokens) > len(matched_tokens):
-            return False  # real speech around the phrase -> not an echo
+            return False, "skipped_context"  # speech around the phrase -> no echo
+        # Latency fast-path: a clearly-loud window IS real speech — but only if
+        # something other than level says so. Loudness alone used to be enough
+        # (`rms >= 0.02 => not an echo`), which skipped the confirm for exactly
+        # the windows a loud room produces: fans and charger whine clear 0.02 on
+        # their own, so the one gate that separates a spoken wake from a primed
+        # echo was disabled whenever the room was noisy (the reported bug).
+        # Now the fast path needs the speech-likeness gate to confirm sustained
+        # speech; loud noise falls through to the unbiased pass.
+        if window_rms >= _ECHO_CONFIRM_SKIP_RMS:
+            if speech is not None and getattr(speech, "has_sustained_speech", False):
+                return False, "skipped_loud"
+            if speech is None:
+                # No scorer: keep the old latency behaviour rather than adding
+                # an unverified second pass to every loud window.
+                return False, "skipped_loud"
+            log.info(
+                "echo-confirm: loud window (rms=%.4f) with no sustained speech "
+                "(%s) — running the unbiased pass instead of trusting the level",
+                window_rms,
+                getattr(speech, "as_dict", lambda: {})(),
+            )
         try:
             timeout_s = self._transcribe_timeout_s
             if timeout_s > 0:
@@ -480,13 +694,13 @@ class RollingWhisperWake:
                     ignore_initial_prompt=True,
                 )
         except TypeError:
-            return False  # provider has no unbiased pass -> legacy behaviour
+            return False, "unsupported"  # no unbiased pass -> legacy behaviour
         except Exception as exc:  # noqa: BLE001 — fail-open, never eat a wake
             log.warning(
                 "echo-confirm: unbiased pass failed (%s) — accepting the wake",
                 exc,
             )
-            return False
+            return False, "ran"
         # ``raw_text`` first: providers now clean their transcript, and wake
         # verification must judge what the recognizer EMITTED, not an edited
         # version of it. A cleaned string would also break the pairing with the
@@ -499,13 +713,43 @@ class RollingWhisperWake:
             log.info(
                 "echo-confirm: unprimed ear heard %r — genuine wake", unbiased[:60]
             )
-            return False
+            return False, "ran"
         log.info(
             "echo-confirm: SUPPRESSED prompt echo — biased transcript was "
             "exactly the phrase but the unprimed ear heard %r",
             unbiased[:60],
         )
-        return True
+        return True, "ran"
+
+    def set_strict_mode(
+        self, enabled: bool, *, followup_s: float | None = None
+    ) -> None:
+        """Live-apply the opt-in Strict mode (safe from another thread).
+
+        Only flips what happens AFTER a match, so the armed detector and the
+        open microphone are left alone — no audio is dropped by a settings
+        switch. A window already waiting for its follow-up keeps its deadline.
+        """
+        self._strict_mode = bool(enabled)
+        if followup_s is not None:
+            self._strict_followup_s = min(10.0, max(1.0, float(followup_s)))
+
+    async def _play_followup_cue(self) -> None:
+        """Signal that Strict mode is waiting for the spoken follow-up.
+
+        Awaited once per confirmation window. Never raises: a failed earcon
+        (no output device, muted UI, a headless host) must not cost the wake —
+        the window still runs, the person just hears nothing.
+        """
+        callback = self._on_followup_needed
+        if callback is None:
+            return
+        try:
+            result = callback()
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception as exc:  # noqa: BLE001 — the cue is never load-bearing
+            log.debug("rolling-whisper: follow-up cue failed: %s", exc)
 
     async def detect(
         self, chunks: AsyncIterator[AudioChunk]
@@ -529,6 +773,10 @@ class RollingWhisperWake:
         # list so the consumer closure mutates it in place without ``nonlocal``.
         buffer: deque[np.ndarray] = deque()
         buf_len = [0]
+        # Monotonic sample counter across the whole session. Strict mode uses it
+        # to slice the portion of the rolling window recorded AFTER the phrase
+        # (see _STRICT_MIN_FRESH_S).
+        total_samples = [0]
         # Monotonic audio revision shared with the poll task. A stalled source
         # leaves the rolling window unchanged; re-transcribing that identical
         # PCM every poll only burns inference/API capacity and can delay the
@@ -543,6 +791,7 @@ class RollingWhisperWake:
                     samples = pcm_bytes_to_np(chunk.pcm)
                     buffer.append(samples)
                     buf_len[0] += len(samples)
+                    total_samples[0] += len(samples)
                     buffer_revision[0] += 1
 
                     # Update heartbeat statistics (live RMS per chunk)
@@ -612,6 +861,12 @@ class RollingWhisperWake:
         # transcript + when it was seen (see the join at the match site).
         prev_tail = ""
         prev_tail_t = 0.0
+        # Strict mode (Phase 4, opt-in) confirmation state: the candidate whose
+        # gates all passed (not yet a decision), the sample counter at that
+        # moment, and the deadline the person must speak by.
+        strict_pending: WakeCandidate | None = None
+        strict_start_samples = 0
+        strict_deadline = 0.0
 
         # Boot serialisation state — see the warm gate inside the poll loop.
         warm_wait_t0 = time.time()
@@ -794,7 +1049,89 @@ class RollingWhisperWake:
                 # (quiet windows only — see SessionNoiseFloor), which scales
                 # the energy gates down on a quiet mic, lower-only.
                 rms = float(np.sqrt(np.mean(audio_np * audio_np) + 1e-12))
+                # The room level BEFORE this window can bias it (see AmbientNoise).
+                ambient_before = self._ambient.ambient
+                self._ambient.update(rms)
                 self._noise_floor.update(rms)
+
+                # Strict mode (Phase 4, opt-in) confirmation window. A match
+                # that passed every gate is still only a candidate here: the
+                # person heard the cue and the session opens only once audio
+                # recorded AFTER the phrase contains speech. A silent window
+                # means the room said the phrase (a TV, a video call) and the
+                # person did not.
+                #
+                # Judged on speech-likeness alone, never on transcript content:
+                # the follow-up IS the person's real request, which by design
+                # does not contain the wake phrase (AP-27). Runs before the
+                # energy gates because the follow-up may arrive at whatever
+                # volume the person speaks at.
+                if strict_pending is not None:
+                    fresh = len(audio_np) - max(
+                        0, total_samples[0] - strict_start_samples
+                    )
+                    if fresh >= int(self._sample_rate * _STRICT_MIN_FRESH_S):
+                        follow_speech = None
+                        try:
+                            follow_speech = self._speech.measure(audio_np[-fresh:])
+                        except Exception as exc:  # noqa: BLE001 — never brick
+                            log.debug(
+                                "rolling-whisper: follow-up speech-likeness "
+                                "failed: %s",
+                                exc,
+                            )
+                            follow_speech = None
+                        sustained = getattr(
+                            follow_speech, "has_sustained_speech", None
+                        )
+                        if sustained is not False:
+                            # Heard a spoken follow-up — or the scorer has no
+                            # verdict, which fails OPEN (same rule as every
+                            # other VAD gate): strict mode may never cost a
+                            # wake it cannot judge.
+                            candidate = strict_pending
+                            strict_pending = None
+                            last_trigger_t = now
+                            self._stat_matched += 1
+                            candidate.decision = DECISION_FIRED
+                            candidate.reason = (
+                                "strict mode: spoken follow-up heard"
+                                if sustained
+                                else "strict mode: no speech verdict — accepted"
+                            )
+                            self._record_candidate(candidate)
+                            log.info(
+                                "rolling-whisper: WAKE matched %r — strict-mode "
+                                "follow-up confirmed (%.2f s after the phrase)",
+                                candidate.match,
+                                now - (strict_deadline - self._strict_followup_s),
+                            )
+                            yield candidate.match
+                            continue
+                    if now >= strict_deadline:
+                        candidate = strict_pending
+                        strict_pending = None
+                        # A media loop that repeats the phrase must not re-cue
+                        # every few seconds: the rejection enters the normal
+                        # wake cooldown, exactly like a fired wake does.
+                        last_trigger_t = now
+                        self._stat_suppressed_no_followup += 1
+                        candidate.decision = DECISION_SUPPRESSED_NO_FOLLOWUP
+                        candidate.reason = (
+                            "strict mode: no spoken follow-up within "
+                            f"{self._strict_followup_s:.0f} s"
+                        )
+                        self._record_candidate(candidate)
+                        log.info(
+                            "rolling-whisper: SUPPRESSED match %r — strict mode "
+                            "heard no follow-up within %.1f s (the room said "
+                            "the phrase, the person did not)",
+                            candidate.match,
+                            self._strict_followup_s,
+                        )
+                        continue
+                    continue
+
                 if rms < self._effective_min_rms():
                     self._stat_gated_rms += 1
                     continue
@@ -954,6 +1291,20 @@ class RollingWhisperWake:
                 prev_tail_t = now
                 m = self._pattern.search(joined)
                 if m:
+                    candidate = WakeCandidate(
+                        engine="stt_match",
+                        phrase=self._phrase,
+                        transcript=joined,
+                        match=m.group(0),
+                        rms=rms,
+                        peak=peak,
+                        noise_floor=self._noise_floor.floor,
+                        match_gate=self._effective_match_min_rms(),
+                        ambient=ambient_before,
+                        snr=self._ambient.snr(rms),
+                        confidence=float(getattr(transcript, "confidence", 0.0) or 0.0),
+                        no_speech_probs=_segment_no_speech_probs(transcript),
+                    )
                     # Silence gate (BEFORE the bias-echo confirm, zero STT cost):
                     # a match on a near-silent window is a bias-prompt
                     # hallucination, not a spoken wake — the "fires out of
@@ -963,27 +1314,179 @@ class RollingWhisperWake:
                     # exact-phrase echo confirm misses: a hallucination with
                     # extra invented words (which skips the confirm) or one the
                     # confirm accepts because its second pass errored.
-                    match_gate = self._effective_match_min_rms()
+                    match_gate = candidate.match_gate
                     if match_gate > 0.0 and rms < match_gate:
                         self._stat_suppressed_silence += 1
+                        candidate.decision = DECISION_SUPPRESSED_SILENCE
+                        candidate.reason = (
+                            f"window rms {rms:.4f} below the silence gate "
+                            f"{match_gate:.4f}"
+                        )
                         log.info(
                             "rolling-whisper: SUPPRESSED near-silent match %r in "
                             "%r (rms=%.4f < %.4f) — bias-prompt hallucination on "
                             "silence, not a spoken wake",
                             m.group(0), joined, rms, match_gate,
                         )
+                        self._record_candidate(candidate)
                         continue
+                    # Speech-likeness (Phase 2), scored on the RAW window — never
+                    # the peak-normalised one, whose whole job is to lift quiet
+                    # audio toward speech level. One pass serves both the
+                    # loud-room gate below and the echo confirm's latency fast
+                    # path. Fail-open: no scorer, no measurement, or no verdict
+                    # means every gate that needs it passes.
+                    speech = None
+                    try:
+                        if self._speech is not None:
+                            speech = self._speech.measure(audio_np)
+                    except Exception as exc:  # noqa: BLE001 — never brick the wake
+                        log.debug("rolling-whisper: speech-likeness failed: %s", exc)
+                        speech = None
+                    if speech is not None:
+                        candidate.speech_ms = int(getattr(speech, "speech_ms", -1))
+                        candidate.speech_coverage = float(
+                            getattr(speech, "coverage", -1.0)
+                        )
+                    # Loud-room gate (Phase 3): in a room that is loud on its
+                    # own, a matched window carrying no more energy than the
+                    # room is the room talking, not a wake. Only ever armed when
+                    # the ambient is genuinely loud, so a quiet mic keeps the
+                    # full quiet-wake band (see _LOUD_ROOM_AMBIENT).
+                    if self._ambient.is_room_noise(rms, ambient_before):
+                        self._stat_suppressed_room_noise += 1
+                        candidate.decision = DECISION_SUPPRESSED_ROOM_NOISE
+                        candidate.reason = (
+                            f"window rms {rms:.4f} is at the loud room level "
+                            f"{ambient_before:.4f} (needs "
+                            f"{_LOUD_ROOM_SNR_MIN:.2f}x)"
+                        )
+                        log.info(
+                            "rolling-whisper: SUPPRESSED match %r in %r — window "
+                            "rms %.4f is not above the loud room level %.4f",
+                            m.group(0), joined, rms, ambient_before,
+                        )
+                        self._record_candidate(candidate)
+                        continue
+                    # Speech-likeness gate (Phase 2), LOUD ROOMS ONLY: a fan,
+                    # charger or hum window carries energy but no sustained
+                    # speech, which is exactly how the reported false fires get
+                    # through.
+                    #
+                    # Scoping this to a loud room is deliberate and narrower than
+                    # the plan's "before trusting a match": in a quiet room the
+                    # silence gate and the echo confirm already separate speech
+                    # from hallucination, and demanding Silero speech there would
+                    # add a way for a quiet genuine wake to die — the repeated
+                    # "only wakes when I shout" regression this codebase keeps
+                    # fighting (see _MATCH_MIN_SPEECH_RMS). A loud room cannot
+                    # hide that trade-off: it IS the reported condition, and a
+                    # window that Whisper heard the phrase in almost always
+                    # carries 250 ms of real speech if a person said it.
+                    # Suppressions above 0.012 ambient are therefore accepted as
+                    # the price of killing the fan/charger fires.
+                    sustained = getattr(speech, "has_sustained_speech", None)
+                    if (
+                        sustained is False
+                        and ambient_before >= _LOUD_ROOM_AMBIENT
+                    ):
+                        self._stat_suppressed_no_speech += 1
+                        candidate.decision = DECISION_SUPPRESSED_NO_SPEECH
+                        candidate.reason = (
+                            f"only {candidate.speech_ms} ms of speech-like audio "
+                            f"in the window (coverage "
+                            f"{candidate.speech_coverage:.2f})"
+                        )
+                        log.info(
+                            "rolling-whisper: SUPPRESSED match %r in %r — no "
+                            "sustained speech in the window (%d ms, coverage "
+                            "%.2f, rms=%.4f)",
+                            m.group(0), joined, candidate.speech_ms,
+                            candidate.speech_coverage, rms,
+                        )
+                        self._record_candidate(candidate)
+                        continue
+                    # Does the window contain the phrase and nothing else? The
+                    # window's own transcript, not a join with a previous
+                    # window's tail — the same text the echo gate judges below.
+                    phrase_only = len(
+                        normalize_phrase_for_match(text)
+                    ) == len(normalize_phrase_for_match(m.group(0)))
                     # Bias-echo gate: a candidate whose transcript is EXACTLY
                     # the primed phrase may be the initial_prompt echoing on
                     # noise (ghost activations, live 2026-07-02). One unbiased
                     # second pass over the same window separates the two.
-                    if await self._is_prompt_echo(
-                        m, text, pcm_bytes, window_rms=rms
-                    ):
+                    is_echo, echo_state = await self._is_prompt_echo(
+                        m, text, pcm_bytes, window_rms=rms, speech=speech
+                    )
+                    candidate.echo_confirm = echo_state
+                    if is_echo:
                         self._stat_suppressed_echo += 1
+                        candidate.decision = DECISION_SUPPRESSED_ECHO
+                        candidate.reason = (
+                            "biased transcript was exactly the phrase and the "
+                            "unprimed ear heard nothing"
+                        )
+                        self._record_candidate(candidate)
+                        continue
+                    # Two-signal confirmation (Phase 4). An EXACT-phrase-only
+                    # candidate bypasses context entirely, and on a biased
+                    # decoder that is the shape of both a genuine bare wake and
+                    # a prompt echo that the unbiased pass happened to answer
+                    # with a random word. The unbiased pass is one independent
+                    # signal; the speech-likeness verdict is the second. Demand
+                    # both before firing this shape. Only for a biased decoder
+                    # (no prompt, no echo) and only when the scorer HAS a
+                    # verdict — a missing engine still fails open, so this can
+                    # never brick the wake word. In a loud room the no-speech
+                    # case was already suppressed above, so this closes the
+                    # quiet-room version of the same ghost.
+                    if (
+                        phrase_only
+                        and getattr(self._stt, "bias_prompt", None)
+                        and speech is not None
+                        and getattr(speech, "has_sustained_speech", None) is False
+                    ):
+                        self._stat_suppressed_no_speech += 1
+                        candidate.decision = DECISION_SUPPRESSED_NO_SPEECH
+                        candidate.reason = (
+                            "exact-phrase-only match without a second speech "
+                            f"signal ({candidate.speech_ms} ms of speech-like "
+                            f"audio, coverage {candidate.speech_coverage:.2f})"
+                        )
+                        log.info(
+                            "rolling-whisper: SUPPRESSED exact-phrase-only match "
+                            "%r — the unprimed ear heard speech but the window "
+                            "carries none (%d ms, coverage %.2f, rms=%.4f)",
+                            m.group(0), candidate.speech_ms,
+                            candidate.speech_coverage, rms,
+                        )
+                        self._record_candidate(candidate)
+                        continue
+                    # Strict mode (Phase 4, opt-in): the gates are all green,
+                    # but the session opens only after the person speaks. The
+                    # cue tells them so; the confirmation window itself is
+                    # handled at the top of the loop. Without a speech scorer
+                    # there is nothing to judge with, so the mode fails open
+                    # and this wake fires exactly like a normal one.
+                    if self._strict_mode and self._speech is not None:
+                        strict_pending = candidate
+                        strict_start_samples = total_samples[0]
+                        strict_deadline = now + self._strict_followup_s
+                        log.info(
+                            "rolling-whisper: match %r passed every gate — "
+                            "strict mode, waiting up to %.1f s for a spoken "
+                            "follow-up",
+                            m.group(0),
+                            self._strict_followup_s,
+                        )
+                        await self._play_followup_cue()
                         continue
                     self._stat_matched += 1
                     last_trigger_t = now
+                    candidate.decision = DECISION_FIRED
+                    candidate.reason = "all wake gates passed"
+                    self._record_candidate(candidate)
                     log.info(
                         "rolling-whisper: WAKE matched %r in %r", m.group(0), joined
                     )

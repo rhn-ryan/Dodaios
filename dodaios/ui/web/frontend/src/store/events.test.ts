@@ -12,6 +12,8 @@
  */
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  deepLinkFromPath,
+  initialSectionFromLocation,
   initialSectionFromSearch,
   soloWindowFromSearch,
   useEventStore,
@@ -30,6 +32,27 @@ describe("initial section deep links", () => {
     );
     expect(initialSectionFromSearch("?view=chats")).toBe("chats");
     expect(initialSectionFromSearch("?view=settings")).toBe("settings");
+  });
+
+  it("opens the activations list at /activations (asked live 2026-12-03)", () => {
+    // The path named no screen, so the shell opened on the default section
+    // and the address showed nothing.
+    expect(deepLinkFromPath("/activations")).toEqual({
+      section: "settings",
+      jump: "wake-word-activations",
+    });
+    expect(initialSectionFromLocation("/activations", "")).toBe("settings");
+    expect(initialSectionFromLocation("/Activations/", "?view=chats")).toBe(
+      "settings",
+    );
+  });
+
+  it("keeps the query-parameter rules for a path that names no screen", () => {
+    expect(deepLinkFromPath("/")).toBeNull();
+    expect(deepLinkFromPath("/chat")).toBeNull();
+    expect(initialSectionFromLocation("/", "?view=skills")).toBe("skills");
+    expect(initialSectionFromLocation("/elsewhere", "?doc=x")).toBe("docs");
+    expect(initialSectionFromLocation("/elsewhere", "")).toBe("chats");
   });
 
   it("falls through an invalid ?view= to the older rules", () => {

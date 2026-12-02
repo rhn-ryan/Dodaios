@@ -19,6 +19,49 @@ export interface WakeWordConfig {
   // The activation master switch: true = always-on wake word (needs a local
   // model for the user's word), false = Call shortcut only.
   enabled: boolean;
+  // Opt-in Strict mode: a wake waits for a short spoken follow-up before a
+  // session opens, so a TV saying the phrase cannot open one by itself.
+  strict_mode?: boolean;
+  strict_followup_s?: number;
+}
+
+/**
+ * One stored wake candidate — the diagnostics ring in
+ * dodaios/speech/wake_candidates.py. Numbers and a transcript only, never
+ * audio. `decision` is "fired" or a `suppressed_*` string.
+ */
+export interface WakeActivation {
+  id: string;
+  at: number;
+  engine: string;
+  phrase: string;
+  transcript: string;
+  match: string;
+  rms: number;
+  peak: number;
+  noise_floor: number;
+  match_gate: number;
+  ambient: number;
+  snr: number;
+  speech_ms: number;
+  speech_coverage: number;
+  confidence: number;
+  echo_confirm: string;
+  decision: string;
+  reason: string;
+  // "" until the person answers; then "me" or "not_me".
+  feedback: string;
+}
+
+export interface WakeStrictModeResult {
+  ok: boolean;
+  enabled: boolean;
+  strict_followup_s: number;
+  applied_live: boolean;
+  restart_required: boolean;
+  persisted: boolean;
+  message: string;
+  message_code?: string;
 }
 
 /**
@@ -54,6 +97,14 @@ export interface WakeWordSaveResult {
   message_params?: Record<string, string>;
   persisted: boolean;
   restart_required: boolean;
+  // Product guard (Phase 4): the saved phrase is a known film/song line
+  // (`media_quote`) or made only of everyday words (`too_common`). A hint, not
+  // a rejection; `message` is the English sentence when no translation exists.
+  phrase_quality?: {
+    code: string;
+    message: string;
+    suggestion: string;
+  } | null;
 }
 
 export interface WakeActivationResult {
@@ -174,7 +225,74 @@ export function useWakeWord() {
     [],
   );
 
-  return { config, loading, error, refetch, saveWakeWord, setWakeLanguage, setWakeActivation };
+  // Opt-in Strict mode: a wake waits for a spoken follow-up before a session
+  // opens. Applies to the armed detector without reopening the microphone.
+  const setWakeStrictMode = useCallback(
+    async (enabled: boolean): Promise<WakeStrictModeResult> => {
+      const res = await fetch("/api/settings/wake-word/strict-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body.detail ?? `HTTP ${res.status}`);
+      }
+      window.dispatchEvent(new CustomEvent("jarvis:wake-word-changed"));
+      return body as WakeStrictModeResult;
+    },
+    [],
+  );
+
+  // Recent wake activations (newest first) with the gate state behind each one.
+  // Diagnostics only: an empty list is normal on a fresh install or after the
+  // ring aged out, never an error the panel has to apologise for.
+  const fetchActivations = useCallback(
+    async (limit = 20): Promise<WakeActivation[]> => {
+      const res = await fetch(
+        `/api/settings/wake-word/activations?limit=${encodeURIComponent(limit)}`,
+      );
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body.detail ?? `HTTP ${res.status}`);
+      }
+      return (body.activations ?? []) as WakeActivation[];
+    },
+    [],
+  );
+
+  // "That was me" / "That wasn't me" on one activation. Returns false when the
+  // record already aged out of the bounded ring (the panel just refreshes).
+  const setActivationFeedback = useCallback(
+    async (id: string, verdict: "me" | "not_me"): Promise<boolean> => {
+      const res = await fetch(
+        `/api/settings/wake-word/activations/${encodeURIComponent(id)}/feedback`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ verdict }),
+        },
+      );
+      if (res.status === 404) return false;
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail ?? `HTTP ${res.status}`);
+      return true;
+    },
+    [],
+  );
+
+  return {
+    config,
+    loading,
+    error,
+    refetch,
+    saveWakeWord,
+    setWakeLanguage,
+    setWakeActivation,
+    setWakeStrictMode,
+    fetchActivations,
+    setActivationFeedback,
+  };
 }
 
 /**

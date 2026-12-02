@@ -81,6 +81,9 @@ const ROW_GROUPS: Record<string, string> = {
   volume: "voice",
   "audio-devices": "voice",
   more: "app",
+  // The activations list sits at the bottom of the Wake Word card and carries
+  // its own anchor, so `/activations` scrolls to the list itself.
+  "wake-word-activations": "wake-word",
 };
 
 /** The slice that shows a group or row anchor; the first slice when unknown. */

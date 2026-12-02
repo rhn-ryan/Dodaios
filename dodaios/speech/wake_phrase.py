@@ -66,6 +66,17 @@ WAKE_POLL_INTERVAL_S = 0.08
 #   2026-07-01 forensic — see resolve_wake_plan below).
 CUSTOM_ONNX_THRESHOLD = 0.50
 
+# The wake-prefix gate compares tokens EXACTLY (after sound folding). It used
+# to fuzzy-match every preceding token against the prefix family using
+# `_effective_ratio`, which relaxes the bar to ~0.6 for short tokens — so
+# `SequenceMatcher("the", "hej") == 0.667` made the ordinary word "the" a valid
+# wake prefix and "the <name>" woke a "Hey <name>" config (measured 2026-12-02:
+# `the inaya`, `the dante`, `the vulcan`, `the verge` all fired). The whole point
+# of the prefix gate is to keep the bare core word out of ordinary speech, and
+# any ratio-based looseness manufactures prefixes out of function words
+# ("they"/"thei" ~ "hei", "and" ~ "ok"). The family is small, closed and
+# sound-folded, so exact membership loses only junk matches.
+
 
 class _FuzzyMatch:
     """Minimal ``re.Match`` stand-in: only ``.group(0)`` is contracted."""
@@ -137,12 +148,13 @@ class WakeMatcher:
         return min(self._ratio, max(0.6, one_sub_ratio - 0.01))
 
     def _is_prefix_token(self, folded_token: str) -> bool:
-        """True when ``folded_token`` fuzzy-matches ANY known wake prefix."""
-        return any(
-            SequenceMatcher(None, p, folded_token).ratio()
-            >= self._effective_ratio(p)
-            for p in self._folded_prefixes
-        )
+        """True when ``folded_token`` IS a known wake prefix.
+
+        Exact membership in the sound-folded prefix family (see the module
+        comment above ``CUSTOM_ONNX_THRESHOLD``): a ratio-based test turns
+        ordinary words like "the" into prefixes.
+        """
+        return folded_token in self._folded_prefixes
 
     def search(self, text: str) -> Any | None:
         """Return a match object (``.group(0)``) or ``None``. Never raises."""

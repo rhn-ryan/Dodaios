@@ -79,7 +79,10 @@ records. This prevents two audio sessions from competing for one device.
 2. Enter the complete phrase. A distinct phrase such as `Hey Nova` is more
    reliable than a common single word. With that prefix saved, saying only
    `Nova` does not activate it. The configured phrase also supplies the
-   assistant's display name: `Hey Nova` becomes **Nova**.
+   assistant's display name: `Hey Nova` becomes **Nova**. A phrase that comes
+   from a film, series, or song, or one built only from everyday words, still
+   saves but gets a warning: a TV or a nearby conversation can say it too, and
+   the assistant cannot tell those voices from yours.
 3. Under **Which language do you speak?**, choose how you pronounce the phrase,
    not where its name or spelling came from. English, German, Spanish,
    European Portuguese, and **Auto** are available.
@@ -89,6 +92,19 @@ records. This prevents two audio sessions from competing for one device.
 6. Select **Test wake word**. Check the resolved engine, effective language,
    vocabulary warning, and microphone result. Then return to **Ready** and say
    the phrase once at normal volume.
+
+**Recent activations** below the phrase shows the last wake-word matches, newest
+first: whether each one woke the assistant and, when it did not, why (too quiet,
+room noise, model echo). Answer **That was me** or **That wasn't me** on a row to
+say whether it was really you. The list holds the last fifty matches and never
+stores audio.
+
+**Confirm before listening** (Strict mode) is the switch for a room whose TV or
+video call keeps saying your phrase. While it is on, your wake word plays the
+listening tone and Dodaios waits for you to speak before a session opens; if
+nobody speaks within a few seconds, the match is treated as the room. Off by
+default, because it adds that pause to every genuine wake. After a **That wasn't
+me** row, the list offers it.
 
 Wake language is its own setting. It does not change the app language, reply
 language, general Pipeline recognition language, or Dictation language. **Auto**
@@ -146,7 +162,10 @@ For fewer missed or accidental wakes:
 - keep the microphone close and input gain high enough for the self-test;
 - download the offered Vosk pack when a hard name uses the weaker phrase-match
   fallback; and
-- use headphones when speaker echo or a noisy room causes confusion.
+- use headphones when speaker echo or a noisy room causes confusion;
+- turn on **Confirm before listening** when a TV, video call, or music keeps
+  saying your phrase, and check **Recent activations** to see which gate let a
+  match through.
 
 ## Operating-System and Remote Limits
 
@@ -192,6 +211,7 @@ For fewer missed or accidental wakes:
 | Self-test says quiet or no microphone | Wrong input, low gain, or blocked permission | Check the microphone and [Permissions](permissions), then retry |
 | Degraded engine or hard name never wakes | Matching local model is missing | Select **Download wake model**, or use a clearer prefixed phrase |
 | Self-test is ready but no activation occurs | Readiness passed, but the real acoustic phrase did not | Try normal volume closer to the mic; verify spoken language and phrase |
+| Saved phrase warns that it is a film/song line or everyday words | The room itself may say the phrase, and wake detection cannot tell who spoke | Keep the phrase if you are aware of that; otherwise choose a distinct two- or three-word phrase, ideally with a rare word or invented name |
 | Call shortcut does nothing | Shortcut permission/backend is unavailable or the binding conflicts | Record another key; on Wayland or headless systems use an available in-app control |
 
 For persistent voice or provider failures, continue with

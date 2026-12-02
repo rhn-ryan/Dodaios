@@ -100,6 +100,9 @@ describe("pageForTarget finds the slice that shows a search hit", () => {
     ["volume", "voice"],
     ["audio-devices", "voice"],
     ["wake-word", "voice"],
+    // The list's own anchor: `/activations` scrolls to it, not to the card's
+    // top, because the Wake Word card is long.
+    ["wake-word-activations", "voice"],
     ["system-prompt", "behavior"],
     ["agent-briefs", "behavior"],
     ["approvals", "behavior"],
