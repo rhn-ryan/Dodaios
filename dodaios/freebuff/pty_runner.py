@@ -166,12 +166,15 @@ def _wait_for_turn_completion(
     deadline = _now() + timeout_s
     session_start_deadline = _now() + session_start_timeout_s
     session_started = False
+    session_start_offset = 0
     waiting_room_detected = False
     
     try:
         while True:
             now = _now()
             if now >= deadline:
+                return "".join(chunks), True, waiting_room_detected
+            if not session_started and now >= session_start_deadline:
                 return "".join(chunks), True, waiting_room_detected
 
             remaining = max(0.01, min(_POLL_INTERVAL_S, deadline - now))
@@ -181,18 +184,26 @@ def _wait_for_turn_completion(
                 chunks.append(data)
                 raw_so_far = "".join(chunks)
 
-                # Check for waiting room modal (can appear at any time)
+                # Check for waiting room modal (can appear at any time) - return immediately
                 if _detect_waiting_room(raw_so_far):
                     waiting_room_detected = True
+                    _sleep(0.3)
+                    extra = active_reader.drain_nowait()
+                    if extra:
+                        chunks.append(extra)
+                    break
 
                 # Detect session start
-                if not session_started and _FREEBUFF_MODEL_SESSION_START_RE.search(raw_so_far):
-                    session_started = True
-                    # Extend deadline for the actual model response
-                    deadline = _now() + timeout_s
+                if not session_started:
+                    start_match = _FREEBUFF_MODEL_SESSION_START_RE.search(raw_so_far)
+                    if start_match:
+                        session_started = True
+                        session_start_offset = start_match.end()
+                        # Extend deadline for the actual model response
+                        deadline = _now() + timeout_s
 
-                # Check for turn completion: return to input prompt
-                if session_started and _FREEBUFF_INPUT_PROMPT_RE.search(raw_so_far):
+                # Check for turn completion ONLY in output after session_started
+                if session_started and _FREEBUFF_INPUT_PROMPT_RE.search(raw_so_far, session_start_offset):
                     _sleep(0.3)
                     extra = active_reader.drain_nowait()
                     if extra:
@@ -306,6 +317,7 @@ class FreebuffPtySession:
         self.on_spawn = on_spawn
         self.handle = None
         self._reader: Optional[_PtyReader] = None
+        self._closed = False
         self.conversation_id: Optional[str] = None
         self._model_selected = False
         self._current_model: Optional[str] = None
@@ -333,8 +345,7 @@ class FreebuffPtySession:
             with suppress(Exception):
                 self.on_spawn(int(getattr(self.handle, "pid", 0) or 0))
         
-        # Wait for initial TUI to render
-        time.sleep(2)
+        # Wait for initial TUI to render (stop early once input prompt appears)
         self._drain_initial_output()
         
         # Select model if requested and not already selected
@@ -344,8 +355,27 @@ class FreebuffPtySession:
             self._current_model = model
     
     def _drain_initial_output(self) -> str:
-        """Read and discard initial TUI render output."""
-        return self._drain_output(5.0)
+        """Read initial TUI render output, returning early once the input prompt is ready."""
+        if self._reader is None:
+            return self._drain_output(5.0)
+        chunks: list[str] = []
+        deadline = time.monotonic() + 7.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            data, eof = self._reader.read_chunk(min(0.1, remaining))
+            if data:
+                chunks.append(data)
+                if _FREEBUFF_INPUT_PROMPT_RE.search("".join(chunks)):
+                    time.sleep(0.2)
+                    extra = self._reader.drain_nowait()
+                    if extra:
+                        chunks.append(extra)
+                    break
+            if eof:
+                break
+        return "".join(chunks)
     
     def select_model(self, model_id: str) -> None:
         """Send /model command and navigate to select model_id.
@@ -378,14 +408,16 @@ class FreebuffPtySession:
         max_attempts = 20
         for _ in range(max_attempts):
             # Read current output to see what's selected
-            current_output = self._drain_output(0.5)
+            current_output = strip_terminal_noise(self._drain_output(0.5))
             if target_name in current_output and "›" in current_output:
-                # Check if our target is the selected one
                 lines = current_output.split("\n")
                 for line in lines:
-                    if target_name in line and "›" in line:
+                    if "›" in line and target_name in line:
+                        # Avoid matching "DeepSeek V4.1 Flash Efficient" when targeting "DeepSeek V4.1 Flash"
+                        if target_name == "DeepSeek V4.1 Flash" and "Efficient" in line:
+                            continue
                         # Target is selected, press Enter
-                        self.handle.write("\n")
+                        self.handle.write("\r")
                         time.sleep(0.5)
                         return
             
@@ -416,8 +448,8 @@ class FreebuffPtySession:
         if not self.handle:
             raise RuntimeError("Session not spawned")
         
-        # Send prompt
-        self.handle.write(prompt + "\n")
+        # Send prompt (use \r to submit in OpenTUI; collapse embedded newlines so multi-line prompts don't prematurely submit)
+        self.handle.write(prompt.replace("\r\n", " ").replace("\n", " ") + "\r")
         
         # Wait for completion
         raw, timed_out, waiting_room = _wait_for_turn_completion(
@@ -432,18 +464,26 @@ class FreebuffPtySession:
         if conv_id:
             self.conversation_id = conv_id
         
+        error = None
+        if self._closed:
+            error = "Turn interrupted"
+        elif waiting_room:
+            error = "Freebuff session limit exhausted"
+        elif timed_out:
+            error = "Turn timed out"
         return FreebuffRunResult(
             text=extract_cli_answer(raw),
             raw=raw,
             conversation_id=conv_id,
             exit_status=None,  # Process still alive
             timed_out=timed_out,
-            error="Turn timed out" if timed_out else None,
+            error=error,
             waiting_room=waiting_room,
         )
     
     def close(self) -> Optional[str]:
         """Close the session, return final conversation ID."""
+        self._closed = True
         if self.handle and self.handle.isalive():
             # Send Ctrl+C to exit gracefully
             self.handle.write("\x03")
