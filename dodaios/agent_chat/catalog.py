@@ -76,6 +76,7 @@ Runner = Literal[
     "dsh-cli",
     "cursor-cli",
     "freebuff-cli",
+    "devin-cli",
     # A CLI the user added themselves (``dodaios.workspace.custom_clis``) that
     # declares a headless command; one generic runner serves all of them.
     "custom-cli",
@@ -98,6 +99,9 @@ class CuratedModel:
     note: str = ""
     #: Claude Code's fast mode works on this model (``dodaios.agent_chat.speed``).
     fast: bool = False
+    #: The model's family on a CLI that offers several vendors' models; the
+    #: picker ranks each family on its own.
+    vendor: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"id": self.id, "label": self.label}
@@ -105,6 +109,8 @@ class CuratedModel:
             d["efforts"] = list(self.efforts)
         if self.note:
             d["note"] = self.note
+        if self.vendor:
+            d["vendor"] = self.vendor
         if self.fast:
             from dodaios.agent_chat.speed import claude_speeds
 
@@ -138,6 +144,9 @@ class ProviderRow:
     #: row only while the IDE still has that entry, and the UI draws the row
     #: with the same mark the IDE's pane picker uses.
     agent: str = ""
+    #: The row this CLI's vendor merged it into. Pickers keep such a row only
+    #: for someone who still has the CLI or a thread on it.
+    successor: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -151,6 +160,7 @@ class ProviderRow:
             "keyless": self.keyless,
             "native_resume": self.native_resume,
             "agent": self.agent,
+            "successor": self.successor,
             # A custom CLI has no effort knob: its command line is the user's.
             "effort_levels": [] if self.runner == CUSTOM_RUNNER else list(effort_levels(self.id)),
             "default_effort": "" if self.runner == CUSTOM_RUNNER else default_effort(self.id),
@@ -161,10 +171,13 @@ def _curated(provider: str) -> tuple[CuratedModel, ...]:
     return tuple(CuratedModel(m.id, m.label) for m in CURATED_MODELS.get(provider, ()))
 
 
-def _agy_fallback_models() -> tuple[tuple[str, str, tuple[str, ...]], ...]:
-    from dodaios.agent_chat.runner_cli import AGY_FALLBACK_MODELS
+def _agy_fallback_models() -> tuple[CuratedModel, ...]:
+    from dodaios.agent_chat.runner_cli import agy_model_catalog
 
-    return AGY_FALLBACK_MODELS
+    return tuple(
+        CuratedModel(row["id"], row["label"], tuple(row["efforts"]), vendor=row["vendor"])
+        for row in agy_model_catalog(None)
+    )
 
 
 #: What Claude Code's ``--model`` takes (claude 2.1.241): the current
@@ -176,6 +189,8 @@ def _agy_fallback_models() -> tuple[tuple[str, str, tuple[str, ...]], ...]:
 CLAUDE_CODE_MODELS: Final[tuple[CuratedModel, ...]] = (
     CuratedModel("claude-fable-5-2", "Claude Fable 5.2"),
     CuratedModel("claude-opus-5-5", "Claude Opus 5.5", fast=True),
+    CuratedModel("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    CuratedModel("claude-haiku-5-5", "Claude Haiku 5.5"),
     CuratedModel("claude-fable-5-1", "Claude Fable 5.1"),
     CuratedModel("claude-fable-5", "Claude Fable 5"),
     CuratedModel("claude-opus-5", "Claude Opus 5", fast=True),
@@ -234,6 +249,17 @@ def claude_code_models() -> tuple[CuratedModel, ...]:
 #: for a box where ``models_cache.json`` cannot be read. The route prefers the
 #: account's live list.
 CODEX_FALLBACK_MODELS: Final[tuple[CuratedModel, ...]] = (
+    CuratedModel("gpt-6.2-sol", "GPT-6.2 Sol", ("low", "medium", "high", "xhigh", "max", "ultra")),
+    CuratedModel(
+        "gpt-6.2-astra", "GPT-6.2 Astra", ("low", "medium", "high", "xhigh", "max", "ultra")
+    ),
+    CuratedModel(
+        "gpt-6.1-terra", "GPT-6.1 Terra", ("low", "medium", "high", "xhigh", "max", "ultra")
+    ),
+    CuratedModel("gpt-6.1-sol", "GPT-6.1 Sol", ("low", "medium", "high", "xhigh", "max", "ultra")),
+    CuratedModel("gpt-6-sol", "GPT-6 Sol", ("low", "medium", "high", "xhigh", "max", "ultra")),
+    CuratedModel("gpt-6-astra", "GPT-6 Astra", ("low", "medium", "high", "xhigh", "max", "ultra")),
+    CuratedModel("gpt-6-luna", "GPT-6 Luna", ("low", "medium", "high", "xhigh", "max")),
     CuratedModel("gpt-5.6-sol", "GPT-5.6 Sol", ("low", "medium", "high", "xhigh", "max", "ultra")),
     CuratedModel(
         "gpt-5.6-terra", "GPT-5.6 Terra", ("low", "medium", "high", "xhigh", "max", "ultra")
@@ -241,6 +267,17 @@ CODEX_FALLBACK_MODELS: Final[tuple[CuratedModel, ...]] = (
     CuratedModel("gpt-5.6-luna", "GPT-5.6 Luna", ("low", "medium", "high", "xhigh", "max")),
     CuratedModel("gpt-5.5", "GPT-5.5", ("low", "medium", "high", "xhigh")),
     CuratedModel("gpt-5.2", "GPT-5.2", ("low", "medium", "high", "xhigh")),
+)
+
+
+#: Devin's family names, which it resolves to the newest model of each family
+#: (its "Models" page). Its full list depends on the account.
+DEVIN_MODELS: Final[tuple[CuratedModel, ...]] = (
+    CuratedModel("swe", "SWE", note="newest"),
+    CuratedModel("opus", "Claude Opus", note="newest"),
+    CuratedModel("sonnet", "Claude Sonnet", note="newest"),
+    CuratedModel("codex", "GPT Codex", note="newest"),
+    CuratedModel("gemini", "Gemini", note="newest"),
 )
 
 
@@ -284,6 +321,8 @@ PROVIDER_ROWS: Final[tuple[ProviderRow, ...]] = (
         default_model="",
         native_resume=True,
         agent="cursor",
+        # Merged into Grok Build on 2026-11-30. The earlier CLI still runs.
+        successor="grok-build",
     ),
     ProviderRow(
         id="opencode",
@@ -342,9 +381,7 @@ PROVIDER_ROWS: Final[tuple[ProviderRow, ...]] = (
         models_source="curated",
         # agy's OWN ids (not the Gemini API's): the route replaces this with
         # the live ``agy models`` list when the binary answers.
-        curated_models=tuple(
-            CuratedModel(mid, label, efforts) for mid, label, efforts in _agy_fallback_models()
-        ),
+        curated_models=_agy_fallback_models(),
         default_model="",
         native_resume=True,
         agent="antigravity",
@@ -374,6 +411,17 @@ PROVIDER_ROWS: Final[tuple[ProviderRow, ...]] = (
         default_model="deepseek-v4.1-flash-efficient",
         native_resume=True,
         agent="freebuff",
+    ),
+    ProviderRow(
+        id="devin",
+        label="Devin",
+        family="devin",
+        runner="devin-cli",
+        models_source="curated",
+        curated_models=DEVIN_MODELS,
+        default_model="",
+        native_resume=True,
+        agent="devin",
     ),
     ProviderRow(id="openai", label="OpenAI", family="openai", runner="api", models_source="live"),
     ProviderRow(
@@ -490,6 +538,21 @@ def provider_row(provider_id: str) -> ProviderRow | None:
     if row is None and pid.startswith(CUSTOM_ROW_PREFIX):
         row = next((r for r in custom_rows() if r.id == pid), None)
     return row
+
+
+#: Runners whose output is the final message alone: they keep no record of the
+#: commands they ran (a plain-text headless profile).
+PLAIN_TEXT_RUNNERS: Final[frozenset[str]] = frozenset({"dsh-cli", "custom-cli"})
+
+
+def records_commands(provider_id: str) -> bool:
+    """Whether a thread on ``provider_id`` records the commands its agent runs.
+
+    An unknown provider counts as recording: a check then says a command was
+    not run rather than that it cannot be told.
+    """
+    row = provider_row(provider_id)
+    return row is None or str(getattr(row, "runner", "") or "") not in PLAIN_TEXT_RUNNERS
 
 
 def known_provider_ids() -> tuple[str, ...]:

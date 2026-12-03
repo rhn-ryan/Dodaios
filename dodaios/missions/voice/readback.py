@@ -9,7 +9,7 @@ the maintainer's name. Hard cap of 280 characters per voice output (TTS latency
 Action/Observation invariant (ADR-0009 §1):
 - Templates must **NEVER** read the raw LLM narrative directly.
 - `summary_de` from `MissionApproved` payload is OK because it is signed
-  by the **Kontrollierer** (source_actor=kontrollierer), not the LLM worker.
+  by the **Controller** (source_actor=controller), not the LLM worker.
 - `correction_instruction` from `WorkerCorrectionRequired` is NEVER
   read aloud — only "Iteration N running." as an acknowledgement.
 
@@ -24,10 +24,13 @@ Capability-Honesty (Capability Coupling spec, 2026-05-20):
 """
 from __future__ import annotations
 
+import logging
 from collections import deque
 from typing import TYPE_CHECKING, Final, Literal
 
 from dodaios.i18n import catalog as i18n_catalog
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from dodaios.missions.critic.runner import CapabilityHonestyCheck
@@ -297,7 +300,11 @@ def render_agent_brand(phrase: str) -> str:
         from dodaios.core.config import load_config
 
         brand = agent_brand(load_config())
-    except Exception:  # noqa: BLE001 — never break a voice readback on config trouble
+    except Exception:  # broad-except: never break a voice readback on config trouble
+        log.debug(
+            "render_agent_brand: never break a voice readback on config trouble",
+            exc_info=True,
+        )
         from dodaios.brain.assistant_name import agent_brand_from_name
 
         brand = agent_brand_from_name("")
@@ -471,7 +478,7 @@ class MissionReadback:
         ``summary_de`` from the overridden verdict instead of a success
         message.  This is a last-resort defence — the gate in
         ``runner.py:enforce_capability_honesty`` should already have
-        overridden the verdict before the Kontrollierer signed the approval.
+        overridden the verdict before the Controller signed the approval.
         """
         # --- Capability-Honesty last-resort check ---
         if honesty_check is not None and honesty_check.honesty_overridden:
@@ -513,8 +520,9 @@ class MissionReadback:
         # (2026-05-27 finding #7; interrupted added 2026-06-07 for commit 13b86605).
         if short_reason == "crash_recovery":
             return self.render_crash_recovery(language=language)
+        reason_table = i18n_catalog.pick(FAILURE_REASON_PHRASES, language)
         if short_reason == "interrupted":
-            phrase = FAILURE_REASON_PHRASES.get(language, {}).get("interrupted", "")
+            phrase = reason_table.get("interrupted", "")
             if phrase:
                 return _truncate(render_agent_brand(phrase))
             return self.render_crash_recovery(language=language)
@@ -524,7 +532,7 @@ class MissionReadback:
         # Map a known machine reason code to a friendly human phrase so a
         # raw snake_case token is never spoken. Shared with the announcer via
         # FAILURE_REASON_PHRASES. Unmapped reasons fall back to the raw text.
-        mapped = FAILURE_REASON_PHRASES.get(language, {}).get(short_reason)
+        mapped = reason_table.get(short_reason)
         if mapped:
             mapped = render_agent_brand(mapped)
         safe_reason = mapped if mapped else (

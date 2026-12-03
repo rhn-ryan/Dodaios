@@ -101,7 +101,7 @@ request, merge queue, and again on the push of the same commit).
 | `detect` | Picks the tier and the matrices, then classifies the diff into lanes. Fails open: an empty diff, a pipeline change, the nightly run and a manual run turn every lane on. A merge-queue group is classified against the queue base. Only a push the merge queue already proved turns every lane off. | `scripts/ci/plan_run.py`, `scripts/ci/classify_changes.py` |
 | `static gates` | ~20 repository gates (keys, bundle, AGENTS.md, privacy, docs, CLI coverage, ratchets, bash 3.2, no new German) in one job. Every gate reports. | `scripts/ci/run_gates.py` |
 | `zizmor` / `dependency review` | Workflow security audit on every event (merge queue included, exceptions in `.github/zizmor.yml`); dependency review on pull requests only, failing on an added dependency with a high or critical advisory. `security.yml` keeps the Security-tab uploads. | — |
-| `live third-party sites` | Nightly only and non-blocking: the opt-in live checks of pages the app parses (`JARVIS_LIVE_NETWORK_TESTS=1`, ollama.com's library). A site redesign shows as a failed step and a run warning, never as a red gate. | — |
+| `live third-party sites` | Nightly only and non-blocking: the opt-in live checks of pages the app parses (`DODAIOS_LIVE_NETWORK_TESTS=1`, ollama.com's library). A site redesign shows as a failed step and a run warning, never as a red gate. | — |
 | `python contracts (fast)` | Import cleanliness on the bare install, the named contract guards, skill-routing precision and recall, plugin auth. Blocking, no baseline. | — |
 | `tests linux 1..6` | The whole suite in six shards. Batches of files run in fresh processes with a wall-clock budget; a failed batch is re-run file by file, a failed file once more (a pass there is reported as flaky). A file that runs out of its budget alone gets one more attempt with twice that budget, capped at the file ceiling: a file without history starts on the generic floor, and a pass there is reported as flaky and enters the history with its real duration. | `scripts/ci/run_tests_parallel.py` |
 | `tests windows 1..6` | Merge queue, main and nightly: the whole suite in six shards. Pull request: the tests the change can reach, selected once in `detect`, on one runner (two for more than 450 files); a change that reaches everything runs the six shards, one that reaches no test runs the smoke tests. Six shards on every push held a third of the 60-job pool on 2026-11-09, while 21 of 30 merged changes reached fewer than 900 of 2809 test files. The price: a Windows-only failure in a test the change does not reach shows up in the merge queue, not on the pull request. | `scripts/ci/select_tests.py`, `scripts/ci/run_tests_parallel.py` |
@@ -176,6 +176,56 @@ python scripts/ci/ratchet_tests.py prune --baseline scripts/ci/test-baseline-lin
 
 A missing list means no failures have been approved for that OS; new failures
 block immediately. Missing, empty or malformed reports also block.
+
+### Count ratchets: size, broad excepts, type ignores, source-text tests
+
+Five gates in `scripts/ci/` grandfather today's debt and block new debt:
+`file-size` (Python files in `dodaios/` max 2000 lines, TS/TSX max 1000),
+`function-size` (functions max 300 lines, complexity max 20),
+`broad-except` (`except Exception`, `BaseException`, bare `except:`),
+`type-ignore` (a bare `# type: ignore` without an error code) and
+`source-text-tests` (tests that read product source text). Each has a
+`*-baseline.json` listing every current violation with its current value. The gate
+fails when a violation is new or grew; the failure text says how to fix the code.
+In a pull request or the merge queue (`run_gates.py --base`) it judges only the files
+the change touches, because main moves while a PR waits and a whole-tree comparison
+would be stale by merge time; `--all`, `--update` and a run without a base judge the
+whole tree.
+A violation that shrank or vanished is only a printed note, so parallel pull
+requests that delete code never fight over the baselines. `ratchet-baselines.yml`
+runs every gate with `--update` daily and opens one bot pull request
+("chore(ci): tighten ratchet baselines") when anything shrank; run
+`python scripts/ci/check_<name>.py --update` yourself to lock a gain in sooner.
+`--update` refuses to raise a value unless you pass `--allow-increase` and say why
+in the commit. A broad catch that is right gets `# broad-except: <reason>` on its
+`except` line and does not count. The shared core is `scripts/ci/_ratchet.py`.
+
+Two more gates follow the same rules. `frontend-escapes` counts explicit `any`,
+`@ts-ignore`/`@ts-expect-error` without a description and `eslint-disable` without
+a `-- reason` per frontend source file (the frontend has no ESLint, so it is a text
+scan). `duplicates` finds copy-pasted blocks of 12+ identical normalized lines across
+`dodaios/` Python and frontend TS/TSX (about 4 s); `check_duplicates.py --clusters`
+lists the biggest pairs. The frontend keeps `strict` on; `noUncheckedIndexedAccess`
+is off because it reports about 4,200 errors.
+
+`package-interfaces` (`check_package_interfaces.py`, about 4 s) follows the same rules for
+imports that cross a top-level package of `dodaios/` and reach a private module (a path
+segment starting with one underscore) or a private name. Module-level and function-level
+imports are kept apart, and `TYPE_CHECKING` imports and tests are left out. Import the
+public name from the package instead; the packages with a declared interface list it in
+`__all__` (lazy names in `_LAZY`, resolved by `dodaios.lazy_attr`, so importing the package
+loads nothing more). The same gate checks that every name in those `__all__` lists
+resolves, without starting the app. `--survey` prints which packages import which.
+
+### Model-text snapshots
+
+`tests/unit/model_texts/` renders every text a model reads (the lead's system
+prompt, the per-message lines, the agent-brief texts, the lead's tool
+descriptions and schemas) and compares it with `tests/snapshots/model_texts/`.
+A text that grows by more than 10 % against `summary.json` fails until the
+summary is regenerated. A PR that changes a tool description or prompt text
+regenerates these snapshots in the same PR:
+`python -m pytest tests/unit/model_texts --update-model-texts`.
 
 ### Flaky tests
 
@@ -311,6 +361,15 @@ pull-request code, and only pushes bundles that build on the planned head and
 main, labels, comments, approves parked runs and enqueues. No checkout
 persists a token.
 
+What `integrate` hands on is data to `apply`. Its files are unpacked in a
+folder of their own, apart from the plan, so none of them can stand in for
+`plan.json`; which commit of main an update must contain is worked out from
+the plan, not read from them; and the names they carry are cut and cleaned
+before they go into a comment. The `rerere` cache that every later train
+restores is saved before the step that runs pull-request code. A fork's run
+at the same head commit never counts as a pull request's verdict and is
+never approved by the train.
+
 **Token.** The `apply` job runs in the `merge-train` environment (deployable
 from main only) and mints a short-lived token of the "PersonalJarvis Merge
 Bot" GitHub App (variable `MERGE_APP_ID`, environment secret
@@ -401,6 +460,19 @@ static gates, runs the tests the diff can reach, pushes, and asks GitHub to
 queue the pull request once it is green. It refuses a dirty worktree and
 never stashes or force-pushes.
 
+The test step shares the computer with the person and with other agents.
+Outside CI, `run_tests_parallel.py` therefore starts half as many processes as
+the processor has threads and works only while no other local run does: a later run waits for
+the earlier one and says so. The wait is an operating-system lock on
+`dodaios-local-test-run.lock` in the temp folder, so a run that dies never
+leaves the next one waiting. On 2026-12-01 two landings at once ran 16
+processes each beside the app's own rebuild; the processor stayed at 100 %
+with 127 threads waiting, and the person's windows lagged. CI runners have the
+machine to themselves and keep one process per thread. The run keeps normal
+priority: at below-normal, Windows gave it almost no processor while other work
+filled the machine, and its wall-clock budgets would have failed healthy tests
+as timeouts.
+
 ### A branch from before a package move
 
 Moving the Python package directory is one commit whose content is exactly
@@ -488,10 +560,12 @@ A release happens **only** when the maintainer asks for one.
 * **Preflight.** Every cut starts with a `preflight` job that changes
   nothing: a `git push --dry-run` with the release bot's token (a bot that
   lost write access fails here, before a version is computed; the first cut
-  of v4.2.0 failed on exactly that), the release signing secrets, main's
-  `CI gate`, and the version and notes the cut would write, shown in the run
-  summary. `gh workflow run release-cut.yml -f bump=minor -f dry_run=true`
-  runs only the preflight.
+  of v4.2.0 failed on exactly that), main's `CI gate`, and the version and
+  notes the cut would write, shown in the run summary.
+  `gh workflow run release-cut.yml -f bump=minor -f dry_run=true` runs only
+  the preflight. It does not check the signing keys, which no run on main may
+  read (see **Release environments**); the signing jobs check them on the tag,
+  and a publisher that stops leaves the release a draft.
 * **`release-gate.yml`** is the first job of `release.yml` (PyPI),
   `desktop-installers.yml` and `sign-installer.yml`. It admits a tag only
   when tag, versions and CHANGELOG agree, the commit is on main, and
@@ -602,8 +676,15 @@ A release happens **only** when the maintainer asks for one.
   download:
 
   ```bash
-  gh attestation verify Dodaios-Setup-x64.exe -R Dodaios/Dodaios
+  gh attestation verify Dodaios-Setup-x64.exe -R Dodaios/Dodaios \
+    --signer-workflow Dodaios/Dodaios/.github/workflows/desktop-installers.yml \
+    --source-ref refs/tags/v<version>
   ```
+
+  The signer workflow and the tag belong to the check. Without them the
+  command accepts an attestation from any workflow run of the repository, not
+  only from the tag build of the installers. `release-smoke.yml` checks every
+  release with the same options (`scripts/ci/release_assets.py`).
 
   Releases up to and including v2.9.0 predate this and have no attestation.
 * **`release-smoke.yml`** (read-only) checks a published release the way a
@@ -641,6 +722,10 @@ decides the order of steps:
   trusts only when the release's `installers-update-manifest.json` is signed by
   the pinned release key and names that release's version
   (`dodaios/core/installer_update.py`, `dodaios/core/update_manifest.py`).
+* A managed update fetches that release's tag and installs its commit only
+  when the release's `payload-commit.txt`, signed by the same pinned key, names
+  exactly that commit (`dodaios/core/release_commit.py`). A release published
+  without that file and its `.cosign.sig` updates no managed install.
 
 Steps:
 
@@ -662,7 +747,7 @@ Steps:
    pip then skips it unless someone pins that exact version. Never delete it:
    the number can never be reused anyway.
 5. **Leave the evidence.** Do not delete the bad release, its assets or its
-   tag, and never re-tag. Installs pinned with `JARVIS_INSTALL_TAG`, the
+   tag, and never re-tag. Installs pinned with `DODAIOS_INSTALL_TAG`, the
    signed manifests and the attestations all point at them. Add a short note
    to the release body instead.
 
@@ -677,7 +762,10 @@ from a branch, and administrators cannot bypass that policy. Neither has
 required reviewers: a release runs from `release-cut.yml` to the published
 GitHub Release without an approval pause or a **Review deployments** click.
 The signing keys and the PyPI upload are therefore reachable only from a
-workflow run on a `v*` tag.
+workflow run on a `v*` tag. The keys are secrets of the `release-signing`
+environment, never of the repository, because a repository secret reaches
+every workflow run on any branch; `scripts/ci/check_workflow_policy.py` fails
+any job outside that environment that names a `WAVE*` secret.
 
 **Release tags.** The `release tags` repository ruleset protects
 `refs/tags/v*` against creation, update and deletion. Only the release bot
@@ -720,7 +808,10 @@ CodeQL's default setup, and none is part of the required `CI gate`:
 * **dependency-review** fails a pull request that adds a dependency with a
   known high or critical advisory.
 * **osv-scanner** checks the shipped lockfiles against osv.dev on main and
-  weekly. It reports and never blocks.
+  weekly. It reports and never blocks. Every tracked hash-pinned lock is on
+  its list (`tests/unit/ci/test_security_scan_scope.py`), the browser helper's
+  two included; exceptions sit beside the lock they belong to, in an
+  `osv-scanner.toml` that gives each one its reason and an end date.
 * **OpenSSF Scorecard** publishes a weekly repository security score.
 
 ### Frontend bundle
@@ -757,3 +848,17 @@ hour arrived; 26 were waiting. The runner minutes the queue sweep frees pay
 for the two extra groups.
 
 Dependabot covers npm through security updates only.
+
+## 6. Repo health numbers
+
+`python scripts/health_report.py` prints a short markdown report of size and
+coupling numbers for the tracked files: Python lines and modules in
+`dodaios/`, code files over 3000 lines, functions over 200 lines, the largest
+cycle in the package import graph, broad `except` and `type: ignore` counts,
+comment share, legacy-name leftovers, files over 1 MB, and tests that read
+source text. It takes about 20 seconds.
+
+`python scripts/health_report.py --json PATH` also writes the numbers as JSON.
+`scripts/ci/health-baseline.json` is the first recorded run; regenerate it
+into a scratch file and compare to see which way a number moves. Nothing gates
+on these numbers.

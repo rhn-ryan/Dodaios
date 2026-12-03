@@ -30,13 +30,13 @@ the app.  API keys must be provided before boot via one of these two paths
 
 2. **``.env`` file** at the repo root (dev convenience)::
 
-       cp .env.example .env
+       cp docs/examples/.env.example .env
        # edit .env and fill in your keys
        python -m dodaios.ui.web.launcher --headless
 
 The full list of recognised ENV variable names mirrors the ``env_fallback``
 field in the ``SECRETS`` list defined in this module (e.g. ``GEMINI_API_KEY``,
-``ANTHROPIC_API_KEY``, ``GROQ_API_KEY``, etc.).  See ``.env.example`` for the
+``ANTHROPIC_API_KEY``, ``GROQ_API_KEY``, etc.).  See ``docs/examples/.env.example`` for the
 complete reference.
 """
 from __future__ import annotations
@@ -830,7 +830,7 @@ def _ollama_reachable(timeout_s: float = 1.0) -> bool:
     try:
         import httpx
 
-        from dodaios.plugins.brain.ollama import default_server_root
+        from dodaios.core.ollama_endpoint import default_server_root
 
         resp = httpx.get(f"{default_server_root()}/api/version", timeout=timeout_s)
         return resp.status_code == 200
@@ -930,7 +930,7 @@ def step_mic_check() -> None:
     _println(" Step 3 / 8 — Microphone check")
     _println("=" * 60)
     try:
-        import sounddevice as sd  # type: ignore[import-untyped]
+        import sounddevice as sd
 
         devices = sd.query_devices()
     except ImportError:
@@ -990,7 +990,7 @@ def step_wake_word_setup() -> str:
     A failed write or download is a printed warning, never a crash — the wizard
     always reaches the finish.
     """
-    from dodaios.speech.wake_constants import DEFAULT_WAKE_PHRASE
+    from dodaios.core.wake_constants import DEFAULT_WAKE_PHRASE
 
     _println()
     _println("=" * 60)
@@ -1236,7 +1236,7 @@ def step_finalize() -> None:
     # the authoritative full text is docs/legal/TERMS.md (and the desktop app's
     # Terms view). Declining stops setup: Jarvis is not usable without it.
     from dodaios.setup.onboarding_meta import CURRENT_TERMS_VERSION
-    from dodaios.setup.state import accept_terms, mark_onboarding_complete
+    from dodaios.setup.state import accept_terms, mark_onboarding_complete, mark_setup_complete
 
     _println(f"Terms of Use & Disclaimer (v{CURRENT_TERMS_VERSION}) — short version:")
     _println('  • Free & open-source, provided "as is": no warranty, no liability.')
@@ -1268,7 +1268,7 @@ def step_finalize() -> None:
     # onboarding gate treats setup as done and does NOT re-run its own
     # onboarding (the CLI wizard and the app share one setup_state.json).
     mark_onboarding_complete()
-    cfg.mark_setup_complete()
+    mark_setup_complete()
     _println()
     _println("✓ Setup complete. Enjoy Dodaios!")
     _println()
@@ -1337,7 +1337,7 @@ def run() -> int:
         _println("Non-interactive mode detected (no TTY or JARVIS_NONINTERACTIVE=1).")
         _println("Skipping interactive prompts.  API keys will be read from")
         _println("environment variables or the .env file at runtime.")
-        _println("See .env.example for the full list of recognised variable names.")
+        _println("See docs/examples/.env.example for the full list of recognised variable names.")
         _println()
         from dodaios.setup.onboarding_meta import CURRENT_TERMS_VERSION
 
@@ -1345,7 +1345,9 @@ def run() -> int:
             f"By running the non-interactive installer you accept the Terms of Use "
             f"(v{CURRENT_TERMS_VERSION}, docs/legal/TERMS.md)."
         )
-        cfg.mark_setup_complete()
+        from dodaios.setup.state import mark_setup_complete
+
+        mark_setup_complete()
         _println("✓ Setup marker written.  Starting Dodaios...")
         return 0
 

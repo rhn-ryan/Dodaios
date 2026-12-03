@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from dodaios.agentic_ide import agent_transcript
+from dodaios.agentic_ide import agent_transcript, claude_subagents
 from dodaios.agentic_ide import session_branches as branches
 
 
@@ -539,9 +539,9 @@ def test_a_record_that_has_not_grown_is_not_read_again(tmp_path, monkeypatch):
         for entry in branches._cache.values():
             entry.read_at -= 60
 
-    assert [found.branch for found in branches._evidence(record)[0]] == ["owned"]
+    assert [found.branch for found in branches._evidence(record).candidates] == ["owned"]
     later()
-    assert [found.branch for found in branches._evidence(record)[0]] == ["owned"]
+    assert [found.branch for found in branches._evidence(record).candidates] == ["owned"]
     assert len(reads) == 1
     stamps.append((180, 2))
     later()
@@ -574,11 +574,11 @@ def test_a_record_that_could_not_be_read_is_not_kept_as_empty(tmp_path, monkeypa
     monkeypatch.setattr(agent_transcript, "stamp", lambda *_, **__: (100, 1))
     record = branches.PaneBranchRecord("t1", "history", str(tmp_path), "claude", "session")
 
-    assert branches._evidence(record) == ([], [])
+    assert branches._evidence(record) == branches._Found()
     for entry in branches._cache.values():
         entry.read_at -= 60
     # The record itself did not change; the failed read is still not its answer.
-    assert [found.branch for found in branches._evidence(record)[0]] == ["owned"]
+    assert [found.branch for found in branches._evidence(record).candidates] == ["owned"]
 
 
 def test_stamp_follows_the_record_file(tmp_path, monkeypatch):
@@ -652,8 +652,12 @@ def test_a_thread_record_is_read_again_once_it_grows(repository, monkeypatch):
     started = time.time()
     _git(repository, "branch", "grok/topic")
     log.extend(
-        timed("git switch -c grok/topic", "Switched to a new branch 'grok/topic'",
-              started=started - 1, ended=time.time() + 1)
+        timed(
+            "git switch -c grok/topic",
+            "Switched to a new branch 'grok/topic'",
+            started=started - 1,
+            ended=time.time() + 1,
+        )
     )
     branches._cache.clear()
 
@@ -661,3 +665,214 @@ def test_a_thread_record_is_read_again_once_it_grows(repository, monkeypatch):
 
     assert owned is not None and owned.branch == "grok/topic"
     assert calls == [0, 2]
+
+
+def _claude_rows(*calls):
+    """Claude Code rows for shell calls: (id, command, output) each."""
+    rows = []
+    for index, (identity, command, output) in enumerate(calls):
+        stamp = f"2030-01-01T00:00:{index * 2:02d}Z"
+        rows.append(
+            {
+                "type": "assistant",
+                "timestamp": stamp,
+                "uuid": f"a{identity}",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": identity,
+                            "name": "Bash",
+                            "input": {"command": command},
+                        }
+                    ],
+                },
+            }
+        )
+        rows.append(
+            {
+                "type": "user",
+                "timestamp": f"2030-01-01T00:00:{index * 2 + 1:02d}Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": identity, "content": output}
+                    ],
+                },
+            }
+        )
+    return rows
+
+
+def _write_rows(path, rows, sidechain=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(json.dumps({**row, "isSidechain": sidechain}) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_a_lead_that_delegates_git_work_lists_its_subagents_branches(repository, tmp_path):
+    home = tmp_path / "claude-home"
+    project = home / "projects" / "proj"
+    _write_rows(
+        project / "session.jsonl",
+        _claude_rows(("lead1", "echo hello", "hello")),
+    )
+    _write_rows(
+        project / "session" / "subagents" / "agent-a1.jsonl",
+        _claude_rows(
+            (
+                "sub1",
+                "git worktree add -b claude/delegated ../wt origin/main",
+                "Preparing worktree (new branch 'claude/delegated')",
+            ),
+            ("sub2", "git -C ../wt push -u origin claude/delegated", "done"),
+        ),
+        sidechain=True,
+    )
+    record = branches.PaneBranchRecord(
+        "t1", "history", str(repository), "claude", "session", home=home
+    )
+
+    assert [entry.branch for entry in branches.pane_branches(record)] == ["claude/delegated"]
+
+
+def test_subagent_records_are_not_the_leads_own_events(tmp_path):
+    home = tmp_path / "claude-home"
+    project = home / "projects" / "proj"
+    _write_rows(project / "session.jsonl", _claude_rows(("lead1", "echo hi", "hi")))
+    _write_rows(
+        project / "session" / "subagents" / "agent-a1.jsonl",
+        _claude_rows(("sub1", "git switch -c inner", "Switched to a new branch 'inner'")),
+        sidechain=True,
+    )
+
+    own = agent_transcript.read_events("claude", "session", home=home) or []
+    delegated = claude_subagents.read_events("claude", "session", home=home) or []
+    assert {event["payload"]["call_id"] for event in own if event["kind"] == "tool_call"} == {
+        "lead1"
+    }
+    assert {event["payload"]["call_id"] for event in delegated if event["kind"] == "tool_call"} == {
+        "sub1"
+    }
+    assert claude_subagents.read_events("codex", "session", home=home) == []
+
+
+def test_a_new_subagent_record_is_noticed_without_the_lead_growing(repository, tmp_path):
+    home = tmp_path / "claude-home"
+    project = home / "projects" / "proj"
+    _write_rows(project / "session.jsonl", _claude_rows(("lead1", "echo hi", "hi")))
+    record = branches.PaneBranchRecord(
+        "t1", "history", str(repository), "claude", "session", home=home
+    )
+    assert branches._evidence(record) == branches._Found()
+    _write_rows(
+        project / "session" / "subagents" / "agent-a1.jsonl",
+        _claude_rows(("sub1", "git switch -c later", "Switched to a new branch 'later'")),
+        sidechain=True,
+    )
+    for entry in branches._cache.values():
+        entry.read_at -= 60
+
+    assert [found.branch for found in branches._evidence(record).candidates] == ["later"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd ../wt && python scripts/agent_land.py",
+        r'cd ../wt && "C:\Program Files\Python311\python.exe" scripts\\agent_land.py',
+    ],
+)
+def test_landing_script_counts_as_working_in_its_folder(command, tmp_path):
+    folders = branches.written_by_command(command, str(tmp_path))
+    assert [folder.replace("\\", "/").rsplit("/", 1)[-1] for folder in folders] == ["wt"]
+    assert branches.written_by_command("python scripts/other.py", str(tmp_path)) == []
+
+
+def test_a_record_that_has_not_grown_is_not_reparsed(repository, tmp_path, monkeypatch):
+    home = tmp_path / "claude-home"
+    project = home / "projects" / "proj"
+    _write_rows(project / "session.jsonl", _claude_rows(("lead1", "echo hi", "hi")))
+    _write_rows(
+        project / "session" / "subagents" / "agent-a1.jsonl",
+        _claude_rows(("sub1", "git switch -c once", "Switched to a new branch 'once'")),
+        sidechain=True,
+    )
+    claude_subagents._parsed.clear()
+    branches._derived.clear()
+    record = branches.PaneBranchRecord(
+        "t1", "history", str(repository), "claude", "session", home=home
+    )
+    branches._evidence(record)
+    parsed = []
+    monkeypatch.setattr(
+        agent_transcript, "_claude_events", lambda *args: parsed.append(args) or None
+    )
+    for entry in branches._cache.values():
+        entry.read_at -= 60
+    assert [found.branch for found in branches._evidence(record).candidates] == ["once"]
+    assert parsed == []
+
+
+def test_the_pane_header_learns_of_branches_beyond_the_ones_it_reads(repository, monkeypatch):
+    from dodaios.agentic_ide import github_status
+
+    extra = branches.MAX_PANE_BRANCHES + 3
+    ranked = [branches.PaneBranch(f"b{index}", str(repository)) for index in range(extra)]
+    monkeypatch.setattr(github_status, "ranked_branches", lambda _record: ranked)
+    seen = []
+    monkeypatch.setattr(
+        github_status, "checkout", lambda folder, branch, created: seen.append(branch)
+    )
+    record = branches.PaneBranchRecord("t1", "history", str(repository), "claude", "session")
+    github_status.statuses([record])
+    assert len(seen) == branches.MAX_PANE_BRANCHES
+
+
+def test_repository_timeout_keeps_previous_worktree_list(tmp_path, monkeypatch):
+    """A timed-out `git worktree list` must never overwrite a valid cached list with empty."""
+    branches._repositories.clear()
+    root = str(tmp_path / ".git")
+    first_out = f"worktree {tmp_path}\nbranch refs/heads/feat/kept\n"
+    answers = iter([first_out, "origin/main\n", None])
+    monkeypatch.setattr(branches.git_overview, "_out", lambda args, cwd: next(answers))
+
+    first = branches._repository(str(tmp_path), root)
+    assert first.checkouts == [(branches._key(str(tmp_path)), "feat/kept")]
+
+    # Expire the cache and simulate `git worktree list --porcelain` timing out (None).
+    expired = replace(first, read_at=first.read_at - branches._REPOSITORY_TTL - 1)
+    branches._repositories[root] = expired
+    after_timeout = branches._repository(str(tmp_path), root)
+    assert after_timeout.checkouts == first.checkouts
+    assert after_timeout.default_branch == "main"
+
+
+def test_transcript_stamp_covers_antigravity_grok_and_kimi(tmp_path):
+    """Unchanged non-Claude/Codex transcripts get a file stamp instead of full re-parses."""
+    agy = (
+        tmp_path
+        / ".gemini"
+        / "antigravity-cli"
+        / "brain"
+        / "conv-1"
+        / ".system_generated"
+        / "logs"
+        / "transcript.jsonl"
+    )
+    agy.parent.mkdir(parents=True)
+    agy.write_text("{}\n", encoding="utf-8")
+    assert agent_transcript.stamp("antigravity", "conv-1", home=tmp_path) is not None
+
+    grok = tmp_path / "sessions" / "proj" / "sess-1" / "updates.jsonl"
+    grok.parent.mkdir(parents=True)
+    grok.write_text("{}\n", encoding="utf-8")
+    assert agent_transcript.stamp("grok-build", "sess-1", home=tmp_path) is not None
+
+    kimi = tmp_path / "sessions" / "bucket" / "k-1" / "agents" / "main" / "wire.jsonl"
+    kimi.parent.mkdir(parents=True)
+    kimi.write_text("{}\n", encoding="utf-8")
+    assert agent_transcript.stamp("kimi", "k-1", home=tmp_path) is not None

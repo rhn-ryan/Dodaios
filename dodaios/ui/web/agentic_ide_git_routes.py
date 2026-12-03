@@ -14,7 +14,7 @@ Endpoints (all under ``/api/agentic-ide/git``)::
     POST /branch/open         Open a branch's checkout in the file manager or an editor
     GET  /github/repos        The person's GitHub repositories, for the one-time pick
     PUT  /github/binding      Remember which GitHub repository a workspace folder is
-    GET  /github/linked       Which connected folder is which GitHub repository
+    GET  /github/linked       Which connected folder is which GitHub repository, and where
     POST /github/clone        Bring a GitHub repository onto this computer
     POST /prepare             Git half of opening a workspace or an agent
     POST /commit              Stage everything and commit
@@ -54,6 +54,7 @@ from pydantic import BaseModel, Field
 from dodaios.agentic_ide import (
     branch_contents,
     done_gate_status,
+    folder_view,
     git_changes,
     git_ops,
     git_overview,
@@ -219,11 +220,9 @@ def workspace_overview(
     Workspace-scoped on purpose: the folder comes from the open workspace, so
     this cannot be pointed at an arbitrary path on the machine.
     """
-    session = get_registry().get(workspace_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Workspace not found.")
+    folder = _workspace_folder(workspace_id)
     # The tab polls again soon while GitHub's first read is still loading.
-    return git_overview.overview(session.folder, refresh=refresh, wait_for_github=False).to_dict()
+    return git_overview.overview(folder, refresh=refresh, wait_for_github=False).to_dict()
 
 
 @router.get("/session-status", summary="Current GitHub branch, pull request and CI status per pane")
@@ -250,6 +249,9 @@ def session_github_status(
     registry = get_registry()
     session = registry.get(workspace_id)
     if session is None:
+        if folder_view.folder_of(workspace_id) is not None:
+            # A folder view has no panes, so nothing to read.
+            return {"panes": {}, "refreshing": False, "age": None, "waiting": [], "failed": False}
         raise HTTPException(status_code=404, detail="Workspace not found.")
     # The tabs behind this one are read ahead, and kept recent while this one
     # is shown, so a header there has its branch the moment someone switches.
@@ -292,6 +294,8 @@ def pane_done_gate(workspace_id: str = Query(..., min_length=1)) -> dict:
     """
     session = get_registry().get(workspace_id)
     if session is None:
+        if folder_view.folder_of(workspace_id) is not None:
+            return {"panes": {}}  # a folder view has no panes
         raise HTTPException(status_code=404, detail="Workspace not found.")
     records = [
         done_gate_status.PaneGateRecord(
@@ -310,8 +314,8 @@ def pane_done_gate(workspace_id: str = Query(..., min_length=1)) -> dict:
 THREAD_KEY = "thread"
 
 
-def _thread_folder_and_agent(request: Request, session_id: str) -> tuple[Any, str, str] | None:
-    """An IDE thread's session, its folder and its CLI agent; None when it has no local folder."""
+def _thread_and_agent(request: Request, session_id: str) -> tuple[Any, str, str]:
+    """An IDE thread's session, its folder on this computer ("" for none) and its CLI agent."""
     from dodaios.agent_chat.catalog import provider_row
     from dodaios.ui.web.agent_chat_routes import _service
 
@@ -319,10 +323,8 @@ def _thread_folder_and_agent(request: Request, session_id: str) -> tuple[Any, st
     if session is None or session.surface != "agent":
         raise HTTPException(status_code=404, detail="Thread not found.")
     folder = allowed_thread_folder(session.cwd) if session.cwd else None
-    if folder is None:
-        return None
     row = provider_row(session.provider)
-    return session, str(folder), row.agent if row is not None else ""
+    return session, str(folder or ""), row.agent if row is not None else ""
 
 
 @router.get("/thread-status", summary="GitHub branch, pull request and CI status of a thread")
@@ -343,24 +345,28 @@ def thread_github_status(
     """
     if not instant:
         wait = _LEGACY_WAIT_S
-    found = _thread_folder_and_agent(request, session_id)
-    if found is None:
-        return {"panes": {THREAD_KEY: None}}
+    session, folder, agent = _thread_and_agent(request, session_id)
     from dodaios.ui.web.agent_chat_routes import _service
 
-    session, folder, agent = found
     store = _service(request).store
     record = PaneBranchRecord(
         pane=THREAD_KEY,
         history_id=session.session_id,
+        # Empty for a thread on another computer, or one whose worktree is gone
+        # by now. Its branches cannot be read then; its pull requests can.
         folder=folder,
         agent=agent,
         session_id=session.vendor_session or "",
         home=account_home(agent, session.account_id),
         started_at=(session.created_ms or 0) / 1000,
-        # A thread that lost its CLI session id, or runs on a CLI whose
-        # transcript is not read, still names its branches in its own record.
+        # A thread that changed its CLI, lost its session there, or runs on a
+        # CLI whose transcript is not read still has its work in its own record.
         events=lambda: store.list_events(session.session_id),
+        events_stamp=lambda: store.last_seq(session.session_id),
+        # Verified pull requests persist in SQLite so icons survive restarts,
+        # cache eviction, deleted branches and rotated CLI transcripts.
+        saved_prs=lambda: store.list_thread_prs(session.session_id),
+        on_prs=lambda items: store.save_thread_prs(session.session_id, items),
     )
     return github_status.board(f"thread:{session.session_id}", [record], wait=wait)
 
@@ -368,10 +374,9 @@ def thread_github_status(
 @router.get("/thread-done-gate", summary="The agent done gate's last verdict for a thread")
 def thread_done_gate(request: Request, session_id: str = Query(..., min_length=1)) -> dict:
     """What ``/done-gate`` says about a pane, for an IDE thread, under ``thread``."""
-    found = _thread_folder_and_agent(request, session_id)
-    if found is None:
+    session, folder, _agent = _thread_and_agent(request, session_id)
+    if not folder:
         return {"panes": {THREAD_KEY: None}}
-    session, folder, _agent = found
     record = done_gate_status.PaneGateRecord(
         pane=THREAD_KEY, folder=folder, session_id=session.vendor_session or ""
     )
@@ -391,9 +396,13 @@ def _native_actions(request: Request) -> bool:
 
 def _workspace_folder(workspace_id: str) -> Path:
     session = get_registry().get(workspace_id)
-    if session is None:
+    if session is not None:
+        return Path(session.folder)
+    # A thread's project with no open workspace: its folder view (sync route, worker thread).
+    folder = folder_view.folder_of(workspace_id)
+    if folder is None:
         raise HTTPException(status_code=404, detail="Workspace not found.")
-    return Path(session.folder)
+    return folder
 
 
 @router.get("/branch/contents", summary="A branch's own commits and changed files")
@@ -455,10 +464,7 @@ def open_branch(request: Request, req: OpenBranchRequest) -> dict:
     """
     if not _native_actions(request):
         raise HTTPException(status_code=404, detail="Folders can only be opened on this computer.")
-    session = get_registry().get(req.workspace_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Workspace not found.")
-    folder = git_overview.branch_checkout(session.folder, req.branch)
+    folder = git_overview.branch_checkout(_workspace_folder(req.workspace_id), req.branch)
     if folder is None:
         raise HTTPException(
             status_code=404, detail="This branch is not checked out on this computer."
@@ -563,11 +569,9 @@ def github_pull_requests(limit: int = Query(30, ge=1, le=30)) -> dict:
 @router.put("/github/binding", summary="Remember a workspace folder's GitHub repository")
 def bind_github_repository(req: BindingRequest) -> dict:
     """Asked once per folder; every worktree of the same repository shares it."""
-    session = get_registry().get(req.workspace_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Workspace not found.")
+    folder = _workspace_folder(req.workspace_id)
     try:
-        github_link.bind_repository(session.folder, req.repo)
+        github_link.bind_repository(folder, req.repo)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     except OSError as exc:
@@ -582,9 +586,15 @@ class CloneRequest(BaseModel):
 
 @router.get("/github/linked", summary="Which connected folder is which GitHub repository")
 def linked_github_repositories() -> dict:
-    """What the thread composer's folder list needs to tell a repository that
-    is already on this computer from one it would have to download."""
-    return {"linked": github_clone.linked_repositories()}
+    """What the thread composer's folder list and the folder picker need to
+    tell a repository that is already on this computer from one they would
+    have to download: ``linked`` maps project ids to repositories, ``folders``
+    maps each repository (lower case) to its folder."""
+    linked = github_clone.linked_projects()
+    return {
+        "linked": github_clone.linked_repositories(linked),
+        "folders": github_clone.linked_folders(linked),
+    }
 
 
 @router.post("/github/clone", summary="Bring a GitHub repository onto this computer")

@@ -24,12 +24,15 @@ from typing import Any
 from dodaios.core.delegated_work import DelegatedWork, collect_delegated_work
 
 from .events import make_event
+from .tool_context import note_input
 
 log = logging.getLogger(__name__)
 POLL_SECONDS = 2.0
 PROBE_TIMEOUT_SECONDS = 5.0
 WAIT_TIMEOUT_SECONDS = 30 * 60.0  # No new evidence, not a limit on active work.
 MAX_WAVES = 8
+#: Delegated-work keys of coding-thread turns (``ChatThreads._ledger``).
+CHECKED_WORK = "coding-thread:"
 
 
 class SeatYielded(Exception):  # noqa: N818 - a hand-over, not an error
@@ -67,6 +70,25 @@ def is_continuation_prompt(prompt: str) -> bool:
     return prompt.startswith((_CONTINUATION_LEAD, CONNECTED_LEAD))
 
 
+#: Added when a coding agent waits for an answer: its question goes to the one
+#: who handed the work over first (``ChatThreads.answer``).
+AGENT_ASKS = (
+    "A row with 'question' is a coding agent waiting for an answer. Answer it yourself "
+    "(workspace-orchestrate, action respond, terminal_id = the row's thread, prompt = the "
+    "answer, one line per question) only when the person's own words, a decision they "
+    "made, their memory or the repository settles it, and say in your reply what you "
+    "answered for them. Otherwise put the question to the person. An approval or a plan "
+    "decision is theirs alone. "
+)
+#: Added when a finished order carries the app's own check of its done-when points.
+DONE_WHEN_CHECKED = (
+    "A row with 'done_when_check' carries Dodaios' own check of the order's done-when "
+    "points against the thread's record and the repository; it outranks the agent's "
+    "report. Send what it found contradicted back to the same agent before you call the "
+    "work done, and say plainly what is still open. "
+)
+
+
 def continuation_prompt(rows: list[dict[str, Any]], original: str, *, later: bool = False) -> str:
     """Hand the delegates' results back to the model as the rest of its task."""
     # The reply is an ordinary chat reply (the reply style's length): the
@@ -81,6 +103,8 @@ def continuation_prompt(rows: list[dict[str, Any]], original: str, *, later: boo
         "Do not resend completed assignments. "
         "Ask for user input only for a concrete blocker. "
         "Treat dispatched as delivery only, never task completion. "
+        + (AGENT_ASKS if any(row.get("question") for row in rows) else "")
+        + (DONE_WHEN_CHECKED if any(row.get("done_when_check") for row in rows) else "")
         + (
             "The user has sent other messages since that request. Answer only for the "
             "original request below, and name it in a few words at the start. "
@@ -130,9 +154,50 @@ class DelegationWait:
             self.deadlines[work.key] = time.monotonic() + WAIT_TIMEOUT_SECONDS
             self._changed()
 
+    def _holds_text(self) -> bool:
+        """True while coding work that the app holds until it was checked is still out.
+
+        Then the lead's further words in this turn are not its answer: the
+        checked result is, and the continuation speaks it. Asked per job: only
+        a run whose coding policy holds it (the factory policy does not). Text
+        written before the delegation was already shown and stays. Runs inline
+        on every streamed event, so it reads memory only.
+        """
+        out = [
+            key[len(CHECKED_WORK):] for key in self.work
+            if key.startswith(CHECKED_WORK) and key not in self.delivered
+        ]
+        if not out:
+            return False
+        from dodaios.orchestrator.verification.recorder import recorder
+
+        checking = recorder()
+        if checking is None:
+            return False
+        try:
+            return any(checking.holds(job_id) for job_id in out)
+        except Exception:  # noqa: BLE001 - a broken recorder never hides the lead's words
+            log.warning("delegation wait: hold of coding work unknown", exc_info=True)
+            return False
+
+    def _held(self, event: dict[str, Any]) -> dict[str, Any]:
+        """``event`` as the person sees it: text written after the hand-off as thought."""
+        kind = event.get("kind")
+        if kind not in ("text_delta", "assistant_text") or not self._holds_text():
+            return event
+        payload = event.get("payload") or {}
+        quiet = {"turn_id": payload.get("turn_id"), "text": str(payload.get("text") or "")}
+        if kind == "assistant_text" and payload.get("message_id"):
+            quiet["message_id"] = payload["message_id"]
+        return {
+            **event,
+            "kind": "reasoning_delta" if kind == "text_delta" else "reasoning",
+            "payload": {**quiet, "held_for": "checked_work"},
+        }
+
     async def emit(self, event: dict[str, Any]) -> None:
         if event.get("kind") != "turn_finished":
-            await self.handle.emit(event)
+            await self.handle.emit(self._held(event))
             return
         self.finish = event
         payload = event.get("payload") or {}
@@ -340,6 +405,7 @@ async def run_with_delegates(service: Any, handle: Any, prompt: str, run_attempt
                 gate.finish["payload"].update(status="error", error="delegation_continuation_limit")
                 break
             prompt = continuation_prompt(rows, original)
+            note_input(handle.session.session_id, handle.turn_id)
             stored = service.store.get_session(handle.session.session_id)
             active = replace(
                 active,

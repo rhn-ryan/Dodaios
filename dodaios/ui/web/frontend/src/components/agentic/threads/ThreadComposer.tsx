@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowUp, Hammer, ListChecks, Loader2, MessageCircleQuestion, ShieldAlert, Square } from "lucide-react";
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { ArrowUp, AtSign, Hammer, ListChecks, Loader2, MessageCircleQuestion, ShieldAlert, Square } from "lucide-react";
 import { ChatAttachmentStrip } from "@/components/agentchat/ChatAttachmentStrip";
 import { ChatMarkdown } from "@/components/agentchat/ChatMarkdown";
 import { ComposerTypeahead } from "@/components/agentchat/ComposerTypeahead";
 import { DictationButton } from "@/components/agentchat/DictationButton";
-import { runningTurn, type PendingApproval, type QuestionState, type Timeline, type ToolBlock, type TurnItem, type UserItem } from "@/components/agentchat/reduce";
+import { PlanDraftMarks, PlanReviewButton } from "@/components/agentchat/planReview/PlanReviewButton";
+import { planAnswer, planDraftOf, reviewOf, usePlanDraft, usePlanDrafts } from "@/components/agentchat/planReview/planDraft";
+import { runningTurn, waitsInBackground, type PendingApproval, type QuestionState, type Timeline, type ToolBlock, type TurnItem, type UserItem } from "@/components/agentchat/reduce";
 import { releaseHeldFiles, useChatAttachments, type HeldFiles } from "@/components/agentchat/useChatAttachments";
 import { useComposerDictation } from "@/components/agentchat/useComposerDictation";
 import { useComposerTypeahead } from "@/components/agentchat/useComposerTypeahead";
@@ -18,7 +20,13 @@ import { useRecalledMessages } from "./recalledMessages";
 import { MagicWordText } from "./MagicWordText";
 import { QueuedMessages } from "./QueuedMessages";
 import { MAGIC_WORD_RUNNERS, hasMagicWord } from "@/lib/magicWords";
-import { rememberSeat, rememberedSeat, threadAgents, useThreadChat } from "./threadModel";
+import { isClearCommand } from "@/lib/threadClear";
+import { composerPlaceholder } from "./composerPlaceholder";
+import { THREAD_DRAG_MIME, rememberSeat, rememberedSeat, threadAgents, threadTitle, useDraggedThread, useThreadChat, useThreadChatStore } from "./threadModel";
+import {
+  caretRectInMirror, insertMention, linksToMentions, mentionLabel, mentionSpans, mentionsToLinks, offsetInMirror, outsideMentions,
+  type ThreadMention,
+} from "./threadMentions";
 
 /**
  * Runners that take a message while their turn is open, at work or waiting
@@ -29,6 +37,14 @@ const STEERABLE_RUNNERS = new Set(["claude-cli", "glm-cli"]);
 
 /** Draft text per thread, so switching threads never loses a half-written message. */
 const drafts = new Map<string, string>();
+
+/** The other threads named in each draft (dragged in from the sidebar), by thread key. */
+const draftMentions = new Map<string, ThreadMention[]>();
+
+/** The chat provider of a thread the sidebar lists, for a mention's logo. */
+function providerOfThread(sessionId: string): string {
+  return useThreadChatStore.getState().sessions.find((row) => row.session_id === sessionId)?.provider ?? "";
+}
 
 /**
  * The message sent last, with its files, when it went and where the thread
@@ -138,12 +154,29 @@ function ApprovalCard({ pending, count }: { pending: PendingApproval; count: num
   const chat = useThreadChat();
   const [sending, setSending] = useState<ApprovalDecision | null>(null);
   const [error, setError] = useState("");
-  const [feedback, setFeedback] = useState("");
+  const [typed, setTyped] = useState("");
   const input = pending.input && typeof pending.input === "object" ? pending.input as Record<string, unknown> : {};
   // Claude Code's finished plan asks here too, and the plan itself is what gets approved.
   const isPlan = pending.name === "ExitPlanMode";
   const plan = isPlan ? String(input.plan ?? "").trim() : "";
   const detail = isPlan ? "" : String(input.command ?? input.file_path ?? input.path ?? input.url ?? "");
+  // What the person did to the plan in its review window: their text, their
+  // comments, and the note this card's own field writes too.
+  const review = usePlanDraft(pending.approvalId);
+  const reviewSupported = chat((state) => Boolean(state.catalog?.plan_review));
+  // The card stands behind the review window while the person types there:
+  // it follows their text when the page has time, never per keystroke.
+  const shownPlan = useDeferredValue(review.plan ?? plan);
+  const feedback = isPlan ? review.note : typed;
+  const setFeedback = (value: string) => {
+    if (isPlan) usePlanDrafts.getState().patch(pending.approvalId, { note: value });
+    else setTyped(value);
+  };
+  // The draft goes with the card, once it is answered.
+  const answered = useRef(false);
+  useEffect(() => () => {
+    if (answered.current) usePlanDrafts.getState().clear(pending.approvalId);
+  }, [pending.approvalId]);
   // One answer per card: a second click while the first is on its way would
   // land on a card that is already closed.
   const decide = async (decision: ApprovalDecision) => {
@@ -151,7 +184,11 @@ function ApprovalCard({ pending, count }: { pending: PendingApproval; count: num
     setSending(decision);
     setError("");
     try {
-      if (decision === "deny" && feedback.trim()) await chat.getState().decide(pending.approvalId, decision, undefined, feedback);
+      if (isPlan && (decision === "allow" || decision === "deny")) {
+        const answer = planAnswer(pending.approvalId, decision);
+        await chat.getState().decide(pending.approvalId, decision, undefined, answer.feedback, undefined, answer.review);
+        answered.current = true;
+      } else if (decision === "deny" && feedback.trim()) await chat.getState().decide(pending.approvalId, decision, undefined, feedback);
       else await chat.getState().decide(pending.approvalId, decision);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -170,7 +207,7 @@ function ApprovalCard({ pending, count }: { pending: PendingApproval; count: num
           {count > 1 && <span data-testid="thread-approval-count" className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">{fill(t("ide_threads.one_of"), { count })}</span>}
         </p>
         <p className="mt-0.5 text-sm text-muted-foreground">{isPlan ? t("ide_threads.plan_hint") : pending.summary || pending.name}</p>
-        {plan && <div data-testid="thread-approval-plan" className={cn("mt-2 max-h-72 overflow-auto rounded-md bg-secondary px-3 py-2 scrollbar-jarvis", PLAN_PROSE)}><ChatMarkdown text={plan} /></div>}
+        {plan && <div data-testid="thread-approval-plan" className={cn("mt-2 max-h-72 overflow-auto rounded-md bg-secondary px-3 py-2 scrollbar-jarvis", PLAN_PROSE)}><ChatMarkdown text={shownPlan} /></div>}
         {detail && <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap rounded-md bg-secondary px-2.5 py-1.5 font-mono text-xs text-foreground scrollbar-jarvis">{detail}</pre>}
         <input type="text" data-testid="thread-approval-feedback" value={feedback} disabled={sending !== null}
           onChange={(e) => setFeedback(e.target.value)}
@@ -180,7 +217,13 @@ function ApprovalCard({ pending, count }: { pending: PendingApproval; count: num
         {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
       </div>
     </div>
-    <div className="mt-3 flex flex-wrap justify-end gap-2">
+    <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+      {plan && <div className="mr-auto flex min-w-0 flex-wrap items-center gap-2.5">
+        <PlanReviewButton cardId={pending.approvalId} plan={plan} supported={reviewSupported} error={error}
+          pending={sending === "allow" ? "build" : sending === "deny" ? "keep" : null}
+          onAnswer={(answer) => void decide(answer === "build" ? "allow" : "deny")} />
+        <PlanDraftMarks cardId={pending.approvalId} />
+      </div>}
       <button type="button" disabled={sending !== null} onClick={() => void decide("deny")}
         className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{spinner("deny")}{isPlan ? t("ide_threads.keep_planning") : t("ide_threads.decline")}</button>
       {!isPlan && <button type="button" disabled={sending !== null} onClick={() => void decide("allow_always")}
@@ -190,6 +233,13 @@ function ApprovalCard({ pending, count }: { pending: PendingApproval; count: num
         className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground hover:opacity-90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{spinner("allow")}{isPlan ? t("ide_threads.build_it") : t("ide_threads.approve")}</button>
     </div>
   </div>;
+}
+
+/** What a turn wrote: for a coding agent that plans in its reply, this text is the plan. */
+function replyText(turn: TurnItem): string {
+  return turn.blocks
+    .flatMap((block) => (block.kind === "text" && !block.id.startsWith("steer-") && block.text.trim() ? [block.text] : []))
+    .join("\n\n");
 }
 
 /** The newest turn, when it is the timeline's last item and its plan card still waits. */
@@ -206,23 +256,35 @@ function PlanPanel({ timeline, provider, draft }: { timeline: Timeline; provider
   const t = useT();
   const chat = useThreadChat();
   const turn = waitingPlan(timeline);
-  const [sending, setSending] = useState(false);
+  const reviewSupported = chat((state) => Boolean(state.catalog?.plan_review));
+  const [sending, setSending] = useState<PlanDecision | null>(null);
   const [error, setError] = useState("");
+  const cardId = turn ? `plan:${turn.id}` : "";
+  // The draft goes with the card, once it is answered.
+  const answered = useRef(false);
+  useEffect(() => () => {
+    if (answered.current && cardId) usePlanDrafts.getState().clear(cardId);
+  }, [cardId]);
   if (!turn?.plan) return null;
+  const plan = replyText(turn);
   // Build goes to the mode the permission pill shows now; the card's own mode
   // is what it showed when the plan was finished.
   const buildMode = (draft.permissionMode === "plan" ? planReturnMode(draft, provider) : draft.permissionMode) || turn.plan.buildMode;
   const mode = provider?.permission_modes?.find((row) => row.id === buildMode);
+  const buildHint = mode ? fill(t("ide_threads.build_switches"), { mode: mode.label }) : t("ide_threads.build_starts");
   const decide = async (decision: PlanDecision) => {
-    setSending(true);
+    if (sending) return;
+    setSending(decision);
     setError("");
     try {
       // Build goes on in the mode the button names, not one the server guesses.
-      await chat.getState().resolvePlan(turn.id, decision, decision === "build" ? buildMode : undefined);
+      // The person's edits and comments from the review window go with either answer.
+      await chat.getState().resolvePlan(turn.id, decision, decision === "build" ? buildMode : undefined, reviewOf(planDraftOf(cardId), true));
+      answered.current = true;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSending(false);
+      setSending(null);
     }
   };
   return <div data-testid="thread-plan" className="border-b border-border px-4 py-3">
@@ -231,15 +293,20 @@ function PlanPanel({ timeline, provider, draft }: { timeline: Timeline; provider
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-foreground-strong">{t("ide_threads.plan_ready")}</p>
         <p className="mt-0.5 text-sm text-muted-foreground">
-          {mode ? fill(t("ide_threads.build_switches"), { mode: mode.label }) : t("ide_threads.build_starts")} {t("ide_threads.or_keep_planning")}
+          {buildHint} {t("ide_threads.or_keep_planning")}
         </p>
         {error && <p role="alert" className="mt-1 text-xs text-destructive">{error}</p>}
       </div>
     </div>
-    <div className="mt-3 flex flex-wrap justify-end gap-2">
-      <button type="button" disabled={sending} onClick={() => void decide("keep")}
+    <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+      {plan && <div className="mr-auto flex min-w-0 flex-wrap items-center gap-2.5">
+        <PlanReviewButton cardId={cardId} plan={plan} supported={reviewSupported} error={error} pending={sending} buildHint={buildHint}
+          onAnswer={(answer) => void decide(answer)} />
+        <PlanDraftMarks cardId={cardId} />
+      </div>}
+      <button type="button" disabled={sending !== null} onClick={() => void decide("keep")}
         className="rounded-lg px-3 py-1.5 text-sm text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{t("ide_threads.keep_planning")}</button>
-      <button type="button" data-testid="thread-plan-build" disabled={sending} onClick={() => void decide("build")}
+      <button type="button" data-testid="thread-plan-build" disabled={sending !== null} onClick={() => void decide("build")}
         className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground hover:opacity-90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <Hammer aria-hidden className="h-3.5 w-3.5" />{t("ide_threads.build_it")}
       </button>
@@ -318,6 +385,7 @@ export function ThreadComposer({
   autoFocusNonce,
   strip,
   tray,
+  subagentModel = "",
   onScreen = true,
 }: {
   /** Which thread the box is typing for — the session id, or `draft:<project>`. */
@@ -330,6 +398,8 @@ export function ThreadComposer({
   strip?: ReactNode;
   /** The tray that sits on the card's top edge — the thread's sub-agents. */
   tray?: ReactNode;
+  /** The model of the sub-agent open on screen, shown in place of the main agent's pick. */
+  subagentModel?: string;
   /** False while the IDE section is hidden: its keys belong to whatever is on screen. */
   onScreen?: boolean;
 }) {
@@ -352,8 +422,15 @@ export function ThreadComposer({
   const [paused, setPaused] = useState(false);
   const [problem, setProblem] = useState("");
   const [starting, setStarting] = useState(false);
+  const [mentions, setMentionsState] = useState<ThreadMention[]>(() => draftMentions.get(threadKey) ?? []);
+  // Where a thread dragged over the box would land, drawn as a caret in the text.
+  const [dropCaret, setDropCaret] = useState<{ offset: number; left: number; top: number; height: number } | null>(null);
+  const [mentionDrag, setMentionDrag] = useState(false);
+  // A thread row is being dragged somewhere in the app: the card says it takes it.
+  const carrying = useDraggedThread() !== null;
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const magicRef = useRef<HTMLDivElement | null>(null);
+  const frameRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const t = useT();
 
@@ -362,11 +439,18 @@ export function ThreadComposer({
     [catalog, connections],
   );
   const provider = providers.find((option) => option.id === draft.provider) ?? null;
-  const running = runningTurn(timeline) !== null || Boolean(activeSession?.running);
+  const live = runningTurn(timeline);
+  const running = live !== null || Boolean(activeSession?.running);
   const started = timeline.items.length > 0;
   // Claude Code and GLM take a waiting message into the running turn on Send
   // now; every other agent has that turn stopped for it.
   const steers = STEERABLE_RUNNERS.has(provider?.runner ?? "");
+  // The agent answered and only waits for its background tasks (shells,
+  // monitors, sub-agents): it has nothing to do, so the box is open the way
+  // it is between turns. A message goes straight to the agent, never into
+  // the queue, and the button is the send arrow, not Stop.
+  const free = running && steers && live !== null && waitsInBackground(live);
+  const working = running && !free;
 
   // A coding thread only runs on a coding agent: an API row left in the draft
   // from elsewhere moves to the first connected CLI.
@@ -404,6 +488,12 @@ export function ThreadComposer({
     drafts.set(threadKey, next);
   }, [threadKey]);
 
+  const setMentions = useCallback((next: ThreadMention[]) => {
+    setMentionsState(next);
+    if (next.length) draftMentions.set(threadKey, next);
+    else draftMentions.delete(threadKey);
+  }, [threadKey]);
+
   // The dictated words append to whatever the box holds when they land — in
   // the one composer that owns the dictation, never in a hidden one.
   const setDictated = useCallback((next: string | ((current: string) => string)) => {
@@ -415,6 +505,7 @@ export function ThreadComposer({
   // Another thread: its own half-written text, its own queue.
   useEffect(() => {
     setValueState(drafts.get(threadKey) ?? "");
+    setMentionsState(draftMentions.get(threadKey) ?? []);
     setPaused(false);
     setProblem("");
   }, [threadKey]);
@@ -458,11 +549,20 @@ export function ThreadComposer({
   // backdrop under a see-through text.
   const magicRunner = MAGIC_WORD_RUNNERS.has(provider?.runner ?? "");
   const commands = useMemo(() => typeahead.tokenSpans(value), [typeahead.tokenSpans, value]);
-  const ink = (magicRunner && hasMagicWord(value)) || commands.length > 0;
+  const named = useMemo(() => mentionSpans(value, mentions), [value, mentions]);
+  const agentOf = useMemo(() => {
+    const map = new Map<string, { agent: string; label: string }>();
+    for (const row of catalog?.providers ?? []) if (row.agent) map.set(row.id, { agent: row.agent, label: row.label });
+    return (id: string) => map.get(id);
+  }, [catalog]);
+  const ink = (magicRunner && hasMagicWord(value)) || commands.length > 0 || named.length > 0;
+  // While a thread is dragged over the box, the backdrop also draws its text:
+  // a drop point is measured against it.
+  const mirrored = ink || mentionDrag;
   // The backdrop scrolls with the textarea, also when it first appears on a scrolled box.
   useLayoutEffect(() => {
     if (magicRef.current && textareaRef.current) magicRef.current.scrollTop = textareaRef.current.scrollTop;
-  }, [ink, value]);
+  }, [mirrored, value]);
 
   /** Sends `text`; false when it did not reach the agent. `sent` learns the thread a first message creates. */
   const dispatch = useCallback(async (text: string, attachments: ChatAttachment[], sent?: SentMessage, delivery?: SendDelivery) => {
@@ -493,11 +593,19 @@ export function ThreadComposer({
   }, [chat, prepareDraft, onSessionCreated]);
 
   /** A message that did not go comes back into its thread's box, ahead of anything typed since. */
-  const giveBack = useCallback((key: string, text: string) => {
+  const giveBack = useCallback((key: string, sentText: string) => {
+    // The thread links it was sent with stand as named threads again.
+    const back = linksToMentions(sentText, providerOfThread);
     const current = drafts.get(key) ?? "";
-    const restored = current.trim() ? `${text}\n${current}` : text;
+    const restored = current.trim() ? `${back.text}\n${current}` : back.text;
     drafts.set(key, restored);
-    if (key === keyRef.current) setValueState(restored);
+    const held = draftMentions.get(key) ?? [];
+    const merged = [...held, ...back.mentions.filter((row) => !held.some((old) => old.label === row.label))];
+    if (merged.length) draftMentions.set(key, merged);
+    if (key === keyRef.current) {
+      setValueState(restored);
+      setMentionsState(merged);
+    }
   }, []);
 
   /** An edit of a waiting message that could not land comes back into this box. */
@@ -512,10 +620,20 @@ export function ThreadComposer({
     // The draft store is written with every change, the rendered `value` only
     // after the next render: a send right after dictated words landed must
     // not go out without them.
-    const text = (drafts.get(threadKey) ?? value).trim();
+    // Every thread named in it goes as a thread link: the bubble shows it as
+    // that thread's link, and the agent is told which thread it is.
+    const text = mentionsToLinks((drafts.get(threadKey) ?? value).trim(), draftMentions.get(threadKey) ?? []);
     if (!text && files.attachments.length === 0) return;
     if (files.analyzing > 0 || starting) return;
-    if (!provider || !provider.connected) {
+    // "/clear" starts the thread's conversation over (the store and the
+    // backend do it); a thread that does not exist yet has nothing to clear.
+    const clears = files.attachments.length === 0 && isClearCommand(text);
+    if (clears && !activeSessionId && !busy) {
+      setValue("");
+      setProblem("");
+      return;
+    }
+    if (!clears && (!provider || !provider.connected)) {
       setProblem(t("ide_threads.choose_connected_agent"));
       return;
     }
@@ -523,13 +641,20 @@ export function ThreadComposer({
     const held = files.take();
     const attachments = held.attachments;
     setValue("");
+    setMentions([]);
     setProblem("");
     if (running || busy) {
       // A message typed while the agent works waits for its answer and runs as
       // the next turn; its row above the box sends it at once on request.
+      // While it only waits on background tasks, the message reaches it now.
       releaseHeldFiles(held);
-      const sent = await dispatch(text, attachments, undefined, steers ? "after" : undefined);
+      const sent = await dispatch(text, attachments, undefined, free ? undefined : steers ? "after" : undefined);
       if (!sent) giveBack(key, text);
+      return;
+    }
+    if (clears) {
+      // No message is written for it, so there is none to take back with Escape.
+      if (!(await dispatch(text, attachments))) giveBack(key, text);
       return;
     }
     const before = chat.getState();
@@ -559,8 +684,7 @@ export function ThreadComposer({
     setPaused(true);
     if (activeSessionId) useRecalledMessages.getState().hide(activeSessionId, asked.id);
     void chat.getState().cancel("thread-recall");
-    const current = drafts.get(threadKey) ?? "";
-    setValue(current.trim() ? `${text}\n${current}` : text);
+    giveBack(threadKey, text);
     files.restore(held);
     textareaRef.current?.focus();
     return true;
@@ -584,6 +708,17 @@ export function ThreadComposer({
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (typeahead.onKeyDown(event)) return;
+    // Backspace right after a named thread takes the whole name, as one piece.
+    const box = event.currentTarget;
+    if (event.key === "Backspace" && box.selectionStart === box.selectionEnd) {
+      const span = named.find((row) => row.end === box.selectionStart);
+      if (span) {
+        event.preventDefault();
+        setValue(value.slice(0, span.start) + value.slice(span.end));
+        requestAnimationFrame(() => box.setSelectionRange(span.start, span.start));
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       void submit();
@@ -597,6 +732,83 @@ export function ThreadComposer({
     rememberSeat(chat.getState().draft);
   };
 
+  // A thread row from the sidebar dropped onto the card: its name lands where
+  // the drop caret stands, inside the sentence; dropped beside the text, at its end.
+  const carriesThread = (event: DragEvent<HTMLElement>) => event.dataTransfer.types.includes(THREAD_DRAG_MIME);
+  const offsetAt = (event: DragEvent<HTMLElement>): number | null => {
+    const mirror = magicRef.current;
+    const box = textareaRef.current;
+    if (!mirror || !box) return null;
+    // A textarea tells no text offset for a point; the backdrop draws the
+    // same text in the same place, so the point is measured on it.
+    const boxEvents = box.style.pointerEvents;
+    const mirrorEvents = mirror.style.pointerEvents;
+    box.style.pointerEvents = "none";
+    mirror.style.pointerEvents = "auto";
+    try {
+      const offset = offsetInMirror(mirror, event.clientX, event.clientY);
+      return outsideMentions(offset === null ? value.length : Math.min(offset, value.length), named, value);
+    } finally {
+      box.style.pointerEvents = boxEvents;
+      mirror.style.pointerEvents = mirrorEvents;
+    }
+  };
+  const endMentionDrag = () => {
+    setMentionDrag(false);
+    setDropCaret(null);
+  };
+  const mentionDragHandlers = {
+    onDragEnter: (event: DragEvent<HTMLDivElement>) => {
+      if (!carriesThread(event)) return;
+      event.preventDefault();
+      setMentionDrag(true);
+    },
+    onDragOver: (event: DragEvent<HTMLDivElement>) => {
+      if (!carriesThread(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = event.dataTransfer.effectAllowed === "move" ? "move" : "copy";
+      if (!mentionDrag) { setMentionDrag(true); return; }
+      const offset = offsetAt(event);
+      const mirror = magicRef.current;
+      const frame = frameRef.current;
+      const rect = offset !== null && mirror && frame ? caretRectInMirror(mirror, frame, offset) : null;
+      setDropCaret((current) => {
+        if (offset === null || !rect) return null;
+        if (current && current.offset === offset && current.left === rect.left && current.top === rect.top) return current;
+        return { offset, ...rect };
+      });
+    },
+    onDragLeave: (event: DragEvent<HTMLDivElement>) => {
+      const next = event.relatedTarget as Node | null;
+      if (next && event.currentTarget.contains(next)) return;
+      endMentionDrag();
+    },
+    onDrop: (event: DragEvent<HTMLDivElement>) => {
+      if (!event.dataTransfer.types.includes(THREAD_DRAG_MIME)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const offset = dropCaret?.offset ?? offsetAt(event) ?? value.length;
+      endMentionDrag();
+      const sessionId = event.dataTransfer.getData(THREAD_DRAG_MIME);
+      if (!sessionId) return;
+      const session = useThreadChatStore.getState().sessions.find((row) => row.session_id === sessionId);
+      const known = mentions.find((row) => row.sessionId === sessionId);
+      const mention = known ?? {
+        sessionId,
+        label: mentionLabel(threadTitle(session), mentions.map((row) => row.label)),
+        provider: session?.provider ?? "",
+      };
+      const placed = insertMention(value, offset, mention.label);
+      setValue(placed.text);
+      if (!known) setMentions([...mentions, mention]);
+      dictationOwner = threadKey;
+      const box = textareaRef.current;
+      box?.focus();
+      requestAnimationFrame(() => box?.setSelectionRange(placed.caret, placed.caret));
+    },
+  };
+
   const canSend = (value.trim().length > 0 || files.attachments.length > 0 || dictation.awaitingText) && files.analyzing === 0 && !starting;
   const error = problem || lastError || "";
 
@@ -605,10 +817,17 @@ export function ThreadComposer({
     {tray}
     <QueuedMessages sessionId={activeSessionId} entries={queue} paused={paused} running={running} steers={steers}
       onPausedChange={setPaused} onProblem={setProblem} onGiveBack={giveBackHere} />
-    <div ref={cardRef} {...files.dragHandlers}
+    <div ref={cardRef} data-thread-mention-drop=""
+      onDragEnter={(event) => (carriesThread(event) ? mentionDragHandlers.onDragEnter(event) : files.dragHandlers.onDragEnter(event))}
+      onDragOver={(event) => (carriesThread(event) ? mentionDragHandlers.onDragOver(event) : files.dragHandlers.onDragOver(event))}
+      onDragLeave={(event) => { mentionDragHandlers.onDragLeave(event); files.dragHandlers.onDragLeave(event); }}
+      onDrop={(event) => (carriesThread(event) ? mentionDragHandlers.onDrop(event) : files.dragHandlers.onDrop(event))}
       className={cn(
-        "selection-text-only relative z-10 overflow-hidden rounded-3xl border border-border bg-card shadow-[0_8px_24px_-12px_rgb(var(--scrim-rgb)/0.5)] transition-colors focus-within:border-border-strong",
+        "selection-text-only relative z-10 overflow-hidden rounded-3xl border border-border bg-card shadow-[0_8px_24px_-12px_rgb(var(--scrim-rgb)/0.5)] transition-[border-color,box-shadow,background-color] focus-within:border-border-strong",
         files.dragging && "border-accent ring-2 ring-accent/40",
+        // While a thread is dragged anywhere, the card shows it takes it; over the card, more so.
+        carrying && "border-accent ring-2 ring-accent/25",
+        carrying && mentionDrag && "bg-accent/[0.05] ring-accent/50",
       )}>
       <ApprovalPanel timeline={timeline} />
       {/* Keyed by thread: a half-typed answer or an old error never carries over to another thread's card. */}
@@ -618,14 +837,23 @@ export function ThreadComposer({
         <ChatAttachmentStrip attachments={files.attachments} analyzing={files.analyzing}
           onRemove={files.remove} previews={files.previews} look="thumbnail" />
       </div>}
-      <div className="relative">
-      {ink && <div ref={magicRef} aria-hidden data-testid="thread-composer-magic"
-        className="pointer-events-none absolute inset-0 overflow-y-auto whitespace-pre-wrap break-words px-4 pb-2 pt-4 text-base leading-6 text-foreground sm:px-5">
-        <MagicWordText text={value} magic={magicRunner} commands={commands} />{"​"}
+      <div ref={frameRef} className="relative">
+      {carrying && <div aria-hidden data-testid="thread-mention-hint"
+        className={cn("pointer-events-none absolute right-3 top-2 z-20 flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs shadow-sm transition-colors",
+          mentionDrag ? "border-accent bg-accent text-accent-foreground" : "border-accent/40 bg-card text-accent")}>
+        <AtSign className="h-3.5 w-3.5" />{t("ide_threads.drop_mention")}
       </div>}
+      {mirrored && <div ref={magicRef} aria-hidden data-testid="thread-composer-magic"
+        className={cn("pointer-events-none absolute inset-0 overflow-y-auto whitespace-pre-wrap break-words px-4 pb-2 pt-4 text-base leading-6 text-foreground sm:px-5",
+          !ink && "text-transparent")}>
+        <MagicWordText text={value} magic={magicRunner} commands={commands} mentions={named} agentOf={agentOf} />{"​"}
+      </div>}
+      {dropCaret && <span aria-hidden data-testid="thread-mention-caret"
+        className="pointer-events-none absolute z-10 w-0.5 rounded-full bg-accent"
+        style={{ left: dropCaret.left - 1, top: dropCaret.top, height: dropCaret.height }} />}
       <textarea ref={textareaRef} value={value} rows={2} data-testid="thread-composer-input"
         aria-label={t("ide_threads.message_agent")}
-        placeholder={running ? t("ide_threads.queue_placeholder") : placeholder ?? t("ide_threads.composer_placeholder")}
+        placeholder={carrying ? "" : working ? t("ide_threads.queue_placeholder") : placeholder ?? composerPlaceholder(triggers, t)}
         onChange={(event) => { setValue(event.target.value); typeahead.refresh(); }}
         onKeyDown={onKeyDown}
         onFocus={() => { dictationOwner = threadKey; }}
@@ -641,7 +869,8 @@ export function ThreadComposer({
         {/* The pickers keep their width: a narrow column (side by side) scrolls the row instead of stacking them. */}
         <div className="-ms-1 flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&>*]:shrink-0">
         <AgentModelPicker providers={providers} liveModels={liveModels} draft={draft}
-          lockedProvider={started && activeSessionId ? draft.provider : null}
+          lockedProvider={started && activeSessionId ? draft.provider : null} subagentModel={subagentModel}
+          onOpen={() => chat.getState().refreshCatalog()}
           onPick={(nextProvider, model) => void pick(nextProvider !== draft.provider ? { provider: nextProvider, model } : { model })} />
         <EffortPicker provider={provider} draft={draft} liveModels={liveModels} separated
           onPick={(effort) => void pick({ effort })} onPickSpeed={(speed) => void pick({ speed })} />
@@ -655,13 +884,13 @@ export function ThreadComposer({
           <DictationButton dictating={dictation.dictating} transcribing={dictation.finishing} sendQueued={dictation.sendQueued}
             onToggle={() => { dictationOwner = threadKey; dictation.toggle(); }} disabled={dictation.micHeld}
             startLabel={t("chats_view.dictation_start")} stopLabel={t("chats_view.dictation_stop")} shape="round" />
-          {running && !canSend
+          {working && !canSend
             ? <button type="button" aria-label={t("ide_threads.stop_agent")} title={t("ide_threads.stop")} data-testid="thread-stop"
               onClick={() => { setPaused(true); void chat.getState().cancel("thread-stop-button"); }}
               className="flex h-8 w-8 items-center justify-center rounded-full bg-foreground text-background transition-transform duration-150 hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
               <Square className="h-3 w-3 fill-current" />
             </button>
-            : <button type="button" aria-label={running ? t("ide_threads.queue_message") : t("ide_threads.send_message")} title={running ? t("ide_threads.queue_title") : t("agent_chat.send")}
+            : <button type="button" aria-label={working ? t("ide_threads.queue_message") : t("ide_threads.send_message")} title={working ? t("ide_threads.queue_title") : t("agent_chat.send")}
               data-testid="thread-send" disabled={!canSend} onClick={() => void submit()}
               className="flex h-8 w-8 items-center justify-center rounded-full bg-accent text-accent-foreground shadow-[0_1px_2px_rgb(var(--accent-rgb)/0.3)] transition-[opacity,transform] duration-150 hover:scale-105 hover:opacity-95 disabled:opacity-40 disabled:hover:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
               {starting || busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-4 w-4" />}

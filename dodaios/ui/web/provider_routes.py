@@ -23,6 +23,7 @@ import inspect
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import Any, Final, Literal, get_args
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -53,6 +54,7 @@ from dodaios.missions.worker_runtime.provider_map import (
     GROK_BUILD_SUBAGENT_SLUGS as _GROK_BUILD_SUBAGENT_SLUGS,
 )
 from dodaios.setup.wizard import SECRETS as WIZARD_SECRETS
+from dodaios.speech.local_models import whisper_card_model
 
 from .provider_spec import (
     DICTATION_SPEC_ID_BY_FAMILY,
@@ -83,7 +85,8 @@ router = APIRouter(prefix="/api", tags=["providers"])
 
 
 # Exact allowlist of credential slots declared by the setup wizard.
-ALLOWED_SECRET_KEYS: frozenset[str] = frozenset(s.key for s in WIZARD_SECRETS)
+_SECRET_ENV_FALLBACKS = {spec.key: spec.env_fallback for spec in WIZARD_SECRETS}
+ALLOWED_SECRET_KEYS: frozenset[str] = frozenset(_SECRET_ENV_FALLBACKS)
 
 # The airgapped local-provider allowlist (LOCAL_PROVIDERS) moved to
 # dodaios.brain.app_control: the lock is enforced inside apply_provider_switch
@@ -116,6 +119,7 @@ class SecretBody(BaseModel):
 class SwitchBody(BaseModel):
     provider: str = Field(..., min_length=1)
     persist: bool = Field(default=True, description="Write the selection to jarvis.toml")
+    gemini_access: Literal["api_key", "subscription"] | None = None
     accept_experimental: bool = Field(
         default=False,
         description="Acknowledge an explicitly selected experimental provider",
@@ -1292,9 +1296,9 @@ async def list_providers(request: Request) -> dict[str, Any]:
     # provider is active, because that is when a person decides to switch.
     local_requested_device = "cpu"
     try:
-        stt_cfg = getattr(_resolve_cfg(request), "stt", None)
-        if (getattr(stt_cfg, "provider", "") or "").strip() == "faster-whisper":
-            local_model_override = (getattr(stt_cfg, "model", "") or "").strip() or None
+        cfg = _resolve_cfg(request)
+        stt_cfg = getattr(cfg, "stt", None)
+        local_model_override = whisper_card_model(cfg)
         local_requested_device = (
             (getattr(stt_cfg, "device", "") or "cpu").strip().lower() or "cpu"
         )
@@ -1335,7 +1339,7 @@ async def list_provider_families() -> dict[str, Any]:
     Presence only — never a key value. Built off the event loop: every family
     reads its key slots from the OS keyring.
     """
-    from .provider_families import build_families
+    from dodaios.providers.families import build_families
 
     return {"families": await asyncio.to_thread(build_families)}
 
@@ -1678,7 +1682,9 @@ async def _tier_section_health(
     # installed. So ask the disk (a cheap file check, no model load) before
     # calling the tier healthy.
     if getattr(spec, "auth_mode", None) == "none":
-        local_state = await asyncio.to_thread(_local_runtime_payload, spec)
+        local_state = await asyncio.to_thread(
+            _local_runtime_payload, spec, model_override=whisper_card_model(cfg)
+        )
         if local_state is not None and not local_state["ready"]:
             return SectionHealth(
                 status=_section_health.NEEDS_SETUP,
@@ -2864,7 +2870,7 @@ async def set_provider_base_url(
         if keeps_openai_base:
             cleaned = cleaned.rstrip("/").replace("://0.0.0.0", "://localhost", 1)
         else:
-            from dodaios.plugins.brain.ollama import normalize_server_root
+            from dodaios.core.ollama_endpoint import normalize_server_root
 
             cleaned = normalize_server_root(cleaned)
     from dodaios.core import config_writer
@@ -2897,26 +2903,24 @@ async def set_provider_base_url(
     )
 
 
-@router.post("/providers/{provider_id}/local-install")
-async def start_local_install(provider_id: str) -> dict[str, Any]:
-    """Install an on-device provider's engine and download its model.
-
-    This is the §3 "recoverable in-app" contract for the local providers: the
-    engine is an optional pip package and the weights are a multi-gigabyte
-    download, and neither may require a terminal. Returns immediately with a
-    ``state`` the UI polls — a synchronous route would hold the request open
-    for minutes — and a second call while a run is in flight joins it instead
-    of starting a duplicate download.
-    """
-    spec = get_spec(provider_id)
-    if spec is None:
+async def _local_install_response(
+    provider_id: str, request: Request, operation: Callable[..., dict[str, Any]]
+) -> dict[str, Any]:
+    if get_spec(provider_id) is None:
         raise HTTPException(status_code=404, detail=f"Unknown provider: {provider_id}")
-    from dodaios.speech.local_install import start_install
-
-    result = await asyncio.to_thread(start_install, provider_id)
+    model = whisper_card_model(_resolve_cfg(request))
+    result = await asyncio.to_thread(operation, provider_id, model_override=model)
     if result.get("state") == "error" and "not a local provider" in result.get("message", ""):
         raise HTTPException(status_code=400, detail=result["message"])
     return result
+
+
+@router.post("/providers/{provider_id}/local-install")
+async def start_local_install(provider_id: str, request: Request) -> dict[str, Any]:
+    """Start or join the engine and model download. Poll the status route for progress."""
+    from dodaios.speech.local_install import start_install
+
+    return await _local_install_response(provider_id, request, start_install)
 
 
 @router.post("/local-gpu/libraries")
@@ -2943,23 +2947,11 @@ async def get_gpu_libraries_install_status() -> dict[str, Any]:
 
 
 @router.get("/providers/{provider_id}/local-install/status")
-async def get_local_install_status(provider_id: str) -> dict[str, Any]:
-    """Report install progress AND the independent on-disk readiness probe.
-
-    The probe is the authority: a provider installed by some other route (a
-    previous app run, the ``[full]`` extra, a manual pip) reads as ready even
-    though this process never installed anything, and a finished install whose
-    model turns out unreadable reads as an error rather than a false success.
-    """
-    spec = get_spec(provider_id)
-    if spec is None:
-        raise HTTPException(status_code=404, detail=f"Unknown provider: {provider_id}")
+async def get_local_install_status(provider_id: str, request: Request) -> dict[str, Any]:
+    """Report install progress and current readiness from the files on disk."""
     from dodaios.speech.local_install import install_status
 
-    result = await asyncio.to_thread(install_status, provider_id)
-    if result.get("state") == "error" and "not a local provider" in result.get("message", ""):
-        raise HTTPException(status_code=400, detail=result["message"])
-    return result
+    return await _local_install_response(provider_id, request, install_status)
 
 
 @router.get("/providers/local-realtime/managed-server/preflight")
@@ -4332,7 +4324,7 @@ async def set_secret_value(key: str, body: SecretBody, request: Request) -> dict
         if not cfg_mod.set_secret(slot, value):
             raise HTTPException(status_code=500, detail="Keyring write failed")
     for slot in plan.deletes:
-        if not cfg_mod.delete_secret(slot):
+        if not cfg_mod.delete_secret(slot, env_fallback=_SECRET_ENV_FALLBACKS.get(slot)):
             # The new key IS saved; a leftover scoped copy only means one
             # surface keeps its old key. Say so instead of failing the save.
             log.warning(
@@ -4362,13 +4354,10 @@ async def set_secret_value(key: str, body: SecretBody, request: Request) -> dict
 async def delete_secret_value(key: str, request: Request) -> dict[str, Any]:
     if key not in ALLOWED_SECRET_KEYS:
         raise HTTPException(status_code=404, detail=f"Unknown secret key: {key}")
-    if not cfg_mod.delete_secret(key):
+    if not cfg_mod.delete_secret(key, env_fallback=_SECRET_ENV_FALLBACKS[key]):
         raise HTTPException(
             status_code=500,
-            detail=(
-                "Credential deletion could not be verified. The platform "
-                "credential store may be locked or unavailable."
-            ),
+            detail="Credential deletion could not be verified.",
         )
     await _emit(request, SecretConfigured(key=key, action="delete"))
     _invalidate_section_health_state(request)
@@ -4805,8 +4794,9 @@ async def tts_preview(body: TtsPreviewBody) -> Response:
     sentence. Any failure (no key / 4xx / transport) is a clean 4xx/5xx JSON
     error — never a 500 that breaks the page — so the picker can show a toast.
     """
-    lang = (body.language or _TTS_PREVIEW_DEFAULT_LANG).lower().split("-", 1)[0]
-    sample = _TTS_PREVIEW_SAMPLES.get(lang, _TTS_PREVIEW_SAMPLES[_TTS_PREVIEW_DEFAULT_LANG])
+    raw = (body.language or "").strip().lower().replace("_", "-").split("-", 1)[0]
+    lang = raw if raw in _TTS_PREVIEW_SAMPLES else _TTS_PREVIEW_DEFAULT_LANG
+    sample = _TTS_PREVIEW_SAMPLES[lang]
 
     from dodaios.core.config import TTSConfig
     from dodaios.plugins.tts import _build_provider, _canonical_tts_name
@@ -4816,9 +4806,8 @@ async def tts_preview(body: TtsPreviewBody) -> Response:
     # Build the EXACT requested family (not the key-aware cross-resolve) so the
     # preview plays what the user picked. A missing key makes synthesize fall
     # back / error → an honest 502 toast, never a broken page.
-    tcfg = TTSConfig(provider=fam, model=body.model or None)
     try:
-        tts = _build_provider(tcfg, fam)
+        tts = _build_provider(TTSConfig(provider=fam, model=body.model or None), fam)
     except Exception as exc:  # noqa: BLE001 — never 500 the page
         raise HTTPException(
             status_code=400, detail=f"Cannot preview {body.provider!r}: {exc}"
@@ -4863,16 +4852,16 @@ class ReadAloudBody(BaseModel):
 
 def _read_aloud_language(text: str, requested: str, cfg: Any) -> str:
     """The language to speak: the caller's, else the text's, else the voice's own."""
-    from dodaios.core.turn_language import detect_text_language
+    from dodaios.core.turn_language import detect_conversation_language
 
-    lang = (requested or "").strip().lower().split("-", 1)[0]
+    lang = (requested or "").strip().lower().replace("_", "-").split("-", 1)[0]
     if lang in _READ_ALOUD_BCP47:
         return lang
-    detected = detect_text_language(text)
+    detected = detect_conversation_language(text)
     if detected in _READ_ALOUD_BCP47:
         return detected
     configured = str(getattr(getattr(cfg, "tts", None), "language_code", "") or "")
-    configured = configured.lower().split("-", 1)[0]
+    configured = configured.strip().lower().replace("_", "-").split("-", 1)[0]
     return configured if configured in _READ_ALOUD_BCP47 else "en"
 
 
@@ -4959,12 +4948,13 @@ async def stt_switch(body: SwitchBody, request: Request) -> dict[str, Any]:
     # path via ``local_readiness_error`` so the two can never disagree.
     from dodaios.brain.app_control import local_readiness_error
 
-    not_installed = local_readiness_error(spec)
+    cfg = _resolve_cfg(request)
+    stt_cfg = getattr(cfg, "stt", None) if cfg is not None else None
+    model = whisper_card_model(cfg)
+    not_installed = local_readiness_error(spec, model_override=model)
     if not_installed:
         raise HTTPException(status_code=409, detail=not_installed)
 
-    cfg = _resolve_cfg(request)
-    stt_cfg = getattr(cfg, "stt", None) if cfg is not None else None
     if stt_cfg is None:
         raise HTTPException(status_code=503, detail="STT configuration is unavailable.")
 
@@ -4972,7 +4962,7 @@ async def stt_switch(body: SwitchBody, request: Request) -> dict[str, Any]:
     # providers keep their model in [stt.models] and leave this value alone.
     from dodaios.speech.local_models import get_local_provider
 
-    local_entry = get_local_provider(body.provider)
+    local_entry = get_local_provider(body.provider, model_override=model)
     local_model = (
         local_entry.model_id
         if local_entry is not None and local_entry.runtime == "faster-whisper"
@@ -5055,91 +5045,57 @@ async def stt_switch(body: SwitchBody, request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("/realtime/switch")
-async def realtime_switch(body: SwitchBody, request: Request) -> dict[str, Any]:
-    """Switch the active realtime provider.
+async def _verify_realtime_access(spec: Any, body: SwitchBody, request: Request) -> str:
+    from dodaios.ui.web.realtime_switch_access import verify_google_subscription_switch
 
-    The desktop and browser runtimes resolve ``voice.mode`` plus the selected
-    provider whenever a voice session opens. An active realtime call is closed
-    and reopened against the new provider; no application restart is required.
-    Realtime is cross-family (AP-22), so validation is registry/tier based.
-
-    Provider selection and voice-engine selection are intentionally independent.
-    This route never changes ``[voice].mode``; only the explicit voice-mode
-    settings action may switch between Pipeline and Realtime.
-    """
-    spec = get_spec(body.provider)
-    if spec is None:
-        raise HTTPException(status_code=404, detail=f"Unknown provider: {body.provider}")
-    if spec.tier != "realtime":
-        raise HTTPException(
-            status_code=400,
-            detail=(f"Provider '{body.provider}' is not a realtime provider (tier={spec.tier})"),
+    sub_status = await verify_google_subscription_switch(
+        body.provider, body.gemini_access, _resolve_cfg(request), request
+    )
+    if sub_status is not None:
+        return sub_status
+    if not await _provider_credential_present_async(spec, request):
+        msg = (
+            f"Provider '{body.provider}' has no configured credentials. "
+            "Connect or configure this provider first."
         )
-    if spec.experimental and not body.accept_experimental:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Provider '{body.provider}' is experimental. Explicitly acknowledge "
-                "the experimental transport before activating it."
-            ),
-        )
-    credential_present = await _provider_credential_present_async(spec, request)
-    if not credential_present:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Provider '{body.provider}' has no configured credentials. "
-                "Connect or configure this provider first."
-            ),
-        )
+        raise HTTPException(status_code=409, detail=msg)
     try:
         from dodaios.core.registry import load
         from dodaios.realtime.protocol import RealtimeProvider
 
-        provider_cls = load(
-            "jarvis.realtime",
-            body.provider,
-            protocol=RealtimeProvider,
-        )
+        provider_cls = load("jarvis.realtime", body.provider, protocol=RealtimeProvider)
         verify_activation = getattr(provider_cls, "verify_activation", None)
         if callable(verify_activation):
             result = verify_activation(_resolve_cfg(request))
             if inspect.isawaitable(result):
-                # A cold activation gate can start app-server, whose RPCs each
-                # carry ~20s timeouts. Bound the whole HTTP response instead
-                # of letting a wedged gate hold the request open indefinitely.
                 await asyncio.wait_for(result, timeout=45.0)
     except TimeoutError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=("The provider's activation check timed out. Try again in a moment."),
-        ) from exc
+        msg = "The provider's activation check timed out. Try again in a moment."
+        raise HTTPException(status_code=409, detail=msg) from exc
     except Exception as exc:  # noqa: BLE001 - provider gate returns a safe 409
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return ""
 
+
+@router.post("/realtime/switch")
+async def realtime_switch(body: SwitchBody, request: Request) -> dict[str, Any]:
+    """Verify the billing choice, persist it and reconnect the active call."""
+    spec = _require_realtime_provider(body.provider)
+    if spec.experimental and not body.accept_experimental:
+        raise HTTPException(
+            status_code=409,
+            detail=(f"Provider '{body.provider}' is experimental. Explicitly acknowledge "
+                    "the experimental transport before activating it."),
+        )
+    access_status = await _verify_realtime_access(spec, body, request)
     cfg = _resolve_cfg(request)
-    from dodaios.voice.subscription_profile import subscription_voice_selected
-
-    effective_mode = str(
-        getattr(getattr(cfg, "voice", None), "mode", "pipeline") or "pipeline"
-    ).strip().lower()
-
     if body.persist:
         try:
-            from dodaios.core.config_writer import (
-                set_realtime_provider,
-                set_realtime_voice_selection,
-            )
+            from dodaios.core.config_writer import set_realtime_provider
+            from dodaios.core.google_access import set_google_live_access
 
-            if cfg is not None and subscription_voice_selected(cfg):
-                # Switching to a Realtime provider retires the classic
-                # subscription voice profile in the same atomic write.
-                set_realtime_voice_selection(
-                    body.provider,
-                    profile="",
-                    mode=effective_mode,
-                )
+            if body.gemini_access is not None:
+                set_google_live_access(body.gemini_access)
             else:
                 set_realtime_provider(body.provider)
         except FileNotFoundError as exc:
@@ -5147,13 +5103,10 @@ async def realtime_switch(body: SwitchBody, request: Request) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=f"TOML write failed: {exc}") from exc
 
-    if cfg is not None and getattr(cfg, "voice", None) is not None:
-        try:
-            cfg.voice.profile = ""
-        except Exception as exc:  # noqa: BLE001 - detached config is harmless
-            log.debug("In-memory voice.profile update skipped: %s", exc)
     if cfg is not None and getattr(cfg, "brain", None) is not None:
         try:
+            if body.gemini_access is not None:
+                cfg.google.live_access = body.gemini_access
             realtime_cfg = getattr(cfg.brain, "realtime", None)
             if realtime_cfg is None:
                 from dodaios.core.config import BrainTierConfig
@@ -5165,13 +5118,7 @@ async def realtime_switch(body: SwitchBody, request: Request) -> dict[str, Any]:
             log.debug("In-memory realtime.provider update skipped: %s", exc)
     await _emit(request, SecretConfigured(key="brain.realtime.provider", action="set"))
 
-    from dodaios.ui.web.voice_runtime import (
-        apply_voice_profile,
-        reconnect_realtime,
-        voice_engine_status,
-    )
-
-    profile_session_restarted = apply_voice_profile(request, "")
+    from dodaios.ui.web.voice_runtime import reconnect_realtime, voice_engine_status
 
     # A switch REOPENS an open call immediately. A transport that needs a
     # browser WebRTC offer cannot start without one, and the client only learns
@@ -5189,7 +5136,7 @@ async def realtime_switch(body: SwitchBody, request: Request) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001 — never block a switch on this
             log.debug("Realtime offer pre-wait skipped: %s", exc)
 
-    session_restarted = profile_session_restarted or reconnect_realtime(
+    session_restarted = reconnect_realtime(
         request, reason=f"realtime_provider:{body.provider}"
     )
 
@@ -5197,8 +5144,7 @@ async def realtime_switch(body: SwitchBody, request: Request) -> dict[str, Any]:
     return {
         "ok": True,
         "active": body.provider,
-        "profile": "",
-        "mode": effective_mode,
+        "access_status": access_status,
         "persisted": body.persist,
         "restart_required": False,
         "session_restarted": session_restarted,

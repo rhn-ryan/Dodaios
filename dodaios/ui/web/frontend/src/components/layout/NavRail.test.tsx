@@ -10,6 +10,7 @@ import { useStatusLightStore, type StatusLightData, type StatusRow } from "@/com
 import { translate } from "@/i18n";
 import { useEventStore } from "@/store/events";
 import { useIdeChatStore } from "@/store/ideChat";
+import { useNavSidebarStore } from "@/store/navSidebar";
 
 type Plugin = { id: string; display_name: string; status: string; reauth_at?: string | null };
 
@@ -76,7 +77,7 @@ function backend(light: StatusLightData | null = null) {
 
 function renderRail() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={client}><NavRail searchOn /></QueryClientProvider>);
+  return render(<QueryClientProvider client={client}><NavRail /></QueryClientProvider>);
 }
 
 // The tiles are a lazy chunk; fetching it once here keeps its first load out of a test's own time limit.
@@ -102,7 +103,70 @@ describe("NavRail", () => {
     act(() => useEventStore.setState({ activeSection: "mcps" }));
     renderRail();
     expect(screen.getByTestId("sidebar-shortcut-plugins").getAttribute("aria-current")).toBe("page");
-    expect(screen.getByTestId("sidebar-shortcut-chats").getAttribute("aria-current")).toBeNull();
+    expect(screen.getByTestId("sidebar-shortcut-dictation").getAttribute("aria-current")).toBeNull();
+    // The conversation is not a page of the rail: the assistant leads the list beside it.
+    expect(screen.queryByTestId("sidebar-shortcut-chats")).toBeNull();
+  });
+
+  test("the house leads back to the chat that was open, and from a chat to the assistant's", () => {
+    useNavSidebarStore.setState({ collapsed: false, narrow: false, widenNonce: 0 });
+    act(() => useEventStore.setState({ activeSection: "agentic-ide" }));
+    renderRail();
+    const house = screen.getByTestId("sidebar-home");
+    expect(house.getAttribute("aria-label")).toBe("Home");
+    // Every chat is home: a coding chat as much as the assistant's.
+    expect(house.getAttribute("aria-current")).toBe("true");
+    act(() => useEventStore.setState({ activeSection: "visualization" }));
+    expect(house.getAttribute("aria-current")).toBeNull();
+    fireEvent.click(house);
+    expect(useEventStore.getState().activeSection).toBe("agentic-ide");
+    fireEvent.click(house);
+    expect(useEventStore.getState().activeSection).toBe("chats");
+    // Pressing Home from the assistant's chat returns to the coding chats instead of being a no-op.
+    fireEvent.click(house);
+    expect(useEventStore.getState().activeSection).toBe("agentic-ide");
+  });
+
+  test("the house expands a folded sidebar and leaves the assistant's chat for the Agentic IDE", () => {
+    useNavSidebarStore.setState({ collapsed: true, narrow: false, widenNonce: 0 });
+    act(() => useEventStore.setState({ activeSection: "chats" }));
+    renderRail();
+    const house = screen.getByTestId("sidebar-home");
+    fireEvent.click(house);
+    expect(useNavSidebarStore.getState().collapsed).toBe(false);
+    expect(useEventStore.getState().activeSection).toBe("agentic-ide");
+  });
+
+  test("the house expands a folded sidebar on the Agentic IDE without switching away", () => {
+    useNavSidebarStore.setState({ collapsed: true, narrow: false, widenNonce: 0 });
+    act(() => useEventStore.setState({ activeSection: "agentic-ide" }));
+    renderRail();
+    fireEvent.click(screen.getByTestId("sidebar-home"));
+    expect(useNavSidebarStore.getState().collapsed).toBe(false);
+    expect(useEventStore.getState().activeSection).toBe("agentic-ide");
+  });
+
+  test("Folio stands on the rail with the other pages, named, and opens its page", () => {
+    renderRail();
+    const ids = [...screen.getByTestId("sidebar-shortcuts").querySelectorAll("button")].map((button) => button.dataset.testid);
+    expect(ids).toEqual([
+      "sidebar-home",
+      "sidebar-shortcut-plugins",
+      "sidebar-shortcut-dictation",
+      "sidebar-shortcut-visualization",
+      "sidebar-shortcut-folio",
+      "sidebar-shortcut-factory",
+      "sidebar-shortcut-appshots",
+    ]);
+    const folio = screen.getByTestId("sidebar-shortcut-folio");
+    expect(folio.getAttribute("aria-label")).toBe("Folio");
+    // Its own glyph, drawn like the others on the rail.
+    expect(folio.querySelector("svg")?.getAttribute("data-icon")).toBe("FolioIcon");
+    expect(folio.className).toBe(screen.getByTestId("sidebar-shortcut-plugins").className);
+    expect(folio.getAttribute("aria-current")).toBeNull();
+    fireEvent.click(folio);
+    expect(useEventStore.getState().activeSection).toBe("folio");
+    expect(folio.getAttribute("aria-current")).toBe("page");
   });
 
   test("stays quiet while nothing needs the person: no running work, no artifacts", async () => {

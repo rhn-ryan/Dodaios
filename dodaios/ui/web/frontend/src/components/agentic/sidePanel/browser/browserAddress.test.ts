@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeBrowserAddress, readBrowserInput, wordFromBrokenAddress } from "./browserAddress";
+import { browserFrameSandbox, localPreviewUrl, normalizeBrowserAddress, readBrowserInput, wordFromBrokenAddress } from "./browserAddress";
 
 describe("normalizeBrowserAddress", () => {
   it("sends bare ports and local hosts over http", () => {
@@ -24,8 +24,8 @@ describe("normalizeBrowserAddress", () => {
 
 describe("readBrowserInput", () => {
   it("searches for a single word and for text with spaces, as a browser bar does", () => {
-    expect(readBrowserInput("github")).toEqual({
-      kind: "search", query: "github", url: "https://www.google.com/search?q=github",
+    expect(readBrowserInput("weather")).toEqual({
+      kind: "search", query: "weather", url: "https://www.google.com/search?q=weather",
     });
     expect(readBrowserInput("  flüge münchen dubai ")).toEqual({ // i18n-allow: a typed search
       kind: "search", query: "flüge münchen dubai", // i18n-allow: a typed search
@@ -35,6 +35,7 @@ describe("readBrowserInput", () => {
   });
 
   it("keeps addresses, local hosts and bare ports as addresses", () => {
+    expect(readBrowserInput("  GiThUb ")).toEqual({ kind: "address", url: "https://github.com/" });
     expect(readBrowserInput("github.com")).toEqual({ kind: "address", url: "https://github.com/" });
     expect(readBrowserInput("localhost")).toEqual({ kind: "address", url: "http://localhost/" });
     expect(readBrowserInput("5173")).toEqual({ kind: "address", url: "http://localhost:5173/" });
@@ -55,5 +56,35 @@ describe("wordFromBrokenAddress", () => {
       "http://intranet/", "https://wiki/page", "https://localhost/", "not a url"]) {
       expect(wordFromBrokenAddress(url)).toBeNull();
     }
+  });
+});
+
+describe("browserFrameSandbox", () => {
+  const APP = "http://127.0.0.1:47821";
+
+  it("keeps a dev server's own origin", () => {
+    for (const url of ["http://localhost:5173/", "http://127.0.0.1:3000/app", "https://example.test/"]) {
+      expect(browserFrameSandbox(url, APP).split(" ")).toContain("allow-same-origin");
+    }
+  });
+
+  it("never gives a page of the app's own address its origin", () => {
+    for (const url of [`${APP}/`, `${APP}/api/outputs/1/raw`, "HTTP://127.0.0.1:47821/x", "not a url"]) {
+      const tokens = browserFrameSandbox(url, APP).split(" ");
+      expect(tokens).not.toContain("allow-same-origin");
+      expect(tokens).toContain("allow-scripts");
+    }
+  });
+});
+
+describe("localPreviewUrl", () => {
+  it("preserves the port, path and fragment of loopback web previews", () => {
+    expect(localPreviewUrl("https://[::1]:8443/app?q=1#item")).toBe("https://[::1]:8443/app?q=1#item");
+  });
+
+  it("accepts only local HTTP and HTTPS documents", () => {
+    expect(localPreviewUrl("file://localhost/example")).toBeNull();
+    expect(localPreviewUrl("https://example.com/")).toBeNull();
+    expect(localPreviewUrl("localhost:5000")).toBeNull();
   });
 });

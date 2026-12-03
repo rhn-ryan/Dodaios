@@ -4,8 +4,6 @@ A throwaway, fully isolated copy of Dodaios, provisioned from a fresh clone of t
 public GitHub repo, so you experience **exactly what a stranger downloading it
 gets** — without touching your real config, data, or saved API keys.
 
-Design: [`docs/superpowers/specs/2026-06-24-jarvis-sandbox-testing-design.md`](superpowers/specs/2026-06-24-jarvis-sandbox-testing-design.md).
-
 ## Why you can't just run a second copy
 
 A second native Dodaios started from a clone would otherwise share three
@@ -25,7 +23,7 @@ The sandbox seals all of these.
 |---|---|
 | Python import | a dedicated venv inside the sandbox; the global `import dodaios` is untouched |
 | Credentials | `keyring` is redirected to an isolated throwaway file backend — your real Credential Manager is never read or written |
-| Config | `JARVIS_CONFIG` points at the sandbox's own `jarvis.toml` |
+| Config | `DODAIOS_CONFIG` points at the sandbox's own `jarvis.toml` |
 | Data | the separate clone makes the repo-relative `data/` resolve inside the sandbox; `LOCALAPPDATA` is also redirected so the subsystems that use the OS user-data dir (board stats, user skills, contacts, cli config — `%LOCALAPPDATA%\Jarvis`) stay in the sandbox too, instead of the real shared location |
 
 **Computer-Use is forced OFF** in the sandbox — a single physical machine cannot

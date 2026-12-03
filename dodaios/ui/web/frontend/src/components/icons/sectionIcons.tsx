@@ -134,6 +134,35 @@ export const BuiltIcon = defineIcon(
   </>,
 );
 
+/** Two axes and a measured line that steps up: the assistant measuring itself. */
+export const MeasureIcon = defineIcon(
+  "MeasureIcon",
+  <>
+    <path d="M4 4v16h16" />
+    <path d="M7.5 15.5 11 12l3 2.5 5-6" />
+  </>,
+);
+
+/** A quill with its nib on the page: the Folio, where work is proposed and signed off. */
+export const FolioIcon = defineIcon(
+  "FolioIcon",
+  <>
+    <path d="M20.5 3.5c-6.5.5-11.5 4-13 10.5l-1 4 4-1c6.5-1.5 9.5-6.5 10-13.5Z" />
+    <path d="M15.5 8.5 4 20" />
+    <path d="M9 20.5h8" />
+  </>,
+);
+
+/** A works with a saw-tooth roof and a stack: where orders are made. */
+export const FactoryIcon = defineIcon(
+  "FactoryIcon",
+  <>
+    <path d="M3.5 20V10.5l5 3v-3l5 3V6.5h4V20Z" />
+    <path d="M3.5 20h17" />
+    <path d="M8 16.5h1.5M12.5 16.5H14" />
+  </>,
+);
+
 /** Three tiles and a fourth turned on its corner: something added on. */
 export const ExtensionsIcon = defineIcon(
   "ExtensionsIcon",

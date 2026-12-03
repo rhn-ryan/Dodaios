@@ -74,6 +74,16 @@ def approval_snapshot() -> dict[str, Any]:
     }
 
 
+def _call_snapshot(task_scope: Any) -> dict[str, Any]:
+    """The snapshot of one call, with what its chat turn was last told.
+
+    A granted task already has one trace for all its calls, so one scope.
+    """
+    from dodaios.agent_chat.tool_context import creation_order
+
+    return approval_snapshot() | (creation_order() if task_scope is None else {})
+
+
 #: Tools never offered to a chat session, by name. A spawn vehicle would let the
 #: session start a background worker that starts another one — the recursion the
 #: router tiers exist to prevent (AP-5/AP-14). A coding thread or a society seat
@@ -214,6 +224,69 @@ async def wire_read_only(session_id: str, wire: str, args: dict[str, Any] | None
     return entry is not None and _read_only(entry, args)
 
 
+def _listed(wire: str, entry: Any) -> tuple[str, dict[str, Any]]:
+    """The description and the input schema a tool is listed with."""
+    schema = entry.input_schema
+    if not isinstance(schema, dict) or not schema:
+        schema = {"type": "object", "properties": {}}
+    if not _read_only(entry):
+        schema = inject_expect(schema)
+    description = (
+        f"[{entry.name}] {entry.description or entry.name}"
+        if wire != entry.name
+        else str(entry.description or entry.name)
+    )
+    return description, schema
+
+
+async def tool_list_digest(session_id: str) -> str:
+    """A hash of the tool list this server gives ``session_id``: names, descriptions, schemas.
+
+    A recorded lead turn keeps it, so a replay can tell whether the tools it
+    runs with are the ones the turn had (``dodaios.rsi.lead_turns``). ``""``
+    while no gateway is up.
+    """
+    if _gateway() is None:
+        return ""
+    token = CHAT_SESSION_REF.set(session_id or None)
+    try:
+        catalog = await _session_wire_catalog()
+    finally:
+        CHAT_SESSION_REF.reset(token)
+    rows = [[wire, *_listed(wire, entry)] for wire, entry in sorted(catalog.items())]
+    blob = json.dumps(rows, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+async def tool_rows(session_id: str) -> list[dict[str, Any]]:
+    """The tool list this server gives ``session_id``, as plain rows, in listing order.
+
+    What a benchmark replay of a lead turn offers its CLI instead of this server
+    (``dodaios.rsi.bench.replay_tools``): the same names, descriptions, schemas
+    and marks, and no way to run any of them. ``[]`` while no gateway is up.
+    """
+    if _gateway() is None:
+        return []
+    token = CHAT_SESSION_REF.set(session_id or None)
+    try:
+        catalog = await _session_wire_catalog()
+    finally:
+        CHAT_SESSION_REF.reset(token)
+    rows: list[dict[str, Any]] = []
+    for wire, entry in catalog.items():
+        description, schema = _listed(wire, entry)
+        rows.append(
+            {
+                "name": wire,
+                "description": description,
+                "inputSchema": schema,
+                "readOnly": _read_only(entry),
+                "meta": dict(_ALWAYS_LOAD_META) if str(entry.name) in _ALWAYS_LOADED else None,
+            }
+        )
+    return rows
+
+
 def _gateway() -> Any | None:
     from dodaios.core import runtime_refs
 
@@ -267,16 +340,22 @@ def _render(result: Any) -> str:
         return "The tool returned nothing."
     output = getattr(result, "output", None)
     error = getattr(result, "error", None)
+    prefix = ""
     if not getattr(result, "success", False):
-        return bound_text(f"Tool failed: {error or 'no reason given'}", limit)
+        if error or not output:
+            return bound_text(f"Tool failed: {error or 'no reason given'}", limit)
+        # A refusal that explains itself in its output ("the agent exists, do not
+        # start it again"). Without it the model only sees a failure to retry.
+        prefix = "Tool failed: "
+        limit -= len(prefix)
     if output is None:
         return "Done."
     if isinstance(output, str):
-        return bound_text(output, limit)
+        return prefix + bound_text(output, limit)
     try:
-        return bound_json(output, limit)
+        return prefix + bound_json(output, limit)
     except (TypeError, ValueError):
-        return bound_text(str(output), limit)
+        return prefix + bound_text(str(output), limit)
 
 
 # Per-image byte budget for images handed back over MCP. Matches the
@@ -334,19 +413,11 @@ def build_server() -> Any:
     async def _list_tools() -> list[Any]:
         tools: list[Any] = []
         for wire, entry in (await _session_wire_catalog()).items():
-            schema = entry.input_schema
-            if not isinstance(schema, dict) or not schema:
-                schema = {"type": "object", "properties": {}}
-            if not _read_only(entry):
-                schema = inject_expect(schema)
+            description, schema = _listed(wire, entry)
             tools.append(
                 types.Tool(
                     name=wire,
-                    description=(
-                        f"[{entry.name}] {entry.description or entry.name}"
-                        if wire != entry.name
-                        else str(entry.description or entry.name)
-                    ),
+                    description=description,
                     inputSchema=schema,
                     annotations=types.ToolAnnotations(readOnlyHint=_read_only(entry)),
                     _meta=dict(_ALWAYS_LOAD_META) if str(entry.name) in _ALWAYS_LOADED else None,
@@ -405,7 +476,7 @@ def build_server() -> Any:
                     trace_id=trace_id,
                     origin=CHAT_ORIGIN,
                     user_utterance=turn.user_text if turn else "",
-                    config_snapshot=approval_snapshot(),
+                    config_snapshot=_call_snapshot(task_scope),
                 )
                 result = await gateway.execute(name, dict(arguments or {}), request)
         except Exception as exc:  # noqa: BLE001 — a tool failure is data for the model, not a crash
@@ -459,5 +530,6 @@ __all__ = [
     "build_server",
     "mcp_max_output_chars",
     "offered_tools",
+    "tool_rows",
     "wire_read_only",
 ]

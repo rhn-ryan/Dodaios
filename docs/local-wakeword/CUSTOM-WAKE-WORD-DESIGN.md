@@ -120,7 +120,7 @@ noisy STT transcript ("Athena" → Whisper may emit "Athene", "Atena", "a Tina")
 [`docs/anti-drift-three-layer.md`](../anti-drift-three-layer.md) this gets the five-layer
 treatment:
 
-- **Single source of truth:** `dodaios/speech/wake_constants.WAKE_ENGINES`.
+- **Single source of truth:** `dodaios/core/wake_constants.WAKE_ENGINES`.
 - **Pydantic:** `WakeWordConfig` validates `engine` against the SoT and coerces an unknown
   value to `"auto"` with a warning (boot-resilient — AP-16: a stale/garbage value must not
   brick the boot).
@@ -136,7 +136,7 @@ three layers at once (mirroring `config_writer.set_brain_primary`):
 1. `jarvis.toml` `[trigger.wake_word]` (via `config_writer`, lock + tempfile + BOM-safe).
 2. `scripts/config-soll.json` `trigger.wake_word.*` (so the drift-guard *protects* the user's <!-- i18n-allow -->
    choice against rogue parallel sessions instead of reverting it).  <!-- i18n-allow -->
-3. `JARVIS__TRIGGER__WAKE_WORD__*` User-scope ENV (boot-override consistency).
+3. `DODAIOS__TRIGGER__WAKE_WORD__*` User-scope ENV (boot-override consistency).
 
 All three are **best-effort / graceful**: a missing `config-soll.json` or a non-Windows host  <!-- i18n-allow -->
 (no registry) is a no-op, never an exception — the live switch that already succeeded must
@@ -168,7 +168,7 @@ surfaces it.
 
 ## 8. Files touched
 
-**New:** `dodaios/speech/wake_constants.py`, `dodaios/speech/wake_phrase.py`,
+**New:** `dodaios/core/wake_constants.py`, `dodaios/speech/wake_phrase.py`,
 `tests/unit/speech/test_wake_phrase.py`, `tests/unit/speech/test_wake_engine_parity.py`,
 `tests/unit/core/test_wake_word_config.py`,
 `dodaios/ui/web/frontend/src/constants/wakeEngines.ts`.

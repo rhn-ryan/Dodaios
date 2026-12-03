@@ -23,6 +23,7 @@ import { fill, useT } from "@/i18n";
 import { useEventStore } from "@/store/events";
 import type { NodeSpecEditor } from "../editors/useNodeSpecEditor";
 import { revealAdapter } from "./adapters";
+import { useAgentActivity } from "./agentActivity";
 import { LivePresence, presenceTint } from "./LivePresence";
 import { changesBetween, presenceActive } from "./liveChanges";
 import { PRESENCE_LINGER_MS, authorName, useNodeLive } from "./liveStore";
@@ -63,6 +64,8 @@ export function LiveBuildLayer({
       .join("\n"),
   );
   const assistantName = useEventStore((s) => s.assistantName);
+  // What the agent does between its edits, read from the conversation it builds from.
+  const activity = useAgentActivity(live?.sessionId ?? "");
 
   /* Presence lingers a moment after the build ended, then fades. */
   const [clock, setClock] = useState(() => Date.now());
@@ -79,6 +82,8 @@ export function LiveBuildLayer({
   const host = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<PresenceElements | null>(null);
   const player = useRef<LivePlayer | null>(null);
+  /* The edge chip: back to the agent's work, and follow it again. */
+  const jump = useCallback(() => player.current?.resume(), []);
   const ensurePlayer = useCallback((): LivePlayer | null => {
     if (player.current) return player.current;
     if (!host.current || !body.current || !view) return null;
@@ -102,6 +107,8 @@ export function LiveBuildLayer({
   /* What changes in the body, from the push until the editor drew the new spec. */
   const capture = useRef<Capture>({ state: "off", records: [], until: 0 });
   const observer = useRef<MutationObserver | null>(null);
+  /** The playing batch's adapter takes late DOM changes as units (`RevealAdapter.lateJoin`). */
+  const lateJoin = useRef(false);
   useEffect(() => {
     const root = body.current;
     if (!root || typeof MutationObserver === "undefined") return;
@@ -109,7 +116,7 @@ export function LiveBuildLayer({
       const now = capture.current;
       if (now.state === "armed") {
         now.records.push(...records);
-      } else if (now.state === "playing" && performance.now() < now.until) {
+      } else if (now.state === "playing" && lateJoin.current && performance.now() < now.until) {
         // An editor that draws after React (a text editor) joins the batch here,
         // before the browser paints, so nothing flashes at full strength.
         const late = changedElements(records, root);
@@ -156,12 +163,12 @@ export function LiveBuildLayer({
 
   /** Play an adapter's steps; a type adapter whose targets are not drawn yet is asked once more. */
   const playSteps = useCallback(
-    (steps: (root: HTMLElement) => RevealStep[], changed: Element[], retry: boolean, tagCorner: "top" | "bottom" = "top") => {
+    (steps: (root: HTMLElement) => RevealStep[], changed: Element[], retry: boolean, late: boolean) => {
       const root = body.current;
       const playing = ensurePlayer();
       if (!root || !playing) return;
+      lateJoin.current = late;
       const units = unitsFor(steps(root), root, changed);
-      playing.tagCorner = tagCorner;
       playing.play(units);
       if (units.length === 0 && retry) {
         window.setTimeout(() => {
@@ -193,7 +200,7 @@ export function LiveBuildLayer({
       (at) => adapter.steps({ type: node.nodeType, previous: remote.previous, next: remote.next, ops: range.ops, initial: false, root: at }),
       changed,
       true,
-      adapter.tagCorner,
+      adapter.lateJoin === true,
     );
     // Only `seq` says that a new revision arrived.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -222,7 +229,7 @@ export function LiveBuildLayer({
         (at) => adapter.steps({ type: live.nodeType, previous: null, next: editor.spec, ops: null, initial: true, root: at }),
         [],
         false,
-        adapter.tagCorner,
+        adapter.lateJoin === true,
       );
     }, LIVE_TIMING.settleWaitMs);
     return () => {
@@ -235,7 +242,7 @@ export function LiveBuildLayer({
 
   if (!live || live.author === null) return null;
   const name = authorName(live.author, assistantName);
-  const status = live.step || fill(t("nodes.live.working"), { name });
+  const status = live.step || (activity ? `${name} · ${activity}` : fill(t("nodes.live.working"), { author: name }));
   const tint = presenceTint(live.author.id, authors ? authors.split("\n") : [], theme === "dark");
   return (
     <LivePresence
@@ -246,6 +253,8 @@ export function LiveBuildLayer({
       building={live.building}
       tint={tint}
       onReady={setView}
+      onJump={jump}
+      jumpLabel={t("nodes.live.jump").replace("{agent}", () => name)}
     />
   );
 }

@@ -2,9 +2,28 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { DiffFile } from "@/components/agentchat/toolDiff";
+import { ChatMarkdown } from "@/components/agentchat/ChatMarkdown";
+import { ChatPathOpener } from "@/components/agentchat/chatPaths";
+import { openPathBeside } from "@/components/agentic/threads/openPathBeside";
 import { useIdeChatStore } from "@/store/ideChat";
 import { absoluteFilePath, useSideFileStore } from "@/store/sideFile";
+import { getDraft, setDraft } from "./fileDrafts";
 import { FileTab, fileLanguage } from "./FileTab";
+
+// The editor engine does not run in jsdom: a stand-in records what the tab hands it.
+const editorProps = vi.fn();
+vi.mock("./FileEditor", () => ({
+  default: (props: {
+    text: string; version: string; encoding: string; eol: string; path: string; line?: number;
+    onSaved: (saved: { text: string; version: string; encoding: string; eol: string }) => void;
+  }) => {
+    editorProps(props);
+    return <div data-testid="side-file-editor">
+      <pre>{props.text}</pre>
+      <button type="button" onClick={() => props.onSaved({ text: "saved text", version: "v2", encoding: "utf-8", eol: "\n" })}>mock save</button>
+    </div>;
+  },
+}));
 
 const diff: DiffFile[] = [{
   path: "C:/demo/app.py", added: 1, removed: 0, created: false, truncated: 0,
@@ -23,6 +42,7 @@ const textFile = (text: string | null, over: Record<string, unknown> = {}) => ({
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  editorProps.mockClear();
   useSideFileStore.setState({ file: null, nonce: 0 });
   useIdeChatStore.setState({ workspace: { id: "w1", name: "Repo", path: "C:/Repo" } });
   fetchMock = vi.fn();
@@ -46,7 +66,8 @@ describe("the side panel's File tab", () => {
       .mockResolvedValueOnce(answer(textFile("print('hello')\n")));
     act(() => useSideFileStore.getState().show({ path: "app.py", folder: "C:\\demo", diff: null }));
     render(<FileTab />);
-    await waitFor(() => expect(screen.getByText(/print\('hello'\)/)).toBeTruthy());
+    await screen.findByTestId("side-file-editor");
+    expect(screen.getByText(/print\('hello'\)/)).toBeTruthy();
     expect(screen.getByTestId("side-file-name").textContent).toBe("app.py");
     // The relative path is read from the thread's folder.
     const [grantUrl, grantInit] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -55,8 +76,68 @@ describe("the side panel's File tab", () => {
     expect(String(fetchMock.mock.calls[1][0])).toContain("/text-file?path=C%3A%2Fdemo%2Fapp.py");
     // Without a change from the click there is nothing to switch to.
     expect(screen.queryByRole("tab")).toBeNull();
-    // Long lines wrap in the panel instead of scrolling sideways.
-    expect(screen.getByTestId("side-file-text").className).toContain("[&_pre]:whitespace-pre-wrap");
+    // The file opens in the editor, based on the version just read, so a save never overwrites a newer file.
+    expect(editorProps).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: "print('hello')\n", version: "v1", encoding: "utf-8", eol: "\n", path: "C:/demo/app.py",
+    }));
+  });
+
+  it("opens a linked sibling folder, edits its file beside the chat, and can return", async () => {
+    const folder = "C:/Other Checkout";
+    const file = folder + "/note.py";
+    const directory = {
+      kind: "directory", path: folder, entries: [{ path: "note.py", name: "note.py", is_directory: false }],
+    };
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/outside-files")) {
+        return answer(JSON.parse(String(init?.body)).path === file ? { path: file, kind: "file" } : directory);
+      }
+      if (url.includes("/text-file?")) return answer(textFile("print('outside')", { path: file }));
+      return answer({}, 404);
+    });
+    render(<>
+      <ChatPathOpener.Provider value={(path, line) => openPathBeside(path, "C:/Repo", line)}>
+        <ChatMarkdown text="[Other checkout](../Other%20Checkout/)" />
+      </ChatPathOpener.Provider>
+      <FileTab />
+    </>);
+    fireEvent.click(screen.getByRole("link", { name: "Other checkout" }));
+    fireEvent.click(await screen.findByRole("button", { name: "note.py" }));
+    await screen.findByTestId("side-file-editor");
+    expect(editorProps).toHaveBeenLastCalledWith(expect.objectContaining({ path: file, text: "print('outside')" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByRole("button", { name: "note.py" })).toBeTruthy();
+    expect(fetchMock.mock.calls.every(([url]) => url.startsWith("/api/agentic-ide/workspaces/w1/"))).toBe(true);
+  });
+
+  it("keeps what was saved when the view flips to the change and back", async () => {
+    fetchMock
+      .mockResolvedValueOnce(answer({ workspace_id: "w1", path: "C:/demo/app.py", kind: "file" }))
+      .mockResolvedValueOnce(answer(textFile("print('hello')\n")));
+    act(() => useSideFileStore.getState().show({ path: "C:/demo/app.py", folder: "", diff }));
+    render(<FileTab />);
+    fireEvent.click(screen.getByRole("tab", { name: "File" }));
+    fireEvent.click(await screen.findByRole("button", { name: "mock save" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Change" }));
+    fireEvent.click(screen.getByRole("tab", { name: "File" }));
+    // The editor comes back on the saved text and version, not on what was read first.
+    await waitFor(() => expect(editorProps).toHaveBeenLastCalledWith(expect.objectContaining({ text: "saved text", version: "v2" })));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops the unsaved text when the file is read again", async () => {
+    fetchMock
+      .mockResolvedValueOnce(answer({ workspace_id: "w1", path: "C:/demo/app.py", kind: "file" }))
+      .mockResolvedValueOnce(answer(textFile("on disk\n")))
+      .mockResolvedValueOnce(answer({ workspace_id: "w1", path: "C:/demo/app.py", kind: "file" }))
+      .mockResolvedValueOnce(answer(textFile("on disk\n")));
+    act(() => useSideFileStore.getState().show({ path: "C:/demo/app.py", folder: "", diff: null }));
+    render(<FileTab />);
+    await screen.findByTestId("side-file-editor");
+    setDraft("w1", "C:/demo/app.py", { text: "typed\n", version: "v1" });
+    fireEvent.click(screen.getByRole("button", { name: "Read the file again" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    expect(getDraft("w1", "C:/demo/app.py")).toBeUndefined();
   });
 
   it("opens a clicked edit on its change, numbered like the Changes view, and switches to the file", async () => {
@@ -71,6 +152,9 @@ describe("the side panel's File tab", () => {
     const row = screen.getByText("print('new')").closest("[data-kind]");
     expect(row?.getAttribute("data-kind")).toBe("add");
     expect(row?.textContent).toContain("2");
+    // A long changed line wraps in the panel, like the file does, instead of scrolling sideways.
+    expect(screen.getByText("print('new')").className).toContain("whitespace-pre-wrap");
+    expect(screen.getByTestId("explorer-diff").className).not.toContain("min-w-max");
     fireEvent.click(screen.getByRole("tab", { name: "File" }));
     expect(screen.getByTestId("side-file-body").getAttribute("data-view")).toBe("file");
   });
@@ -84,6 +168,27 @@ describe("the side panel's File tab", () => {
     await waitFor(() => expect(screen.getByText(/This file cannot be read/)).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Show the change" }));
     expect(screen.getByTestId("side-file-body").getAttribute("data-view")).toBe("change");
+  });
+
+  it("names the file and the folder it looked in when a bare file name is nowhere", async () => {
+    fetchMock.mockResolvedValueOnce(answer({ detail: "That file is unavailable." }, 404));
+    act(() => useSideFileStore.getState().show({ path: "installDemo.ts", folder: "C:\\Users\\me\\Personal Jarvis", diff: null }));
+    render(<FileTab />);
+    const notice = await screen.findByText(/installDemo\.ts is not in Personal Jarvis/);
+    // It says why: the answer gave no full path, so the file may be in another project.
+    expect(notice.textContent).toContain("without a full path");
+    expect(screen.queryByText(/may have been moved or deleted/)).toBeNull();
+  });
+
+  it("opens at the line a reference named", async () => {
+    fetchMock
+      .mockResolvedValueOnce(answer({ workspace_id: "w1", path: "C:/demo/notes.cfg2", kind: "file" }))
+      .mockResolvedValueOnce(answer(textFile("first\nsecond\nthird\n", { path: "C:/demo/notes.cfg2" })));
+    act(() => useSideFileStore.getState().show({ path: "C:/demo/notes.cfg2", folder: "", diff: null, line: 2 }));
+    render(<FileTab />);
+    await screen.findByTestId("side-file-editor");
+    expect(screen.getByTestId("side-file-line").textContent).toBe("L2");
+    expect(editorProps).toHaveBeenLastCalledWith(expect.objectContaining({ line: 2 }));
   });
 
   it("names a binary file instead of drawing it", async () => {

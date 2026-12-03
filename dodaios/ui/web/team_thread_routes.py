@@ -117,10 +117,11 @@ def _engine_from_state(state: Any) -> TeamThreads | None:
         data_dir = Path(getattr(getattr(cfg, "memory", None), "data_dir", None) or "data")
 
         def language(task: str) -> str:
-            from dodaios.core.turn_language import resolve_output_language
+            from dodaios.core.turn_language import resolve_conversation_language
 
-            return resolve_output_language(
-                getattr(getattr(cfg, "brain", None), "reply_language", "auto"), "", task
+            live_cfg = getattr(state, "config", None) or cfg
+            return resolve_conversation_language(
+                getattr(getattr(live_cfg, "brain", None), "reply_language", "auto"), "", task
             )
 
         engine = TeamThreads(
@@ -472,6 +473,16 @@ async def resume_team_thread(team_id: str, request: Request) -> dict[str, Any]:
 async def accept_team_thread(team_id: str, request: Request) -> dict[str, Any]:
     """Settle a disagreement by taking the plan, or the work, as it is."""
     return await _command(request, team_id, "accept")
+
+
+@router.post("/{team_id}/members/{member_id}/rejoin", openapi_extra={"x-jarvis-dangerous": True})
+async def rejoin_team_member(team_id: str, member_id: str, request: Request) -> dict[str, Any]:
+    """Bring a member that left back into the team, with its own thread."""
+    engine = await _engine(request)
+    try:
+        return await engine.rejoin(team_id, member_id)
+    except (TeamError, KeyError) as exc:
+        raise _refused(exc) from exc
 
 
 @router.post("/{team_id}/stop", openapi_extra={"x-jarvis-dangerous": True})

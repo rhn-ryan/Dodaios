@@ -147,13 +147,13 @@ async function reportNativeStartupFailure(requestId: string): Promise<void> {
  * Two ways a call starts here. The desktop hands a realtime call to this
  * document (`BrowserVoiceRequested`). Or, on a host with no speech pipeline
  * at all, the person presses Start and useVoiceCall asks this control to hold
- * the call itself (lib/browserVoiceCall) — in either voice mode, because the
- * server picks a realtime session or the classic STT -> brain -> TTS chain.
+ * the call itself (lib/browserVoiceCall). Either way the call runs on a
+ * realtime session; when none can start, the server ends it with an error.
  */
 export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: boolean } = {}) {
   const t = useT();
   const capabilities = useCapabilities();
-  const { mode, realtimeAvailable, requiresWebRtcOffer, webRtcStartEventRequired, startBudgetMs, browserAudio } =
+  const { realtimeAvailable, requiresWebRtcOffer, webRtcStartEventRequired, startBudgetMs, browserAudio } =
     useVoiceMode();
   const setVoice = useEventStore((store) => store.setVoice);
   const setTranscription = useEventStore((store) => store.setTranscription);
@@ -189,7 +189,7 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
   // A wake that lands while the tab is hidden must not be consumed: the
   // desktop is already waiting for this call, and dropping the request
   // leaves it waiting out the full handshake budget for nothing.
-  const pendingStart = useRef<{ id: string; ts: number; requestId: string | null } | null>(null);
+  const pendingStart = useRef<{ id: string; ts: number; requestId: string | null; ringbackVolume: number } | null>(null);
   const nativeRequestRef = useRef<string | null>(null);
   // A wake request that arrived while the voice engine reported "not ready".
   const unavailableStart = useRef<{ id: string; timer: number } | null>(null);
@@ -208,9 +208,8 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
     capabilities.data &&
       (browserAudio || capabilities.data.native_file_actions === false || !hasEmbeddedDesktopBridge()),
   );
-  const visible = browserSurface && mode === "realtime";
-  // A locally started call is live in either voice mode; leaving realtime
-  // mode must not hang it up.
+  const visible = browserSurface;
+  // A locally started call stays live even where this surface is hidden.
   const callSurface = visible || localCall;
   const supportIssue = visible ? browserRealtimeSupportIssue() : null;
 
@@ -258,10 +257,10 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
     await client?.disconnect();
   }, [setVoice]);
 
-  const start = useCallback(async (options?: { fromGesture?: boolean; local?: boolean; requestId?: string | null }) => {
-    // A local start does not wait for realtime: on a host with no speech
-    // pipeline the server answers with a realtime session or the classic
-    // chain, whichever it can build.
+  const start = useCallback(async (options?: { fromGesture?: boolean; local?: boolean; requestId?: string | null; ringbackVolume?: number }) => {
+    // A local start does not wait for the availability probe: on a host with
+    // no speech pipeline the server answers with a realtime session, or ends
+    // the call with an error frame when none can start.
     const local = options?.local === true;
     if ((!local && !realtimeAvailable) || clientRef.current || state === "connecting") return;
     const generation = connectionGenerationRef.current + 1;
@@ -284,16 +283,8 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
     levelRef.current = 0;
     clearVoiceInputLevel("browser");
     clearVoiceOutputLevel("browser");
-    // A local call in pipeline mode has no realtime transport, so none of its
-    // media options apply: the classic bridge streams plain PCM both ways. A
-    // call the desktop hands over keeps exactly the options it always had.
-    const realtimeTransport = !local || mode === "realtime";
-    const callBrowserAudio = realtimeTransport && browserAudio;
-    // A classic call has no realtime provider to test, so its fallback line
-    // points at the three providers that chain runs on instead.
-    const startFailed = t(
-      realtimeTransport ? "sidebar.realtime_error" : "sidebar.browser_voice_error",
-    );
+    const callBrowserAudio = browserAudio;
+    const startFailed = t("sidebar.realtime_error");
     // A call the person started here reports a failure as a toast and frees
     // the controls again; there is no card on the page to hold an error line.
     const endLocalCall = (message: string) => {
@@ -368,8 +359,6 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
             setState("connected");
             setNotice("");
             setVoice("listening");
-          } else if (status === "mode_fallback") {
-            setEffectiveProvider(t("sidebar.realtime_pipeline_fallback"));
           } else if (status === "provider_fallback") {
             // The call just moved to a DIFFERENT provider family — which can
             // mean different billing. Saying nothing here is an AP-22
@@ -471,10 +460,11 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
         },
       },
       {
-        requiresWebRtcOffer: realtimeTransport && requiresWebRtcOffer,
+        requiresWebRtcOffer,
         webRtcStartEventRequired,
         startBudgetMs,
         browserAudio: callBrowserAudio,
+        ringbackVolume: nativeRequestId ? options?.ringbackVolume : undefined,
       },
     );
     clientRef.current = client;
@@ -517,7 +507,6 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
       setVoice("error");
     }
   }, [
-    mode,
     pushToast,
     realtimeAvailable,
     requiresWebRtcOffer,
@@ -560,7 +549,7 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
       }
       pendingStart.current = null;
       handledRequest.current = pending.id;
-      void start({ requestId: pending.requestId });
+      void start(pending);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
@@ -575,6 +564,8 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
     const action = (event.payload as { action?: string })?.action;
     const requestId = startupRequestId(event.payload);
     if (action === "start") {
+      const volume = (event.payload as { ringback_volume?: unknown })?.ringback_volume;
+      const ringbackVolume = typeof volume === "number" && volume > 0 && volume <= 1 ? volume : 0;
       if (!realtimeAvailable) {
         // The desktop is already waiting for this call. Give provider
         // discovery a moment, then answer: a request this page silently
@@ -613,11 +604,11 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
       if (canStartInBackground || document.visibilityState === "visible") {
         handledRequest.current = event.id;
         pendingStart.current = null;
-        void start({ requestId });
+        void start({ requestId, ringbackVolume });
       } else {
         // Parked, not handled: firing when the tab returns keeps a
         // background wake from dying silently on the desktop side.
-        pendingStart.current = { id: event.id, ts: event.ts, requestId };
+        pendingStart.current = { id: event.id, ts: event.ts, requestId, ringbackVolume };
       }
       return;
     }

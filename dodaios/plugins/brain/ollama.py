@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import time
 from collections.abc import AsyncIterator
@@ -49,13 +48,16 @@ import httpx
 from dodaios.brain import local_context
 from dodaios.core import config as cfg
 from dodaios.core.config import OllamaModelOptions
+from dodaios.core.ollama_endpoint import (
+    CLIENT_TIMEOUT,
+    default_server_root,
+    normalize_server_root,
+)
 from dodaios.core.protocols import BrainDelta, BrainRequest
 
 from ._openai_base import stream_complete
 
 log = logging.getLogger(__name__)
-
-DEFAULT_SERVER_ROOT = "http://localhost:11434"
 
 # A tools-capable local model line that streams tool calls reliably through
 # the OpenAI-compat layer (Gemma-family models have known streaming-tool-call
@@ -65,11 +67,6 @@ RECOMMENDED_PULL = "qwen3.5"
 # The multimodal counterpart, named only in help text for a turn that carries
 # images and finds no ``vision``-capable download. Never silently pulled.
 RECOMMENDED_VISION_PULL = "qwen3-vl"
-
-# Local server: an unreachable endpoint must fail fast (2 s) so the fallback
-# chain moves on, while a slow CPU-bound generation may legitimately stream
-# for minutes — hence the wide read timeout.
-CLIENT_TIMEOUT = httpx.Timeout(connect=2.0, read=120.0, write=30.0, pool=30.0)
 
 # The automatic window per (server root, model): sized once per process, since
 # a changed ``num_ctx`` makes Ollama reload the weights.
@@ -127,27 +124,6 @@ def _declared_num_ctx(parameters: Any) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def normalize_server_root(url: str) -> str:
-    """Normalize a user/env-supplied Ollama address to a bare server root.
-
-    Accepts ``host:port``, a full URL, a trailing slash, or a pasted ``…/v1``
-    / ``…/api`` suffix and always returns ``scheme://host[:port]`` so callers
-    append ``/v1`` (chat) or ``/api/...`` (native) themselves. ``0.0.0.0`` is
-    a server BIND address, not a client target (connecting to it fails on
-    Windows), so it maps to localhost.
-    """
-    root = (url or "").strip().rstrip("/")
-    if not root:
-        return DEFAULT_SERVER_ROOT
-    if "://" not in root:
-        root = f"http://{root}"
-    for suffix in ("/v1", "/api"):
-        if root.endswith(suffix):
-            root = root[: -len(suffix)]
-    root = root.replace("://0.0.0.0", "://localhost")
-    return root.rstrip("/")
-
-
 def _request_has_images(req: BrainRequest) -> bool:
     """True when any user message of ``req`` carries an image block.
 
@@ -191,18 +167,9 @@ def _declared_vision_support(model: str) -> bool:
         if not provider_has_modality_data("ollama"):
             return True
         return pick_vision_model("ollama") is not None
-    except Exception:  # noqa: BLE001 — a probe must never break construction
+    except Exception:  # broad-except: a probe must never break construction
         log.debug("ollama: vision capability probe failed — assuming capable")
         return True
-
-
-def default_server_root() -> str:
-    """Vendor-default server root: ``OLLAMA_HOST`` if set, else localhost.
-
-    Ollama's own CLI honors ``OLLAMA_HOST`` for both serving and connecting,
-    so a user who moved their server declares it exactly once.
-    """
-    return normalize_server_root(os.environ.get("OLLAMA_HOST") or DEFAULT_SERVER_ROOT)
 
 
 class OllamaBrain:
@@ -427,7 +394,7 @@ class OllamaBrain:
 
             self._native_context[name] = native_context_length(shown.get("model_info"))
             self._declared_context[name] = _declared_num_ctx(shown.get("parameters"))
-        except Exception:  # noqa: BLE001 — retry unavailable metadata on the next turn
+        except Exception:  # broad-except: retry unavailable metadata on the next turn
             log.debug("ollama: capability lookup failed for %s", name, exc_info=True)
             caps_set = None
         if caps_set is not None:
@@ -626,7 +593,7 @@ class OllamaBrain:
                 yield delta
         except (asyncio.CancelledError, local_context.LocalContextError):
             raise
-        except Exception as exc:  # noqa: BLE001 — the first round's thoughts still stand
+        except Exception as exc:  # broad-except: the first round's thoughts still stand
             if spoke:
                 raise
             log.warning("ollama: the round without thinking failed (%s)", exc)
@@ -676,7 +643,7 @@ class OllamaBrain:
                 )
 
                 native = model_context_length("ollama", model)
-            except Exception:  # noqa: BLE001 — an unreadable catalog means "unknown"
+            except Exception:  # broad-except: an unreadable catalog means "unknown"
                 log.debug("ollama: cached context length unavailable for %s", model)
         return min(AUTOMATIC_CONTEXT_FLOOR, native) if native else AUTOMATIC_CONTEXT_FLOOR
 
@@ -704,7 +671,7 @@ class OllamaBrain:
             seen = local_context.known_window(self.name, root, self._model)
             reported = seen[0] if seen is not None and seen[1] == "server" else None
             self.context_window = min(planned, reported) if reported else planned
-        except Exception as exc:  # noqa: BLE001 — sizing must never cost the turn
+        except Exception as exc:  # broad-except: sizing must never cost the turn
             log.debug("ollama: could not settle the context window early: %s", exc)
 
     async def _planned_window(self, model: str) -> int:
@@ -748,7 +715,7 @@ class OllamaBrain:
                     size = int(row.get("size") or 0)
                     size_gb = size / (1024**3) if size > 0 else None
                     break
-        except Exception as exc:  # noqa: BLE001 — an unreadable size means the floor
+        except Exception as exc:  # broad-except: an unreadable size means the floor
             log.debug("ollama: size lookup for %s failed: %s", model, exc)
         if model not in self._native_context:
             await self._capabilities(model, root)
@@ -818,7 +785,7 @@ class OllamaBrain:
                         if isinstance(value, (int, float)) and value > 0:
                             running = int(value)
                         break
-            except Exception as exc:  # noqa: BLE001 — verification is best-effort
+            except Exception as exc:  # broad-except: verification is best-effort
                 log.debug("ollama: running-context check for %s failed: %s", call.run_model, exc)
                 return self._effective_window(call, root)
             _RUNNING_CONTEXT[key] = (running, time.monotonic())
@@ -850,7 +817,7 @@ class OllamaBrain:
         """
         try:
             provider = cfg.load_config().brain.providers.get("ollama")
-        except Exception as exc:  # noqa: BLE001 — a config glitch must not kill the turn
+        except Exception as exc:  # broad-except: a config glitch must not kill the turn
             log.warning("ollama: could not read per-model options: %s", exc)
             return None
         if provider is None:
@@ -924,7 +891,7 @@ class OllamaBrain:
                     )
                     created = True
                     _PROFILE_REFUSED.pop(refused_key, None)
-                except Exception as exc:  # noqa: BLE001 — degrade to the base model, say so
+                except Exception as exc:  # broad-except: degrade to the base model, say so
                     if self._requested_context_window is not None:
                         # The runtime already budgets against this window.
                         # Sending to the base model would silently serve a
@@ -983,7 +950,7 @@ class OllamaBrain:
             return await load_now(
                 self._resolve_root(), call.run_model, keep_alive, headers=self._native_headers()
             )
-        except Exception as exc:  # noqa: BLE001 — the turn loads the model itself then
+        except Exception as exc:  # broad-except: the turn loads the model itself then
             log.info("ollama preload skipped: %s: %s", type(exc).__name__, exc)
             return False
 

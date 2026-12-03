@@ -23,6 +23,7 @@ import remarkGfm from "remark-gfm";
 import { cn } from "@/lib/utils";
 import { openExternalUrl } from "@/lib/openExternal";
 import { artifactInlineUrl, type ArtifactSummary } from "@/hooks/useOutputs";
+import { isRemoteMedia, MarkdownPicture } from "@/components/agentchat/MediaPreview";
 import { CodeBlock } from "@/components/docs/CodeBlock";
 import { RenderedFence } from "@/components/outputs/RenderedFence";
 import { AsciiTableFence } from "@/components/outputs/AsciiTableFence";
@@ -33,6 +34,8 @@ export { readFence } from "@/lib/visualFence";
 
 // The chart library loads with the first page that carries a chart.
 const ChartFence = lazy(() => import("@/components/outputs/ChartFence").then(module => ({ default: module.ChartFence })));
+// The diagram library is large and most documents carry no diagram.
+const MermaidFence = lazy(() => import("@/components/outputs/MermaidFence").then(module => ({ default: module.MermaidFence })));
 
 /**
  * Split a leading YAML front matter block (`---` … `---`) off a document.
@@ -127,6 +130,9 @@ export function MarkdownProse({
         }
         const visualLanguage = visualFenceLanguage(language, code);
         if (visualLanguage) {
+          if (visualLanguage === "mermaid") {
+            return <Suspense fallback={<CodeBlock language={language} code={code} />}><MermaidFence code={code} /></Suspense>;
+          }
           return <RenderedFence language={visualLanguage} code={code} />;
         }
         if (PLAIN_FENCE_LANGUAGES.has(language)) {
@@ -187,6 +193,11 @@ export function MarkdownProse({
         const sibling = typeof src === "string" ? resolveSiblingPath(path, src) : null;
         const resolved =
           sibling && known.has(sibling) ? artifactInlineUrl(slug, sibling) : src;
+        // Opening a document must not make this window ask a host the
+        // document names: a remote picture is a link, as in a chat message.
+        if (typeof resolved === "string" && isRemoteMedia(resolved)) {
+          return <MarkdownPicture src={resolved} alt={alt} />;
+        }
         return <img src={resolved} alt={alt ?? ""} loading="lazy" {...rest} />;
       },
       table({ children }) {

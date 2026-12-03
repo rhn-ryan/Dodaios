@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import os
 import wave
 from collections.abc import AsyncIterator
@@ -36,6 +37,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+
+log = logging.getLogger(__name__)
 
 DEFAULT_ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
 DEFAULT_MODEL = "whisper-large-v3"
@@ -46,20 +49,10 @@ AUTO_LANGUAGE = "auto"
 
 
 def _detect_or(language: str | None, configured: str | None) -> str | None:
-    """The language for ONE call. ``None`` means "let the service detect".
+    """Resolve the Groq per-call language (auto clears configured pin)."""
+    from dodaios.plugins.stt.errors import resolve_stt_language
 
-    Three cases, and the middle one is the whole point:
-
-    * a concrete code (``"de"``) — transcribe as that language;
-    * ``"auto"`` — an explicit request to DETECT, which clears ``configured`` for
-      this call. Treating it as "no argument given" is what let dictation's auto
-      mode inherit ``[stt].language`` and write German speech in English
-      (live bug 2026-07-28);
-    * ``None`` / empty — no per-call opinion, so the configured pin stands.
-    """
-    if language is None or not str(language).strip():
-        return configured
-    return None if str(language).strip().lower() == AUTO_LANGUAGE else str(language)
+    return resolve_stt_language(language, configured, auto_label=AUTO_LANGUAGE)
 
 
 # Whisper accepts up to 224 prompt tokens; ~1000 chars is a safe cap that
@@ -357,7 +350,8 @@ def _read_keyring_secret(username: str) -> str:
     for service in (_KEYRING_SERVICE, *_LEGACY_KEYRING_SERVICES):
         try:
             value = _read_one(keyring, service, username)
-        except Exception:  # noqa: BLE001, S112 — a locked or absent vault is "no key"
+        except Exception:  # broad-except: a locked or absent vault is "no key"
+            log.debug("_read_keyring_secret: a locked or absent vault is \"no key\"", exc_info=True)
             continue
         if value:
             return value

@@ -124,15 +124,13 @@ def _file_name(title: str) -> str:
 
 def outputs_root() -> Path:
     """The archive root new nodes are written to."""
-    from dodaios.core.paths import repo_root
-    from dodaios.missions.isolation.worktree import resolve_outputs_root
+    from dodaios.core.paths import repo_root, resolve_outputs_root
 
     return resolve_outputs_root(repo_root())
 
 
 def _readable_roots() -> tuple[Path, ...]:
-    from dodaios.core.paths import repo_root
-    from dodaios.missions.isolation.worktree import resolve_readable_outputs_roots
+    from dodaios.core.paths import repo_root, resolve_readable_outputs_roots
 
     return resolve_readable_outputs_roots(repo_root())
 
@@ -767,7 +765,7 @@ class NodeStore:
                 # node again so it gets the current look.
                 spec = _checked_spec(node.type, _prepared(node.type, node.spec, run_dir))
                 node = self._write(run_dir, replace(node, spec=spec))
-            except Exception:  # noqa: BLE001 — one node's renderer fault must not hide the others
+            except Exception:  # broad-except: one node's renderer fault must not hide the others
                 log.warning("node %s: page not redrawn", node.id, exc_info=True)
         return node
 

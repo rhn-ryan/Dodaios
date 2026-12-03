@@ -12,7 +12,7 @@ event format (``thread.started`` / ``turn.started`` / ``item.completed``
 / ``turn.completed`` JSONL frames instead of Anthropic's
 ``system`` / ``assistant`` / ``result`` shape). Translates the Codex
 events into the WorkerProtocol's Claude-shaped events so the
-Kontrollierer/Critic loop does not have to know which CLI produced the
+Controller/Critic loop does not have to know which CLI produced the
 trace.
 
 Spawn discipline mirrors :class:`ClaudeDirectWorker`:
@@ -176,7 +176,8 @@ def _codex_oauth_available() -> bool:
 
         status = CodexAuthService().status()
         return bool(status.connected and status.mode == "chatgpt")
-    except Exception:  # noqa: BLE001
+    except Exception:  # broad-except: failed; carrying on with the fallback
+        logger.debug("_codex_oauth_available: failed; carrying on with the fallback", exc_info=True)
         return False
 
 
@@ -197,7 +198,7 @@ def _build_codex_env(env: dict[str, str], *, oauth_available: bool) -> dict[str,
 
 
 # Anthropic-flavoured model aliases the MissionDecomposer emits as a
-# legacy default (`kontrollierer/decomposer.py:57` -> `model: str = "sonnet"`).
+# legacy default (`controller/decomposer.py:57` -> `model: str = "sonnet"`).
 # Codex with a ChatGPT account rejects these with HTTP 400 -- "The
 # 'sonnet' model is not supported when using Codex with a ChatGPT
 # account." Live repro 2026-05-18 mission_019e3c52-0acd. The
@@ -446,7 +447,7 @@ class CodexDirectWorker:
     Conforms to ``WorkerProtocol`` structurally (no inheritance -- see
     ``dodaios/missions/workers/base.py``). Yields ``ClaudeSystemInit``,
     ``ClaudeAssistantMessage``, and ``ClaudeResult`` so the existing
-    Kontrollierer / Critic loop works unchanged. Codex's native event
+    Controller / Critic loop works unchanged. Codex's native event
     types (``thread.started``, ``item.completed``, ``turn.completed``)
     are translated in-line so the rest of the codebase stays
     CLI-agnostic.
@@ -527,7 +528,7 @@ class CodexDirectWorker:
             if issued_here and broker_binding is not None:
                 try:
                     broker_binding.close()
-                except Exception:  # noqa: BLE001 - cleanup must not mask cancellation
+                except Exception:  # broad-except: cleanup must not mask cancellation
                     logger.exception("CodexDirectWorker: broker binding cleanup failed")
 
     async def _spawn_bound(
@@ -939,7 +940,8 @@ class CodexDirectWorker:
                     from dodaios.missions import init as _missions_init
 
                     _claude_viable = _missions_init._claude_cli_auth_viable()
-                except Exception:  # noqa: BLE001 — unreadable probe => not viable
+                except Exception:  # broad-except: unreadable probe => not viable
+                    logger.debug("_spawn_bound: unreadable probe => not viable", exc_info=True)
                     _claude_viable = False
             if _claude_viable:
                 logger.warning(

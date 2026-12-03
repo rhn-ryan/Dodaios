@@ -1,3 +1,4 @@
+import { appendChatNotice } from "./chatNotice";
 import type { AgentChatEvent, InternalMessage } from "@/lib/agentChatApi";
 import type { ChatControlState } from "@/lib/chatControlApi";
 import { hideAskBlocks } from "./askFence";
@@ -462,6 +463,8 @@ export const SIDE_THREAD_FINISHED = "side_thread_finished";
  * `ANSWERED` / `DISMISSED` in `dodaios/agent_chat/aside.py`.
  */
 export const ASIDE_ASKED = "aside_asked";
+/** `/clear` in a coding thread: the event its conversation starts over at, and the line that says so. */
+export const CONVERSATION_CLEARED = "conversation_cleared";
 export const ASIDE_ANSWERED = "aside_answered";
 export const ASIDE_DISMISSED = "aside_dismissed";
 
@@ -1025,15 +1028,13 @@ function closeLiveBlocks(blocks: TurnBlock[], nowMs: number): TurnBlock[] {
 
 function finishSubagent(sub: SubagentState, status: SubagentStatus, nowMs: number, summary = ""): SubagentState {
   return {
-    ...sub,
-    status,
-    summary: summary || sub.summary,
-    activity: "",
+    ...sub, status, summary: summary || sub.summary, activity: "",
     finishedMs: sub.finishedMs ?? nowMs,
     durationMs: sub.durationMs ?? Math.max(0, nowMs - sub.startedMs),
     blocks: closeLiveBlocks(sub.blocks, nowMs),
   };
 }
+const BG_RECEIPT = /^(Async agent launched|agentId:)|Created the following subagent:\s*\{[\s\S]*?"conversationId"|(?:Subagent started in background|moved to the background)[\s\S]*?subagent_id:/i;
 
 /**
  * A turn's end settles every sub-agent still marked working, however deep: a
@@ -1098,10 +1099,10 @@ export function reduceEvent(tl: Timeline, ev: AgentChatEvent): Timeline {
   const turnId = str(p.turn_id);
   const stamped: Timeline =
     seq > tl.lastSeq ? { ...tl, lastSeq: seq, sessionPatch: null } : tl.sessionPatch ? { ...tl, sessionPatch: null } : tl;
+  if (p.voice_transcript) return stamped;
   const base = withOrphanTurn(stamped, ev, seq, turnId);
   // A sub-agent's own step names the agent; it folds into that agent's conversation.
   const agentId = str(p.agent_id);
-
   switch (ev.kind) {
     case "agent_message": {
       const id = str(p.message_id);
@@ -1386,11 +1387,10 @@ export function reduceEvent(tl: Timeline, ev: AgentChatEvent): Timeline {
           }),
         ),
       );
-      // A foreground sub-agent's answer IS its spawn call's result.
       return updateTurn(answered, turnId, (turn) => {
         const blocks = mapToolDeep(
           turn.blocks,
-          (b) => b.callId === callId && b.subagent?.status === "running" && !b.subagent.background,
+          (b) => b.callId === callId && b.subagent?.status === "running" && !b.subagent.background && !BG_RECEIPT.test((b.output ?? "").trim()),
           (b) => ({ ...b, subagent: finishSubagent(b.subagent!, b.isError ? "failed" : "done", ev.ts_ms, b.output ?? "") }),
         );
         return blocks && blocks !== turn.blocks ? { ...turn, blocks } : turn;
@@ -1404,8 +1404,9 @@ export function reduceEvent(tl: Timeline, ev: AgentChatEvent): Timeline {
           ...sub,
           description: str(p.description) || sub.description,
           agentType: str(p.agent_type) || sub.agentType,
+          model: str(p.model) || sub.model,
           prompt: str(p.prompt) || sub.prompt,
-          background: Boolean(p.background),
+          background: Boolean(p.background) || sub.background,
           threadId: str(p.thread_id) || sub.threadId,
         })),
       );
@@ -1549,7 +1550,14 @@ export function reduceEvent(tl: Timeline, ev: AgentChatEvent): Timeline {
       const edited = parseEdited(p.edited);
       const approvalId = str(p.approval_id);
       const withEdits = edited ? patchApproval(base, approvalId, { edited }, turnId) : base;
-      return settleApproval(withEdits, approvalId, str(p.decision), turnId,
+      // A plan the person changed before approving: the row shows what is built.
+      const approvedPlan = typeof p.plan === "string" && p.plan.trim() ? p.plan : null;
+      const withPlan = approvedPlan === null ? withEdits : updateTurn(withEdits, turnId, (turn) => {
+        const blocks = mapToolDeep(turn.blocks, (b) => b.approval?.approvalId === approvalId,
+          (b) => ({ ...b, input: { ...(b.input && typeof b.input === "object" ? b.input as Record<string, unknown> : {}), plan: approvedPlan } }));
+        return blocks && blocks !== turn.blocks ? { ...turn, blocks } : turn;
+      });
+      return settleApproval(withPlan, approvalId, str(p.decision), turnId,
         scope === "agent" || scope === "chat" ? scope : undefined);
     }
 
@@ -1707,6 +1715,23 @@ export function reduceEvent(tl: Timeline, ev: AgentChatEvent): Timeline {
     case "session_updated":
       return { ...base, sessionPatch: { ...p } };
 
+    case CONVERSATION_CLEARED: {
+      // "/clear" in a coding thread: the conversation starts over here.
+      // Nothing from before shows any more, and one quiet line says so. A
+      // message still waiting behind the command keeps its waiting line.
+      const waiting = base.items.filter((item) => item.type === "notice" && item.kind === "message_queued");
+      const line: NoticeItem = {
+        type: "notice", id: `n-${seq || ev.ts_ms}`, kind: CONVERSATION_CLEARED, text: "", agentName: "",
+        agentId: "", status: "", tsMs: ev.ts_ms, data: {}, resolved: "",
+      };
+      return {
+        ...EMPTY_TIMELINE,
+        ...(base.control ? { control: base.control } : {}),
+        lastSeq: base.lastSeq,
+        items: [line, ...waiting],
+      };
+    }
+
     case "error": {
       const text = str(p.message);
       if (!text) return base;
@@ -1845,24 +1870,7 @@ export function reduceEvent(tl: Timeline, ev: AgentChatEvent): Timeline {
           };
         }
       }
-      return {
-        ...base,
-        items: [
-          ...base.items,
-          {
-            type: "notice",
-            id: `n-${seq || ev.ts_ms}`,
-            kind,
-            text,
-            agentName: str(p.agent_name),
-            agentId: str(p.agent_id),
-            status: str(p.status),
-            tsMs: ev.ts_ms,
-            data: p as Record<string, unknown>,
-            resolved: "",
-          },
-        ],
-      };
+      return appendChatNotice(base, ev);
     }
 
     default:

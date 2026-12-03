@@ -1,39 +1,11 @@
 // Thin client for the agent-chat REST + WebSocket API
 // (dodaios/ui/web/agent_chat_routes.py). Shapes mirror dodaios/agent_chat/*
 // one-to-one; nothing here decides behaviour.
+import type { ProviderHealth } from "./providerHealth";
 import { createHistoryRequests } from "@/lib/historyRequests";
-
-/** One speed tier of a coding CLI's model ("" is always the standard speed). */
-export interface ModelSpeed {
-  id: string;
-  label: string;
-  note?: string;
-}
-
-export interface CuratedModel {
-  id: string;
-  label: string;
-  /**
-   * The effort levels this model takes when narrower than the provider's
-   * ladder (agy's Pro: low/high; its Claude models: none). Absent = the
-   * provider ladder applies; [] = no effort pick for this model.
-   */
-  efforts?: string[];
-  /** A short note for the picker's hint ("retires 2026-08-31"). */
-  note?: string;
-  /**
-   * The speed tiers this model offers on the signed-in account (Claude
-   * Code's fast mode, Codex's Fast / Ultrafast). Absent = no speed pick.
-   */
-  speeds?: ModelSpeed[];
-  /** Catalog capabilities; absent/null means unknown, not unsupported. */
-  tools?: boolean | null;
-  vision?: boolean | null;
-  /** FreeLLMApi execution status: "ready" | "exhausted" | "needsKey" | null. */
-  execution_status?: "ready" | "exhausted" | "needsKey" | null;
-  /** Whether the model is available; absent/null means unknown. */
-  available?: boolean | null;
-}
+import type { CloudCapability } from "./agentCloudApi";
+import type { CuratedModel, ModelSpeed } from "@/lib/curatedModel";
+export type { CuratedModel, ModelSpeed };
 
 export interface PermissionModeOption {
   id: string;
@@ -49,7 +21,7 @@ export interface AgentChatProvider {
   /**
    * Which runner answers on this machine: "api" / "brain", or a vendor CLI —
    * "claude-cli" | "codex-cli" | "agy-cli" | "grok-cli" | "opencode-cli" |
-   * "kimi-cli" | "glm-cli" | "dsh-cli" | "cursor-cli"
+   * "kimi-cli" | "glm-cli" | "dsh-cli" | "cursor-cli" | "devin-cli"
    * (dodaios/agent_chat/runner_cli.py).
    */
   runner: string;
@@ -69,6 +41,8 @@ export interface AgentChatProvider {
   default_permission_mode: string;
   /** null for the API runner; else whether the vendor binary is on PATH. */
   cli_installed: boolean | null;
+  /** Whether this CLI has a login. Absent when the app cannot tell. */
+  signed_in?: boolean;
   /**
    * The Agentic IDE's registry key for the CLI this row runs ("claude",
    * "opencode", "glm", …) — "" on an API row, absent on an older backend.
@@ -76,12 +50,21 @@ export interface AgentChatProvider {
    * picker and the IDE's pane picker draw one CLI the same way.
    */
   agent?: string;
+  /** The provider id of the product this CLI was merged into; "" or absent = still current. */
+  successor?: string;
   /**
    * The characters that open the composer's typeahead on this seat — a
    * subset of "/", "@", "$" decided by the runner (dodaios/agent_chat/typeahead.py).
    * Absent on an older backend: then nothing opens.
    */
   typeahead?: string[];
+  /**
+   * Whether this runner writes sub-agent transcripts on disk that the thread
+   * polls via `/sessions/{id}/subagents` (Codex, Antigravity, OpenCode, Grok).
+   */
+  subagent_discovery?: boolean;
+  /** Subscription-backed cloud execution mode for this runner, or null. */
+  cloud?: CloudCapability | null;
   /**
    * The agents' surface only (`surface=society`): whether the API Keys page
    * has this provider on for the agents. Absent elsewhere and on an older
@@ -101,6 +84,14 @@ export interface AgentChatCatalog {
   default_cwd: string;
   shell: string;
   selection?: ChatSelection | null;
+  /** A coding CLI is still listing its models: read the catalog again shortly. */
+  models_loading?: boolean;
+  /**
+   * The backend takes a plan's review (edits, comments) with the card's
+   * answer. Absent on a backend older than this window: the plan is then read
+   * only, since edits sent to it would be dropped without a word.
+   */
+  plan_review?: boolean;
 }
 
 export interface ChatSelection {
@@ -150,17 +141,8 @@ export async function fetchVoiceChat(): Promise<VoiceChatBinding> {
 }
 
 /**
- * Where a session lives: the front page's typed chat (`jarvis` — the same
- * assistant as the microphone, on a keyboard) or a coding session listed by
- * the Agentic IDE (`agent`). Each surface asks the backend for its own list
- * and catalog, so they never mix in a sidebar. Mirrors `SURFACES` in
- * `dodaios/agent_chat/store.py` (a parity test reads this union).
- */
-/**
- * Where a person is typing. Each surface is its own session list, socket
- * and draft, and the backend keeps one turn recipe per name
- * (``dodaios/agent_chat/surface_kits.py``): the front page, the coding
- * agents, and the Local models section's setup assistant.
+ * Where a person is typing (front page, Agentic IDE, local-models, society, side).
+ * Mirrors `SURFACES` in `dodaios/agent_chat/store.py` (checked by a parity test).
  */
 export type AgentChatSurface = "jarvis" | "agent" | "local-models" | "society" | "side";
 
@@ -198,6 +180,15 @@ export interface AgentChatSession {
   pending_approvals?: string[];
   /** Open question cards the coding agent waits on an answer for. Absent on an older backend. */
   pending_questions?: string[];
+  /**
+   * What a running agent waits for while it does nothing itself: background
+   * tasks, or one long command. Empty while it works. Absent on an older backend.
+   */
+  waiting_on?: string[];
+  /** Why the thread cannot go on without the person; "" when it can. */
+  needs?: "" | "question" | "plan" | "credential" | "failed" | "reply";
+  /** How the last turn ended (done, error, cancelled); "" while one runs or before the first. */
+  outcome?: string;
   /**
    * The name the coding CLI gave this conversation itself (Claude Code's
    * session title, Codex's thread name) — set on the IDE's own sessions while
@@ -250,21 +241,7 @@ export function isApiRunner(runner: string): boolean {
   return runner === "api" || runner === "brain";
 }
 
-/**
- * One provider row's LIVE state, from `GET /api/agent-chat/provider-health`.
- * `status` mirrors dodaios/brain/section_health.py — the same vocabulary the
- * API-Keys tab dots use, so the two screens cannot disagree.
- */
-export type ProviderHealthStatus = "ok" | "needs_setup" | "error" | "unknown";
-
-export interface ProviderHealth {
-  provider: string;
-  status: ProviderHealthStatus;
-  /** "bad_key" | "no_credits" | "timeout" | … — turned into a sentence by the UI. */
-  reason: string;
-  /** The provider's own words, for the tooltip. */
-  detail: string;
-}
+export type { ProviderHealth, ProviderHealthStatus } from "./providerHealth";
 
 export interface AgentConnectionRow {
   jarvis: string;
@@ -780,6 +757,8 @@ export interface SentMessage {
    * answer; the agent's work goes on and no turn was started.
    */
   aside?: string;
+  /** The message was `/clear` in a coding thread: its conversation started over, no turn runs. */
+  cleared?: boolean;
 }
 
 /** Close a side question's card; one still being answered is stopped. */
@@ -921,6 +900,17 @@ function approvalUrl(sessionId: string, approvalId: string): string {
   return `/api/agent-chat/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approvalId)}`;
 }
 
+/**
+ * What the person did in a plan's review window before answering its card
+ * (`dodaios/agent_chat/plan_review.py`): the plan as they left it, when they
+ * changed its text, their comments on passages, and a note on the whole plan.
+ */
+export interface PlanReviewPayload {
+  plan?: string;
+  comments?: { quote: string; text: string }[];
+  note?: string;
+}
+
 export async function resolveAgentChatApproval(
   sessionId: string,
   approvalId: string,
@@ -930,9 +920,14 @@ export async function resolveAgentChatApproval(
   feedback?: string,
   /** The person's inline edits of the action's text fields (field key -> new text). */
   edits?: Record<string, string>,
+  /** A plan card only: the person's review of the plan. */
+  review?: PlanReviewPayload,
 ): Promise<void> {
   const why = decision === "deny" ? feedback?.trim() : "";
-  const changed = decision !== "deny" && edits && Object.keys(edits).length ? { edits } : {};
+  const changed = {
+    ...(decision !== "deny" && edits && Object.keys(edits).length ? { edits } : {}),
+    ...(review ? { review } : {}),
+  };
   await json(
     await fetch(approvalUrl(sessionId, approvalId), {
       method: "POST",
@@ -1131,12 +1126,14 @@ export async function resolveAgentChatPlan(
   turnId: string,
   decision: PlanDecision,
   buildMode?: string,
+  /** The person's edits and comments from the plan's review window. */
+  review?: PlanReviewPayload,
 ): Promise<void> {
   await json(
     await fetch(`/api/agent-chat/sessions/${encodeURIComponent(sessionId)}/plan`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ turn_id: turnId, decision, ...(buildMode ? { build_mode: buildMode } : {}) }),
+      body: JSON.stringify({ turn_id: turnId, decision, ...(buildMode ? { build_mode: buildMode } : {}), ...(review ? { review } : {}) }),
     }),
     "plan-failed",
   );

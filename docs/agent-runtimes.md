@@ -536,7 +536,7 @@ replayed during `session/load` is swallowed because the chat already shows it.
   Gateway restart. Neither refusal reaches a model.
 - **Dodaios tools:** OpenClaw rejects per-session `mcpServers`, so the Dodaios
   server is configured in the agent's own state directory. Values such as
-  `${JARVIS_CONTROL_API_KEY}` are substituted from the Gateway's environment,
+  `${DODAIOS_CONTROL_API_KEY}` are substituted from the Gateway's environment,
   so no key is written to disk. OpenClaw names them `dodaios__<tool>`; Dodaios
   normalises that to `mcp__dodaios__<tool>`. Names under the server's earlier
   name (`jarvis__<tool>`, `mcp__jarvis__<tool>`) are read the same way
@@ -625,7 +625,7 @@ an issue and leaves the pin where it is.
 | Every process a runtime starts, tracked for shutdown | `dodaios/core/process_tree.py` (`DescendantTracker`) |
 | CI: lane table, pins for CI, canary pin raise; setup-through-the-app check | `scripts/ci/agent_runtime_suite.py`, `scripts/ci/agent_runtime_e2e.py` |
 | Turn planning for the chat | `dodaios/agent_chat/runner_acp.py` |
-| Process, pump, rollover, approvals (shared with every CLI seat) | `dodaios/agent_chat/runner_cli.py` |
+| Process, pump, rollover, approvals (shared with every CLI seat) | `dodaios/agent_chat/runner_cli/` |
 | The agent's `runtime` field | `dodaios/society/roster.py`, `society_schema.sql` |
 
 ## Routines

@@ -37,7 +37,15 @@ import { invalidateAgentChatSessions } from "@/lib/agentChatApi";
 import { openCodingThread } from "@/components/agentic/threads/openCodingThread";
 import { PANE_ACTIVITY_EVENT } from "@/store/workspacePanes";
 import { WSAudioLevel, WSEventEnvelope, WSWelcome } from "@/schema/ws";
-import { useI18nStore, hydrateUiLanguage, hydrateReplyLanguage, isUiLanguage, translate, fill } from "@/i18n";
+import {
+  useI18nStore,
+  hydrateUiLanguage,
+  hydrateReplyLanguage,
+  hydrateSttLanguage,
+  normalizeUiLanguage,
+  translate,
+  fill,
+} from "@/i18n";
 import { backendMessage } from "@/lib/backendMessage";
 import { hydrateUiTheme } from "@/hooks/useTheme";
 import { announceDictationSettings } from "@/hooks/usePromptMode";
@@ -410,6 +418,19 @@ export function useWebSocket(): void {
           void queryClient.invalidateQueries({ queryKey: ["self-build"] });
         }
 
+        // A learned change was recorded or moved (on trial, kept, taken back):
+        // the Self-improvement page re-reads what is in effect. Never a toast —
+        // the nights are quiet (docs/self-improvement.md).
+        if (env.event_name === "SelfChangeChanged") {
+          void queryClient.invalidateQueries({ queryKey: ["self-improvement"] });
+        }
+
+        // A proposal, a run or a project of the build loop moved: Folio reads
+        // its page again. Never a toast: the loop does not interrupt.
+        if (env.event_name === "FolioChanged") {
+          void queryClient.invalidateQueries({ queryKey: ["folio"] });
+        }
+
         // A node was created or revised: the open page or editor follows now,
         // and an agent's work plays back live (docs/node-live-build.md).
         // Its code (and the live store) is fetched on the first one, so the
@@ -672,8 +693,9 @@ export function useWebSocket(): void {
         // so receiving the broadcast does not echo a PUT back.
         if (env.event_name === "UiLanguageChanged") {
           const p = env.payload as { language?: string };
-          if (isUiLanguage(p.language)) {
-            useI18nStore.getState().setUi(p.language, { push: false });
+          const norm = normalizeUiLanguage(p.language);
+          if (norm) {
+            useI18nStore.getState().setUi(norm, { push: false });
           }
         }
 
@@ -703,6 +725,7 @@ export function useWebSocket(): void {
           const keys = Array.isArray(p.changed_keys) ? (p.changed_keys as string[]) : [];
           if (keys.includes("ui.language")) void hydrateUiLanguage();
           if (keys.includes("brain.reply_language")) void hydrateReplyLanguage();
+          if (keys.includes("stt.language")) void hydrateSttLanguage();
           if (keys.includes("ui.theme")) void hydrateUiTheme();
           // Relayed for cards that own a config value nothing else tracks (the
           // per-provider realtime model/voice pins). Each listener filters the

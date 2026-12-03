@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -55,6 +56,11 @@ class ScriptedService(AgentChatService):
                 if event == "error":
                     status = "error"
                     continue
+                if callable(event):
+                    # A step that acts inside the turn, as a CLI does: it may
+                    # ask a live question and wait for the answer.
+                    await event(handle)
+                    continue
                 if isinstance(event, str):
                     event = make_event("assistant_text", {"text": event})
                 event["payload"].setdefault("turn_id", handle.turn_id)
@@ -99,6 +105,10 @@ class Rig:
 
 @pytest.fixture
 async def rig(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from dodaios.agent_chat import launch_models
+    from dodaios.agent_chat import service as chat_service
     from dodaios.agentic_ide import activity
     from dodaios.agentic_ide import session as session_mod
     from dodaios.society import coding_threads
@@ -111,9 +121,12 @@ async def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(chat_threads, "SETTLE_S", 0.01)
 
     async def installed() -> dict[str, bool]:
-        return {}
+        return {"claude": True, "codex": True}
 
     monkeypatch.setattr(coding_threads, "_installed_clis", installed)
+    monkeypatch.setattr(launch_models, "live_catalog", AsyncMock(return_value={}))
+    monkeypatch.setattr(launch_models, "check_launch_login", lambda row: None)
+    monkeypatch.setattr(chat_service, "_claude_cli_installed", lambda: True)
     jobs.set_ledger(jobs.JobLedger(tmp_path / "jobs.db"))
     registry = Registry(pty_manager=FakePtyManager())
     folder = tmp_path / "Personal Jarvis"
@@ -424,6 +437,24 @@ async def test_a_retried_creation_reads_its_receipt_and_opens_no_second_thread(r
     assert len(rig.threads()) == 1
 
 
+async def test_one_request_opens_a_thread_for_each_of_its_tasks(rig: Rig):
+    tasks = [("Telegram", "Fix the routing"), ("Updater", "Fix the updater")]
+    first = await asyncio.gather(*(
+        create(rig, name=name, prompt=prompt, _dispatch_scope="turn-1") for name, prompt in tasks
+    ))
+    assert [result["status"] for result in first] == ["created", "created"], first
+    assert len(rig.threads()) == 2
+
+    again = [
+        await create(rig, name=name, prompt=prompt, _dispatch_scope="turn-1")
+        for name, prompt in tasks
+    ]
+    assert [r["agents"] for r in again] == [r["agents"] for r in first]
+    await rig.settle()
+    assert len(rig.threads()) == 2
+    assert len(rig.service.prompts) == 2
+
+
 async def test_a_finished_thread_reports_to_the_spoken_conversation(rig: Rig):
     rig.service.hold = asyncio.Event()
     result = await create(rig)
@@ -439,6 +470,28 @@ async def test_a_finished_thread_reports_to_the_spoken_conversation(rig: Rig):
     assert "Fix the failing tests" in report.report
     # Reported once; the thread is no longer followed.
     assert sid not in rig.orchestrator.threads._tracked
+
+
+async def test_a_thread_started_in_a_call_finishes_in_the_original_chat_after_hangup(rig: Rig):
+    from dodaios.core.call_reports import end_call, open_call
+    from dodaios.core.delegation import origin_metadata
+
+    lead = rig.service.create_session(provider="claude-api", surface="jarvis")
+    open_call("original", lead.session_id)
+    token = current_delegation_origin.set(origin_metadata(voice_call_id="original"))
+    rig.service.hold = asyncio.Event()
+    try:
+        result = await create(rig)
+        assert not rig.results()
+    finally:
+        end_call("original")
+        current_delegation_origin.reset(token)
+        rig.service.hold.set()
+    await rig.settle()
+    [written] = rig.results()
+    assert isinstance(written, DelegationResultReady)
+    assert written.voice_delivery_id and written.session_id == lead.session_id
+    assert written.thread_id == result["agents"][0]["terminal_id"].removeprefix("thread:")
 
 
 async def test_a_typed_conversation_gets_a_card_and_the_result_in_its_chat(rig: Rig):
@@ -472,16 +525,73 @@ async def test_a_spoken_request_brings_the_thread_forward_in_chat(rig: Rig):
     assert "thread:" + shown.target_id == result["agents"][0]["terminal_id"]
 
 
-async def test_a_failed_turn_is_reported_as_failed(rig: Rig):
+async def test_a_failed_turn_is_reported_as_failed(rig: Rig, app_chat):
     rig.service.hold = asyncio.Event()
     result = await create(rig)
     sid = result["agents"][0]["terminal_id"].removeprefix("thread:")
-    rig.service.steps[sid] = [["error"]]
+    [receipt] = result["deliveries"]
+    assert receipt["status"] == "accepted"
+    job = jobs.get_ledger().get(receipt["job_id"])
+    assert (await jobs.refresh(job)).state == "queued"
+    board = await rig.orchestrator.run({"action": "status"})
+    assert board["threads"][0]["state"] == "starting"
+    reason = "The selected model is not supported on this account."
+
+    async def reject(handle):
+        raise ValueError(reason)
+
+    rig.service.steps[sid] = [[reject]]
     rig.service.hold.set()
     await rig.settle()
 
     [report] = rig.results()
-    assert "failed" in report.text and "the CLI crashed" in report.report
+    assert "failed" in report.text and reason in report.report
+    board = await rig.orchestrator.run({"action": "status"})
+    [row] = board["threads"]
+    assert row["state"] == "needs_attention" and reason in row["error"]
+    assert any("chat thread" in name for name in board["needs_you"])
+    observed = await rig.orchestrator.run({"action": "observe", "terminal_id": row["terminal_id"]})
+    assert observed["state"] == "needs_attention" and reason in observed["error"]
+    # A later successful turn must not overwrite this job's startup error,
+    # including when its first evidence read happens after a restart.
+    await rig.service.send(sid, "Try the corrected selection")
+    await rig.settle()
+    _as_from_an_earlier_boot(job.id)
+    finished = await jobs.refresh(jobs.get_ledger().get(job.id))
+    assert finished.state == "failed" and reason in finished.error
+
+
+async def test_an_already_rejected_first_turn_is_reported_in_the_creation_receipt(
+    rig: Rig, monkeypatch
+):
+    send = rig.service.send
+
+    async def rejected(session_id, *args, **kwargs):
+        rig.service.steps[session_id] = [["error"]]
+        turn_id = await send(session_id, *args, **kwargs)
+        await rig.service._running[session_id].task
+        return turn_id
+
+    monkeypatch.setattr(rig.service, "send", rejected)
+    result = await create(rig)
+    assert result["status"] == "created" and result["success"] is False
+    [receipt] = result["deliveries"]
+    assert receipt["status"] == "accepted" and receipt["turn_status"] == "failed"
+    assert "the CLI crashed" in receipt["error"]
+    await rig.settle()
+
+
+async def test_a_job_read_after_a_later_rejection_keeps_its_own_success(rig: Rig, app_chat):
+    result = await create(rig)
+    await rig.settle()
+    [receipt] = result["deliveries"]
+    sid = result["agents"][0]["terminal_id"].removeprefix("thread:")
+    rig.service.steps[sid] = [["error"]]
+    await rig.service.send(sid, "Run a different task")
+    await rig.settle()
+    _as_from_an_earlier_boot(receipt["job_id"])
+    job = await jobs.refresh(jobs.get_ledger().get(receipt["job_id"]))
+    assert job.state == "done" and job.summary == "done"
 
 
 async def test_a_question_is_reported_and_a_turn_the_person_takes_over_is_theirs(rig: Rig):
@@ -760,3 +870,530 @@ async def test_a_new_thread_comes_back_with_its_code_and_link(rig: Rig):
     assert agent["code"] == f"#{sid[:6]}"
     assert agent["link"].endswith(f"(thread:{sid})")
     await rig.settle()
+
+
+async def test_an_order_to_a_thread_is_recorded_and_judged_as_a_run(
+    rig: Rig, tmp_path, monkeypatch
+):
+    """The real hand-off path: the turn starts inside the send, the order is noted after it."""
+    from dodaios.orchestrator.verification import recorder as run_recorder
+    from dodaios.orchestrator.verification.store import ENDED, VerificationStore
+    from dodaios.rsi import harness_probe
+    from dodaios.rsi.harness_probe import Harness
+    from dodaios.rsi.policy import DEFAULT
+
+    monkeypatch.setattr(harness_probe, "for_runner", lambda runner: Harness(runner, "1.2.3", "1.2"))
+    store = VerificationStore(tmp_path / "verification.db")
+    made = run_recorder.RunRecorder(
+        store, rig.service, probe=lambda runner: Harness(runner, "1.2.3", "1.2")
+    )
+    rig.service.add_event_listener(made.on_event)
+    run_recorder.set_recorder(made)
+    try:
+        result = await create(rig, prompt="Fix the failing tests in tests/unit/test_app.py")
+        await rig.settle()
+        made.process_pending()
+        job_id = result["deliveries"][0]["job_id"]
+        run = store.get(job_id)
+        assert run is not None
+        assert run["state"] == ENDED
+        assert run["turn_status"] == "done"
+        assert run["session_id"] == rig.threads()[0].session_id
+        assert run["workdir"] == rig.workspace.folder
+        assert run["primary_domain"] == "testing"
+        assert run["turn_id"]
+        assert run["harness_version"] == "1.2.3"
+        # Judged under the factory policy, bound before the send: the folder is
+        # no repository, so nothing proves the work, and nothing held the
+        # lead's result back.
+        assert [s["step"] for s in store.steps(job_id)] == [
+            "bound", "turn_started", "turn_finished", "gates", "self_checks", "verdict",
+        ]
+        assert (run["policy_id"], run["verdict"]) == (DEFAULT.id, "unverified")
+        assert len(rig.results()) == 1
+    finally:
+        run_recorder.set_recorder(None)
+        store.close()
+
+
+# ------------------------------------------------- a worktree of its own per thread
+
+
+def _as_repository(folder: str) -> None:
+    import subprocess
+    from pathlib import Path
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=folder, check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    Path(folder, "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-q", "-m", "first")
+
+
+@pytest.fixture
+def own_worktrees(rig: Rig, tmp_path):
+    """The project is a repository, and the app gives each new thread a worktree."""
+    from dodaios.orchestrator.verification import workdir
+    from dodaios.orchestrator.verification.store import VerificationStore
+
+    _as_repository(rig.workspace.folder)
+    store = VerificationStore(tmp_path / "verification.db")
+    idle: dict[str, int] = {}
+    dirs = workdir.WorkDirs(
+        store,
+        thread_exists=lambda sid: rig.service.store.get_session(sid) is not None,
+        idle_ms=lambda sid: idle.get(sid, 0),
+        # The machine's own free space is not what these tests are about.
+        free_bytes=lambda _folder: 100 * 1024**3,
+    )
+    workdir.set_dirs(dirs)
+    try:
+        yield dirs, store, idle
+    finally:
+        workdir.set_dirs(None)
+        store.close()
+
+
+async def test_a_new_thread_works_in_a_worktree_of_its_own_and_is_told_so(
+    rig: Rig, own_worktrees, tmp_path
+):
+    from pathlib import Path
+
+    from dodaios.orchestrator.verification import recorder as run_recorder
+    from dodaios.rsi.harness_probe import Harness
+
+    _dirs, store, _idle = own_worktrees
+    made = run_recorder.RunRecorder(
+        store, rig.service, probe=lambda runner: Harness(runner, "1.2.3", "1.2")
+    )
+    rig.service.add_event_listener(made.on_event)
+    run_recorder.set_recorder(made)
+    project = rig.workspace.folder
+    try:
+        result = await create(
+            rig, agents=[{"cli": "Codex", "count": 2}],
+            prompt=f"Fix the value in {Path(project) / 'app.py'}",
+        )
+        await rig.settle()
+        made.process_pending()
+    finally:
+        run_recorder.set_recorder(None)
+
+    assert result["success"] is True, result
+    # The receipt still names the project; each agent's row names where it works.
+    assert result["folder"] == project
+    threads = {t.session_id: t for t in rig.threads()}
+    assert len(threads) == 2
+    folders = set()
+    for agent, delivery in zip(result["agents"], result["deliveries"], strict=True):
+        thread = threads[agent["terminal_id"].removeprefix("thread:")]
+        folder = Path(thread.cwd)
+        folders.add(thread.cwd)
+        assert folder.parent.resolve() == (Path(project) / ".worktrees").resolve()
+        assert agent["folder"] == thread.cwd
+        assert agent["branch"].startswith("agent/codex-")
+        assert (folder / "app.py").is_file()
+        [prompt] = [text for sid, text in rig.service.prompts if sid == thread.session_id]
+        assert prompt.startswith(f"Fix the value in {folder / 'app.py'}\n\n")
+        assert f"on the new branch `{agent['branch']}`: {thread.cwd}" in prompt
+        assert store.workdir(thread.cwd)["session_id"] == thread.session_id
+        # The run is on record as one with a checkout of its own.
+        run = store.get(delivery["job_id"])
+        assert run is not None
+        assert (run["workdir"], run["isolated"]) == (thread.cwd, 1)
+    assert len(folders) == 2
+
+
+async def test_a_thread_whose_worktree_was_put_away_has_it_back_for_its_next_turn(
+    rig: Rig, own_worktrees
+):
+    from pathlib import Path
+
+    from dodaios.orchestrator.verification.workdir import REST_AFTER_MS
+    from dodaios.rsi import repo_identity
+
+    dirs, _store, idle = own_worktrees
+    result = await create(rig)
+    target = result["agents"][0]["terminal_id"]
+    await rig.settle()
+    [thread] = rig.threads()
+    idle[thread.session_id] = REST_AFTER_MS
+    project = rig.workspace.folder
+    put_away = await asyncio.to_thread(dirs.sweep, repo_identity.repo_id(project), project)
+    assert put_away == [thread.cwd]
+    assert not await asyncio.to_thread(Path(thread.cwd).exists)
+
+    there: list[bool] = []
+
+    class Seen(list):
+        def append(self, item: Any) -> None:
+            there.append(Path(thread.cwd, "app.py").is_file())
+            super().append(item)
+
+    rig.service.prompts = Seen(rig.service.prompts)
+    receipt = await rig.orchestrator.run(
+        {"action": "send", "terminal_id": target, "prompt": "Also update the docs"}
+    )
+    await rig.settle()
+
+    assert receipt["status"] == "accepted", receipt
+    assert there == [True]
+
+
+async def test_a_project_that_is_no_repository_keeps_its_threads_in_the_folder(
+    rig: Rig, tmp_path
+):
+    """The worktree maker is on, the folder is not a repository: all as before."""
+    from dodaios.orchestrator.verification import workdir
+    from dodaios.orchestrator.verification.store import VerificationStore
+
+    store = VerificationStore(tmp_path / "verification.db")
+    workdir.set_dirs(workdir.WorkDirs(store, free_bytes=lambda _folder: 100 * 1024**3))
+    try:
+        result = await create(rig)
+        await rig.settle()
+    finally:
+        workdir.set_dirs(None)
+        store.close()
+    [thread] = rig.threads()
+    assert thread.cwd == rig.workspace.folder
+    assert "folder" not in result["agents"][0] and "branch" not in result["agents"][0]
+    assert rig.service.prompts == [(thread.session_id, "Fix the failing tests")]
+
+
+# ------------------------------------- checked runs: held or judged in the background
+
+
+def _checking(rig: Rig, own_worktrees, monkeypatch, *, hold: bool) -> Any:
+    """The app checks what each turn left; GitHub and the scan are stand-ins the test sets.
+
+    ``hold``: every run is bound to a policy that holds it (the old enforce
+    mode); else to the factory policy, which judges and holds nothing.
+    """
+    import json
+    from dataclasses import replace
+
+    from dodaios.orchestrator.verification import evidence, gates
+    from dodaios.orchestrator.verification import recorder as run_recorder
+    from dodaios.rsi import bind, harness_probe
+    from dodaios.rsi.harness_probe import Harness
+    from dodaios.rsi.policy import Policy
+
+    _dirs, store, _idle = own_worktrees
+    github = {
+        "now": evidence.Evidence("pr_open", "running", pr=4, reason="pull request #4 is open")
+    }
+    sent: list[tuple[str, str]] = []
+
+    def scan(row: dict[str, Any], _events: Any, **_kwargs: Any) -> Any:
+        # The agent committed a change in its own worktree.
+        return gates.GateResult(
+            gates.CLEAN,
+            area=gates.WorkArea(folder=row["workdir"], base=row["base_sha"], how="thread_worktree"),
+            tree_id=f"tree-{row.get('iteration') or 0}", files=["app.py"], added=1,
+            head_sha="c" * 40, committed=True,
+        )
+
+    def follow_up(session_id: str, prompt: str, _run_id: str, _output: int) -> str:
+        sent.append((session_id, prompt))
+        return "never-started"
+
+    policy = Policy(hold=hold)
+
+    def binding(_cell: str, _root: str) -> dict[str, Any]:
+        return {"policy_id": policy.id, "arm": "active", "policy_json": policy.to_text()}
+
+    monkeypatch.setattr(gates, "check_run", scan)
+    # The sender binds the policy before the order goes out (``bind.before_send``).
+    monkeypatch.setattr(bind, "binding_fields", binding)
+    monkeypatch.setattr(harness_probe, "for_runner", lambda runner: Harness(runner, "1.2.3", "1.2"))
+    made = run_recorder.RunRecorder(
+        store, rig.service, policy_for=binding,
+        probe=lambda runner: Harness(runner, "1.2.3", "1.2"),
+        read_evidence=lambda _repo, sha: replace(github["now"], head_sha=sha),
+        send_follow_up=follow_up,
+    )
+    rig.service.add_event_listener(made.on_event)
+    run_recorder.set_recorder(made)
+    return SimpleNamespace(recorder=made, store=store, github=github, sent=sent, json=json)
+
+
+@pytest.fixture
+def enforcing(rig: Rig, own_worktrees, monkeypatch):
+    from dodaios.orchestrator.verification import recorder as run_recorder
+
+    try:
+        yield _checking(rig, own_worktrees, monkeypatch, hold=True)
+    finally:
+        run_recorder.set_recorder(None)
+
+
+@pytest.fixture
+def judging(rig: Rig, own_worktrees, monkeypatch):
+    from dodaios.orchestrator.verification import recorder as run_recorder
+
+    try:
+        yield _checking(rig, own_worktrees, monkeypatch, hold=False)
+    finally:
+        run_recorder.set_recorder(None)
+
+
+async def test_with_the_factory_policy_the_result_is_told_at_once_and_judged_later(
+    rig: Rig, judging
+):
+    from dodaios.orchestrator.verification import evidence
+
+    judging.github["now"] = evidence.Evidence(
+        "pr_open", "failing", pr=4, failing=("unit",), reason="pull request #4 is open"
+    )
+    result = await create(rig)
+    await rig.settle()
+    judging.recorder.process_pending()
+    await rig.settle()
+    job_id = result["deliveries"][0]["job_id"]
+
+    # The lead hears the thread's own result when its turn ends, as without the record.
+    [told] = rig.results()
+    assert enforcing_free(judging.json.loads(told.report))
+    job = await jobs.refresh(jobs.get_ledger().get(job_id))
+    assert job.state == "done"
+    # The run was judged all the same; the follow-up order was withheld, not sent.
+    run = judging.store.get(job_id)
+    assert (run["state"], run["verdict"]) == ("ended", "failed")
+    assert "follow_up_withheld" in [s["step"] for s in judging.store.steps(job_id)]
+    assert judging.sent == []
+    assert len(rig.service.prompts) == 1
+
+
+def enforcing_free(material: dict[str, Any]) -> bool:
+    """A report that is the thread's own word, not a verdict of the app's check."""
+    return material["status"] == "completed" and not str(
+        material.get("evidence") or ""
+    ).startswith(("Checked by the app", "Not verified by the app"))
+
+
+async def test_with_enforced_checks_the_result_waits_for_the_apps_verdict(rig: Rig, enforcing):
+    from dodaios.orchestrator.verification import evidence
+
+    result = await create(rig)
+    await rig.settle()
+    enforcing.recorder.process_pending()
+    await rig.settle()
+    job_id = result["deliveries"][0]["job_id"]
+
+    # The turn is over, its checks still run: nothing is reported, the job runs on.
+    run = enforcing.store.get(job_id)
+    assert run["state"] == "checking"
+    assert rig.results() == []
+    job = await jobs.refresh(jobs.get_ledger().get(job_id))
+    assert job.state == "running"
+
+    enforcing.github["now"] = evidence.Evidence(
+        "merged", "passing", pr=4, reason="pull request #4 is merged"
+    )
+    enforcing.recorder.tick(run["evidence_due_ms"])
+    await rig.settle()
+
+    [told] = rig.results()
+    material = enforcing.json.loads(told.report)
+    assert material["status"] == "completed"
+    assert material["evidence"].startswith("Checked by the app")
+    assert "pull request #4 is merged" in material["evidence"]
+    job = await jobs.refresh(jobs.get_ledger().get(job_id))
+    assert (job.state, job.detail) == ("done", "verified")
+    assert enforcing.sent == []
+
+
+async def test_with_enforced_checks_a_failure_brings_one_order_and_no_report(rig: Rig, enforcing):
+    from dodaios.orchestrator.verification import evidence
+
+    enforcing.github["now"] = evidence.Evidence(
+        "pr_open", "failing", pr=4, failing=("unit",), reason="pull request #4 is open"
+    )
+    result = await create(rig)
+    await rig.settle()
+    enforcing.recorder.process_pending()
+    await rig.settle()
+
+    [(sid, prompt)] = enforcing.sent
+    assert sid == rig.threads()[0].session_id
+    assert "- unit" in prompt
+    assert rig.results() == []
+    job_id = result["deliveries"][0]["job_id"]
+    assert enforcing.store.get(job_id)["state"] == "running"
+    job = await jobs.refresh(jobs.get_ledger().get(job_id))
+    assert job.state == "running"
+
+
+# --------------------------------------------- a thread's job after an app restart
+
+
+@pytest.fixture
+def app_chat(rig: Rig, monkeypatch):
+    """The app's own chat service, as a rebuilt probe looks it up."""
+    monkeypatch.setattr(chat_threads, "_default_chat", lambda: rig.service)
+
+
+def _as_from_an_earlier_boot(job_id: str) -> None:
+    """What a restart leaves: the job's row from another boot, and no probe in memory."""
+    ledger = jobs.get_ledger()
+    with ledger._lock:
+        ledger._conn.execute("UPDATE jobs SET boot_id = 'earlier' WHERE id = ?", (job_id,))
+        ledger._conn.commit()
+    jobs._probes.pop(job_id, None)
+
+
+def test_the_wait_key_of_a_thread_turn_names_its_job():
+    from dodaios.agent_chat.parked_work import job_id_for_key
+
+    assert job_id_for_key("coding-thread:job_0123456789ab") == "job_0123456789ab"
+    assert job_id_for_key("coding-thread:") is None
+
+
+async def test_after_a_restart_the_job_of_a_thread_is_read_from_the_thread(rig: Rig, app_chat):
+    from dodaios.agent_chat.parked_work import _ledger_work
+
+    rig.service.hold = asyncio.Event()
+    result = await create(rig)
+    job_id = result["deliveries"][0]["job_id"]
+    _as_from_an_earlier_boot(job_id)
+    # The turn was carried across the restart and ends now.
+    rig.service.hold.set()
+    await rig.settle()
+
+    work = _ledger_work(f"coding-thread:{job_id}", "Codex")
+    assert work is not None
+    answer = await work.probe()
+
+    assert answer["status"] == "done", answer
+    job = jobs.get_ledger().get(job_id)
+    assert (job.state, job.boot_id) == ("done", "earlier")
+    assert "done" in (job.summary or "")
+
+
+async def test_after_a_restart_a_turn_that_never_came_back_is_interrupted(
+    rig: Rig, app_chat, monkeypatch
+):
+    # A thread at rest, and the job of a turn that died with the process.
+    result = await create(rig, prompt="")
+    sid = result["agents"][0]["terminal_id"].removeprefix("thread:")
+    jobs.start("ide_submission", job_id="job_lost00000001", target=f"thread:{sid}", title="x")
+    _as_from_an_earlier_boot("job_lost00000001")
+
+    # The first look waits: the turn host may still bring the turn back.
+    job = await jobs.refresh(jobs.get_ledger().get("job_lost00000001"))
+    assert job.state == "running"
+    monkeypatch.setattr(chat_threads, "_REATTACH_GRACE_S", 0.0)
+    job = await jobs.refresh(job)
+
+    assert job.state == "interrupted"
+    assert "did not come back" in (job.summary or "")
+
+
+async def test_after_a_restart_a_pane_submission_is_still_interrupted(rig: Rig):
+    jobs.start("ide_submission", job_id="job_pane000001", target="pane:t1", title="A pane")
+    _as_from_an_earlier_boot("job_pane000001")
+    job = await jobs.refresh(jobs.get_ledger().get("job_pane000001"))
+    assert job.state == "interrupted"
+
+
+async def test_before_the_chat_is_up_a_rebuilt_probe_says_nothing(rig: Rig, monkeypatch):
+    result = await create(rig, prompt="")
+    sid = result["agents"][0]["terminal_id"].removeprefix("thread:")
+    jobs.start("ide_submission", job_id="job_early0000001", target=f"thread:{sid}", title="x")
+    _as_from_an_earlier_boot("job_early0000001")
+
+    def not_up() -> Any:
+        raise RuntimeError("the web server is still starting")
+
+    monkeypatch.setattr(chat_threads, "_default_chat", not_up)
+    monkeypatch.setattr(chat_threads, "_REATTACH_GRACE_S", 0.0)
+    job = await jobs.refresh(jobs.get_ledger().get("job_early0000001"))
+    # Not "deleted", not "interrupted": it is simply not known yet.
+    assert job.state == "running"
+
+
+async def test_after_a_restart_the_wait_sees_a_carried_turn_move(rig: Rig, app_chat):
+    from dodaios.agent_chat.parked_work import _ledger_work
+
+    rig.service.hold = asyncio.Event()
+    result = await create(rig)
+    job_id = result["deliveries"][0]["job_id"]
+    _as_from_an_earlier_boot(job_id)
+    work = _ledger_work(f"coding-thread:{job_id}", "Codex")
+    assert work is not None
+
+    first = await work.probe()
+    [thread] = rig.threads()
+    turn_id = result["deliveries"][0]["turn_id"]
+    rig.service.store.append_event(
+        thread.session_id, make_event("assistant_text", {"turn_id": turn_id, "text": "still at it"})
+    )
+    second = await work.probe()
+
+    assert first["status"] == second["status"] == "running"
+    assert first["progress"] != second["progress"]
+    board = await rig.orchestrator.run({"action": "status"})
+    assert board["threads"][0]["state"] == "busy"
+    rig.service.hold.set()
+    await rig.settle()
+
+
+# ------------------------------------- an approved domain block in the first brief
+
+
+async def test_an_approved_domain_block_rides_in_the_first_brief_and_not_in_the_bubble(
+    rig: Rig, tmp_path, monkeypatch
+):
+    from dodaios.agent_chat.service import resolve_runner
+    from dodaios.orchestrator.verification import recorder as run_recorder
+    from dodaios.orchestrator.verification.store import VerificationStore
+    from dodaios.rsi import bind, domains, harness_probe, selector
+    from dodaios.rsi.policy import ACTIVE, Policy, PolicyStore, target_for
+
+    monkeypatch.setattr(
+        harness_probe, "for_runner", lambda runner: harness_probe.Harness(runner, "1.2.3", "1.2")
+    )
+    store = VerificationStore(tmp_path / "verification.db")
+    policies = PolicyStore(tmp_path / "rsi.db")
+    made = run_recorder.RunRecorder(store, rig.service)
+    rig.service.add_event_listener(made.on_event)
+    run_recorder.set_recorder(made)
+    bind.set_store(policies)
+    prompt = "Fix the failing tests"
+    cell = selector.cell_of({
+        "primary_domain": domains.pre_classify(prompt)[1], "model_requested": "",
+        "runner": resolve_runner("openai-codex", surface="agent"), "harness_line": "1.2",
+    })
+    block = "Run the tests that cover your change before you commit, and make them pass."
+    policies.write(target_for(cell, ACTIVE), Policy(domain_block=block).to_text())
+    try:
+        result = await create(rig, prompt=prompt)
+        await rig.settle()
+        made.process_pending()
+    finally:
+        bind.set_store(None)
+        run_recorder.set_recorder(None)
+
+    [(sid, sent)] = rig.service.prompts
+    assert sent == f"{prompt}\n\n{block}"
+    [shown] = [
+        e["payload"] for e in rig.service.store.list_events(sid) if e["kind"] == "user_message"
+    ]
+    # The bubble draws what was typed; the agent got the brief with the block.
+    assert shown["typed"] == prompt
+    assert shown["text"] == f"{prompt}\n\n{block}"
+    run = store.get(result["deliveries"][0]["job_id"])
+    assert run["policy_id"] == Policy(domain_block=block).id
+    store.close()
+    policies.close()
+
+
+async def test_without_a_run_recorder_the_brief_goes_out_as_the_lead_wrote_it(rig: Rig):
+    await create(rig)
+    await rig.settle()
+    assert [text for _sid, text in rig.service.prompts] == ["Fix the failing tests"]

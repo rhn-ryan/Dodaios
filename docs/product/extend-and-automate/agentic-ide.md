@@ -51,11 +51,11 @@ This documentation uses **Dodaios-Agents** for that separate feature.
 ## Open Your First Workspace
 
 1. Open **Agentic IDE** from the sidebar and choose **New workspace**.
-2. Select or paste the project folder. Agent briefs use this folder as context.
+2. Select or paste the project folder, or pick a GitHub repository under
+   **GitHub**. Agent briefs use this folder as context.
 3. Choose the workspace shape and number of panes.
 4. Assign an available coding CLI, optional account, and call-sign to each
-   pane. You can also choose a plain terminal for commands you want to type
-   yourself.
+   pane, or choose a plain terminal to type commands yourself.
 5. Review the plan, then choose **Open workspace**. Nothing starts before this
    confirmation.
 
@@ -70,9 +70,9 @@ files they wrote remain.
 
 Chat mode's provider picker lists the same coding CLIs the pane step does —
 Claude Code, Codex, OpenCode, Kimi Code, GLM Coding Plan, Grok Build,
-Antigravity and DeepSeek Harness — under **Coding CLIs**, each with the
-models, effort levels and permission modes that CLI actually takes. Every one
-of them answers in the chat itself: the reply, the model's reasoning where the
+Antigravity, DeepSeek Harness and Devin — under **Coding CLIs**, each with the
+models, effort levels and permission modes that CLI actually takes. Each
+answers in the chat itself: the reply, the model's reasoning where the
 CLI shares it, and each tool call with its result appear as rows in the
 conversation, never as a terminal. A CLI that keeps its own login (OpenCode,
 Kimi Code, DeepSeek Harness) shows as available once it is installed; GLM

@@ -3,6 +3,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentChatCatalog, AgentChatSession } from "@/lib/agentChatApi";
 import type { IdeProject } from "@/lib/agenticIdeApi";
+import { useEventStore } from "@/store/events";
+import { useThreadSearchStore } from "@/store/threadSearch";
+import { startCodingChat, startTeamChat } from "./startCodingChat";
 import { useIdeProjectsStore } from "@/store/ideProjects";
 import { useIdeThreadsStore } from "@/store/ideThreads";
 import { useThreadSubagentsStore } from "@/store/threadSubagents";
@@ -40,7 +43,7 @@ vi.mock("@/lib/chatLibraryApi", async (importOriginal) => ({
 
 import { ThreadView } from "./ThreadView";
 import { ThreadTree } from "./ThreadTree";
-import { useThreadChatStore } from "./threadModel";
+import { setDraggedThread, useThreadChatStore } from "./threadModel";
 
 class FakeSocket {
   static instances: FakeSocket[] = [];
@@ -120,6 +123,15 @@ describe("ThreadView", () => {
     expect(useIdeThreadsStore.getState().projectOf).toEqual({ s1: "p1" });
   });
 
+  it("names the agent's own shortcuts in the empty box", async () => {
+    api.fetchAgentChatCatalog.mockResolvedValue({ ...CATALOG, providers: [{ ...CATALOG.providers[0], typeahead: ["/", "@"] }] });
+    // A fresh draft reads the catalog again, now with this agent's shortcuts.
+    useThreadChatStore.getState().newChat();
+    render(<ThreadView onScreen />);
+    const box = screen.getByTestId("thread-composer-input");
+    await waitFor(() => expect(box.getAttribute("placeholder")).toBe("Ask anything. @ files, / commands"));
+  });
+
   it("starts a new thread on the agent and model the person picked last", async () => {
     localStorage.setItem("jarvis.ide.threadSeat.v1", JSON.stringify({ provider: "claude-api", model: "claude-opus-5-5", effort: "low", permissionMode: "default" }));
     render(<ThreadView onScreen />);
@@ -192,6 +204,70 @@ describe("ThreadView", () => {
       useThreadChatStore.getState().ingest({ seq: 1, ts_ms: 1000, kind: "user_message", payload: { text: "ultracode the migration" } });
     });
     await waitFor(() => expect(within(screen.getByTestId("thread-user-message")).getByTestId("magic-word").textContent).toBe("ultracode"));
+  });
+
+  it("names a thread dropped from the sidebar inside the sentence and sends it as that thread's link", async () => {
+    const other = sessionRow({ session_id: "s2", title: "Fix the login redirect after the OAuth callback" });
+    useIdeThreadsStore.setState({ selection: { projectId: "p1", sessionId: "s1" } });
+    api.fetchAgentChatSessions.mockResolvedValue([sessionRow(), other]);
+    render(<ThreadView onScreen />);
+    await waitFor(() => expect(useThreadChatStore.getState().draft.provider).toBe("claude-api"));
+    // The sidebar's list, which a drop reads the thread's title from.
+    act(() => { useThreadChatStore.setState({ sessions: [sessionRow(), other] }); });
+    const box = screen.getByTestId("thread-composer-input") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "wait for" } });
+    const drop = box.closest("[data-thread-mention-drop]") as HTMLElement;
+    const dataTransfer = {
+      types: ["application/x-jarvis-thread"], effectAllowed: "copyMove", dropEffect: "none",
+      getData: (type: string) => (type === "application/x-jarvis-thread" ? "s2" : ""),
+    };
+    fireEvent.dragEnter(drop, { dataTransfer });
+    fireEvent.dragOver(drop, { dataTransfer });
+    fireEvent.drop(drop, { dataTransfer });
+    // The whole title, drawn as a pill in the box.
+    expect(box.value).toBe("wait for @Fix the login redirect after the OAuth callback ");
+    const pill = within(screen.getByTestId("thread-composer-magic")).getByTestId("thread-mention");
+    expect(pill.textContent).toBe("@Fix the login redirect after the OAuth callback");
+
+    fireEvent.change(box, { target: { value: `${box.value}before you merge` } });
+    await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+    await waitFor(() => expect(api.sendAgentChatMessage).toHaveBeenCalled());
+    expect(api.sendAgentChatMessage.mock.calls[0][1]).toBe("wait for [Fix the login redirect after the OAuth callback](thread:s2) before you merge");
+  });
+
+  it("shows the box takes a thread while one is dragged, its own thread included", async () => {
+    useIdeThreadsStore.setState({ selection: { projectId: "p1", sessionId: "s1" } });
+    api.fetchAgentChatSessions.mockResolvedValue([sessionRow()]);
+    render(<ThreadView onScreen />);
+    await waitFor(() => expect(useThreadChatStore.getState().draft.provider).toBe("claude-api"));
+    act(() => { useThreadChatStore.setState({ sessions: [sessionRow()] }); });
+    expect(screen.queryByTestId("thread-mention-hint")).toBeNull();
+    act(() => setDraggedThread("s1"));
+    expect(screen.getByTestId("thread-mention-hint").textContent).toContain("Drop here to name this agent");
+    const box = screen.getByTestId("thread-composer-input") as HTMLTextAreaElement;
+    const dataTransfer = { types: ["application/x-jarvis-thread"], effectAllowed: "copyMove", dropEffect: "none", getData: () => "s1" };
+    fireEvent.drop(box.closest("[data-thread-mention-drop]") as HTMLElement, { dataTransfer });
+    expect(box.value).toBe("@fix the login test ");
+    act(() => setDraggedThread(null));
+    expect(screen.queryByTestId("thread-mention-hint")).toBeNull();
+    // Drafts outlive the view; the next test starts with an empty box.
+    fireEvent.change(box, { target: { value: "" } });
+  });
+
+  it("takes a named thread out whole with one Backspace", async () => {
+    useIdeThreadsStore.setState({ selection: { projectId: "p1", sessionId: "s1" } });
+    api.fetchAgentChatSessions.mockResolvedValue([sessionRow(), sessionRow({ session_id: "s2", title: "Login" })]);
+    render(<ThreadView onScreen />);
+    await waitFor(() => expect(useThreadChatStore.getState().draft.provider).toBe("claude-api"));
+    act(() => { useThreadChatStore.setState({ sessions: [sessionRow(), sessionRow({ session_id: "s2", title: "Login" })] }); });
+    const box = screen.getByTestId("thread-composer-input") as HTMLTextAreaElement;
+    const dataTransfer = { types: ["application/x-jarvis-thread"], effectAllowed: "copyMove", dropEffect: "none", getData: () => "s2" };
+    fireEvent.drop(box.closest("[data-thread-mention-drop]") as HTMLElement, { dataTransfer });
+    expect(box.value).toBe("@Login ");
+    fireEvent.change(box, { target: { value: "@Login" } });
+    box.setSelectionRange(6, 6);
+    fireEvent.keyDown(box, { key: "Backspace" });
+    expect(box.value).toBe("");
   });
 
   it("draws a slash command the agent knows in blue, in the box and in the sent message", async () => {
@@ -270,7 +346,53 @@ describe("ThreadView", () => {
     await waitFor(() => expect(screen.queryByTestId("thread-aside")).toBeNull());
   });
 
-  it("says a message reaches a Claude turn that only waits for its background tasks", async () => {
+  it("clears the thread on /clear: no message, the conversation gone, one line left", async () => {
+    useIdeThreadsStore.setState({ selection: { projectId: "p1", sessionId: "s1" } });
+    api.fetchAgentChatSessions.mockResolvedValue([sessionRow()]);
+    api.sendAgentChatMessage.mockResolvedValue({ turn_id: "", session_id: "s1", cleared: true });
+    render(<ThreadView onScreen />);
+    await waitFor(() => expect(useThreadChatStore.getState().draft.provider).toBe("claude-api"));
+    const store = useThreadChatStore.getState();
+    act(() => {
+      store.ingest({ seq: 1, ts_ms: 1000, kind: "user_message", payload: { text: "fix the login test" } });
+      store.ingest({ seq: 2, ts_ms: 1000, kind: "turn_started", payload: { turn_id: "t1", provider: "claude-api", model: "", effort: "high", runner: "claude-cli" } });
+      store.ingest({ seq: 3, ts_ms: 1500, kind: "assistant_text", payload: { turn_id: "t1", message_id: "m1", text: "The test passes now." } });
+      store.ingest({ seq: 4, ts_ms: 4000, kind: "turn_finished", payload: { turn_id: "t1", status: "done", duration_ms: 3000, usage: null, error: null } });
+    });
+    expect(screen.getByText("The test passes now.")).toBeTruthy();
+
+    const box = screen.getByTestId("thread-composer-input") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/clear" } });
+    await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+    await waitFor(() => expect(api.sendAgentChatMessage).toHaveBeenCalled());
+    expect(api.sendAgentChatMessage.mock.calls[0].slice(0, 2)).toEqual(["s1", "/clear"]);
+    expect(box.value).toBe("");
+    // The backend answers with the clear itself; the command is never a message.
+    act(() => {
+      store.ingest({ seq: 5, ts_ms: 5000, kind: "conversation_cleared", payload: {} });
+      store.ingest({ seq: 6, ts_ms: 5000, kind: "session_updated", payload: { title: "", vendor_session: "", cleared_seq: 5 } });
+    });
+    await waitFor(() => expect(screen.queryByText("The test passes now.")).toBeNull());
+    expect(screen.queryByTestId("thread-user-message")).toBeNull();
+    expect(screen.queryByTestId("thread-turn")).toBeNull();
+    expect(screen.getByTestId("thread-cleared").textContent).toBe("Conversation cleared");
+    expect(useThreadChatStore.getState().activeSessionId).toBe("s1");
+    expect(screen.queryByTestId("thread-stop")).toBeNull();
+  });
+
+  it("has nothing to clear in a thread that does not exist yet", async () => {
+    render(<ThreadView onScreen />);
+    await waitFor(() => expect(useThreadChatStore.getState().draft.cwd).toBe("/repo"));
+    const box = screen.getByTestId("thread-composer-input") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/clear" } });
+    await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+    expect(box.value).toBe("");
+    expect(api.createAgentChatSession).not.toHaveBeenCalled();
+    expect(api.sendAgentChatMessage).not.toHaveBeenCalled();
+    expect(screen.getByText(/What should we build in/)).toBeTruthy();
+  });
+
+  it("opens the box while a Claude turn only waits for its background tasks, and sends straight to it", async () => {
     useIdeThreadsStore.setState({ selection: { projectId: "p1", sessionId: "s1" } });
     api.fetchAgentChatSessions.mockResolvedValue([sessionRow()]);
     render(<ThreadView onScreen />);
@@ -283,10 +405,15 @@ describe("ThreadView", () => {
       store.ingest({ seq: 4, ts_ms: 1600, kind: "background_wait", payload: { turn_id: "t1", tasks: ["Watch the build"] } });
     });
     const box = screen.getByTestId("thread-composer-input");
-    await waitFor(() => expect(box.getAttribute("placeholder")).toBe("Queue a follow-up for when the agent is done"));
+    // Nothing to do but wait: the box reads as between turns, with the send arrow and no Stop.
+    await waitFor(() => expect(screen.queryByTestId("thread-stop")).toBeNull());
+    expect(box.getAttribute("placeholder")).not.toBe("Queue a follow-up for when the agent is done");
+    expect(screen.getByTestId("thread-send").getAttribute("aria-label")).toBe("Send message");
     fireEvent.change(box, { target: { value: "also run the linter" } });
     await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
     await waitFor(() => expect(api.sendAgentChatMessage.mock.calls[0]?.[1]).toBe("also run the linter"));
+    // Straight to the agent, never behind the turn.
+    expect(api.sendAgentChatMessage.mock.calls[0]?.[4]).toBeUndefined();
 
     // The server took it into the running turn, picture included: it shows there as the person's own line.
     act(() => {
@@ -298,6 +425,13 @@ describe("ThreadView", () => {
     const steered = screen.getByTestId("thread-steer-message");
     expect(steered.textContent).toBe("also run the linter");
     expect(within(steered).getByAltText("shot.png").getAttribute("src")).toBe("/files/shot.png");
+
+    // The agent wakes and works again: Stop is back and the next message waits.
+    act(() => {
+      store.ingest({ seq: 6, ts_ms: 1800, kind: "background_wait", payload: { turn_id: "t1", tasks: [] } });
+    });
+    await waitFor(() => expect(screen.getByTestId("thread-stop")).toBeTruthy());
+    expect(box.getAttribute("placeholder")).toBe("Queue a follow-up for when the agent is done");
   });
 
   it("queues a message typed while the agent works, with no pick to make", async () => {
@@ -392,15 +526,73 @@ describe("ThreadView", () => {
     fireEvent.click(button);
     await waitFor(() => expect(api.sendQueuedNow).toHaveBeenCalledWith("s1", "q1"));
   });
+
+  it("discovers and renders sub-agents for non-Claude runners via /sessions/{id}/subagents", async () => {
+    const agyCatalog: AgentChatCatalog = {
+      ...CATALOG,
+      providers: [
+        ...CATALOG.providers,
+        {
+          ...CATALOG.providers[0],
+          id: "antigravity", label: "Google Antigravity", family: "google", runner: "agy-cli",
+          agent: "antigravity", subagent_discovery: true,
+        },
+      ],
+    };
+    api.fetchAgentChatCatalog.mockResolvedValue(agyCatalog);
+    const agySession = sessionRow({ session_id: "s-agy", provider: "antigravity", vendor_session: "conv-root" });
+    api.fetchAgentChatSessions.mockResolvedValue([agySession]);
+    const origFetch = globalThis.fetch;
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/agent-chat/sessions/s-agy/subagents")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            agents: [{
+              thread_id: "sub-1", parent_thread_id: "conv-root", nickname: "DeepDive Auditor",
+              role: "research", path: "", prompt: "Audit code", model: "gemini-4-neon", runner: "agy-cli",
+              started_ms: 1100, updated_ms: 1500, status: "running", summary: "", events: [],
+            }],
+          }),
+        } as Response);
+      }
+      return origFetch(input);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    useIdeThreadsStore.setState({ selection: { projectId: "p1", sessionId: "s-agy" } });
+    useThreadChatStore.setState({ catalog: agyCatalog, activeSessionId: "s-agy", activeSession: agySession, sessions: [agySession] });
+    render(<ThreadView onScreen />);
+    const store = useThreadChatStore.getState();
+    act(() => {
+      store.ingest({ seq: 1, ts_ms: 1000, kind: "user_message", payload: { text: "spawn deepdive" } });
+      store.ingest({ seq: 2, ts_ms: 1000, kind: "turn_started", payload: { turn_id: "t1", provider: "antigravity", model: "gemini-4-neon", effort: "high", runner: "agy-cli" } });
+    });
+    const dock = await screen.findByTestId("thread-subagent-dock");
+    expect(dock.textContent).toContain("1 sub-agent");
+    expect(dock.textContent).toContain("1 working");
+    expect(useThreadSubagentsStore.getState().rows.map((r) => r.title)).toEqual(["DeepDive Auditor"]);
+  });
 });
 
 describe("ThreadTree", () => {
+  // These read a project's own rows: its folder is open, the thread view is what the
+  // main area shows, and the store holds the projects (the list reads them itself only
+  // while no coding view does). The same threads also stand under "Recent".
+  beforeEach(() => {
+    localStorage.setItem("jarvis.ide.threadExpansion.v2", JSON.stringify({ p1: true }));
+    useEventStore.setState({ activeSection: "agentic-ide" });
+    useIdeProjectsStore.setState({ viewLive: true });
+  });
+  afterEach(() => useEventStore.setState({ activeSection: "chats" }));
+  const own = () => within(screen.getByTestId("thread-project-p1"));
+
   it("lists a project's threads by the CLI's own title with the agent's mark", async () => {
     api.fetchAgentChatSessions.mockResolvedValue([sessionRow({ cli_title: "Fix login test" }), sessionRow({ session_id: "s2", cwd: "/elsewhere", title: "stray" })]);
     render(<ThreadTree />);
-    await waitFor(() => expect(screen.getByText("Fix login test")).toBeTruthy());
+    await waitFor(() => expect(own().getByText("Fix login test")).toBeTruthy());
     expect(screen.queryByText("stray")).toBeNull();
-    fireEvent.click(screen.getByText("Fix login test"));
+    fireEvent.click(own().getByText("Fix login test"));
     expect(useIdeThreadsStore.getState().selection).toEqual({ projectId: "p1", sessionId: "s1" });
     fireEvent.click(screen.getByTestId("thread-new-p1"));
     expect(useIdeThreadsStore.getState().selection).toEqual({ projectId: "p1", sessionId: null });
@@ -419,9 +611,9 @@ describe("ThreadTree", () => {
         title_match: false, title: "stray login", cwd: "/elsewhere", updated_ms: 1 },
     ]);
     render(<ThreadTree />);
-    await waitFor(() => expect(screen.getByText("Fix login test")).toBeTruthy());
+    await waitFor(() => expect(own().getByText("Fix login test")).toBeTruthy());
 
-    fireEvent.click(screen.getByTestId("thread-tree-search"));
+    act(() => useThreadSearchStore.getState().setOpen(true));
     const dialog = await screen.findByTestId("thread-search");
     // Empty, it lists the newest threads of the sidebar's projects.
     expect(within(dialog).getByTestId("thread-search-row-s2")).toBeTruthy();
@@ -443,7 +635,7 @@ describe("ThreadTree", () => {
     api.fetchAgentChatSessions.mockResolvedValue([sessionRow({ cli_title: "Fix login test" })]);
     useIdeThreadsStore.setState({ selection: { projectId: "p1", sessionId: "s1" } });
     render(<ThreadTree />);
-    await waitFor(() => expect(screen.getByText("Fix login test")).toBeTruthy());
+    await waitFor(() => expect(own().getByText("Fix login test")).toBeTruthy());
     fireEvent.contextMenu(screen.getByTestId("thread-row-s1"));
     fireEvent.click(screen.getByRole("menuitem", { name: /Archive/ }));
     expect(screen.queryByTestId("thread-row-s1")).toBeNull();
@@ -464,13 +656,13 @@ describe("ThreadTree", () => {
     ]);
     try {
       render(<ThreadTree />);
-      await waitFor(() => expect(screen.getByText("Fix login test")).toBeTruthy());
+      await waitFor(() => expect(own().getByText("Fix login test")).toBeTruthy());
       expect(screen.queryByText("Add a retry · Claude")).toBeNull();
       fireEvent.click(screen.getByTestId("team-thread-row-t1"));
       expect(useIdeThreadsStore.getState().selection).toEqual({ projectId: "p1", sessionId: null, team: "t1" });
       expect(screen.getByTestId("team-thread-row-t1").getAttribute("aria-current")).toBe("page");
       // The ordinary thread is no longer the one on screen.
-      expect(screen.getByText("Fix login test").closest("button")?.getAttribute("aria-current")).toBeNull();
+      expect(own().getByText("Fix login test").closest("button")?.getAttribute("aria-current")).toBeNull();
       fireEvent.click(screen.getByTestId("team-thread-new-p1"));
       expect(useIdeThreadsStore.getState().selection).toEqual({ projectId: "p1", sessionId: null, team: "new" });
     } finally {
@@ -501,54 +693,54 @@ describe("ThreadTree", () => {
     useIdeThreadsStore.setState({ selection: { projectId: "p1", sessionId: "s1" } });
     useThreadSubagentsStore.setState({ open: null });
     useThreadSubagentsStore.getState().publish("s1", [
-      { id: "a1", parentId: null, depth: 0, title: "Explore the auth code", agentType: "Explore", status: "running", waiting: false },
-      { id: "a2", parentId: "a1", depth: 1, title: "Read the tests", agentType: "", status: "done", waiting: false },
+      { id: "a1", parentId: null, depth: 0, title: "Explore the auth code", agentType: "Explore", model: "Haiku 5.5", status: "running", waiting: false },
+      { id: "a2", parentId: "a1", depth: 1, title: "Read the tests", agentType: "", model: "", status: "done", waiting: false },
     ]);
     render(<ThreadTree />);
-    await waitFor(() => expect(screen.getByText("Fix login test")).toBeTruthy());
-    const rows = screen.getAllByTestId("thread-tree-subagent");
+    await waitFor(() => expect(own().getByText("Fix login test")).toBeTruthy());
+    const rows = own().getAllByTestId("thread-tree-subagent");
     expect(rows.map((row) => row.textContent)).toEqual(["Explore the auth code", "Read the tests"]);
     expect(rows.map((row) => row.getAttribute("data-status"))).toEqual(["running", "done"]);
     expect(rows[1].style.paddingLeft).toBe("46px");
 
     fireEvent.click(rows[1]);
     expect(useThreadSubagentsStore.getState().open).toEqual({ sessionId: "s1", id: "a2" });
-    expect(screen.getAllByTestId("thread-tree-subagent")[1].getAttribute("aria-current")).toBe("page");
-    expect(screen.getByText("Fix login test").closest("button")?.getAttribute("aria-current")).toBe("true");
+    expect(own().getAllByTestId("thread-tree-subagent")[1].getAttribute("aria-current")).toBe("page");
+    expect(own().getByText("Fix login test").closest("button")?.getAttribute("aria-current")).toBe("true");
 
     // The thread's own row leads back to the main conversation.
-    fireEvent.click(screen.getByText("Fix login test"));
+    fireEvent.click(own().getByText("Fix login test"));
     expect(useThreadSubagentsStore.getState().open).toBeNull();
 
-    fireEvent.click(screen.getByTestId("thread-subagents-fold"));
-    expect(screen.queryAllByTestId("thread-tree-subagent")).toHaveLength(0);
-    fireEvent.click(screen.getByTestId("thread-subagents-fold"));
-    expect(screen.getAllByTestId("thread-tree-subagent")).toHaveLength(2);
+    fireEvent.click(own().getByTestId("thread-subagents-fold"));
+    expect(own().queryAllByTestId("thread-tree-subagent")).toHaveLength(0);
+    fireEvent.click(own().getByTestId("thread-subagents-fold"));
+    expect(own().getAllByTestId("thread-tree-subagent")).toHaveLength(2);
   });
 
   it("shows no sub-agent rows for a thread that is not the one on screen", async () => {
     api.fetchAgentChatSessions.mockResolvedValue([sessionRow({ cli_title: "Fix login test" })]);
     useIdeThreadsStore.setState({ selection: { projectId: "p1", sessionId: null } });
     useThreadSubagentsStore.getState().publish("s1", [
-      { id: "a1", parentId: null, depth: 0, title: "Explore", agentType: "", status: "running", waiting: false },
+      { id: "a1", parentId: null, depth: 0, title: "Explore", agentType: "", model: "", status: "running", waiting: false },
     ]);
     render(<ThreadTree />);
-    await waitFor(() => expect(screen.getByText("Fix login test")).toBeTruthy());
+    await waitFor(() => expect(own().getByText("Fix login test")).toBeTruthy());
     expect(screen.queryByTestId("thread-tree-subagents")).toBeNull();
     expect(screen.queryByTestId("thread-subagents-fold")).toBeNull();
   });
 
-  it("starts a thread or a team from the rows on top, in the project in view, and leads every thread with its agent's logo", async () => {
+  it("starts a thread or a team in the project in view, and leads every thread with its agent's logo", async () => {
     api.fetchAgentChatSessions.mockResolvedValue([sessionRow({ cli_title: "Fix login test" })]);
     render(<ThreadTree />);
-    await waitFor(() => expect(screen.getByText("Fix login test")).toBeTruthy());
+    await waitFor(() => expect(own().getByText("Fix login test")).toBeTruthy());
     const row = screen.getByTestId("thread-row-s1");
     const mark = await waitFor(() => within(row).getByTestId("agent-mark-claude"));
     const title = within(row).getByText("Fix login test");
     expect(mark.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    fireEvent.click(screen.getByTestId("thread-tree-new-thread"));
+    act(() => startCodingChat());
     expect(useIdeThreadsStore.getState().selection).toEqual({ projectId: "p1", sessionId: null });
-    fireEvent.click(screen.getByTestId("thread-tree-new-team"));
+    act(() => startTeamChat());
     expect(useIdeThreadsStore.getState().selection).toEqual({ projectId: "p1", sessionId: null, team: "new" });
   });
 
@@ -559,7 +751,7 @@ describe("ThreadTree", () => {
       sessionRow({ session_id: "s3", cli_title: "Works", running: true, pending_questions: [] }),
     ]);
     render(<ThreadTree />);
-    await waitFor(() => expect(screen.getByText("Asks")).toBeTruthy());
+    await waitFor(() => expect(own().getByText("Asks")).toBeTruthy());
     const mark = (id: string) => within(screen.getByTestId(`thread-row-${id}`));
     expect(mark("s1").getByRole("img", { name: "Waiting for your answer" })).toBeTruthy();
     expect(mark("s1").queryByRole("img", { name: "Working" })).toBeNull();
@@ -591,7 +783,7 @@ describe("ThreadTree", () => {
       sessionRow({ session_id: "s3", cli_title: "Yesterday B", updated_ms: yesterday.getTime() - 1 }),
     ]);
     render(<ThreadTree />);
-    await waitFor(() => expect(screen.getByText("Yesterday A")).toBeTruthy());
+    await waitFor(() => expect(own().getByText("Yesterday A")).toBeTruthy());
     const lines = screen.getAllByTestId("thread-day-line");
     expect(lines.map((line) => line.getAttribute("aria-label"))).toEqual(["Yesterday"]);
     const before = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);

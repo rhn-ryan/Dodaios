@@ -21,6 +21,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from dodaios.core.delegate_verify import DelegateRecord, Verification, verify_record
@@ -37,6 +38,13 @@ _RESOLVERS: dict[str, Callable[[str], Awaitable[Resolved]]] = {}
 
 def register_resolver(prefix: str, resolver: Callable[[str], Awaitable[Resolved]]) -> None:
     _RESOLVERS[prefix] = resolver
+
+
+def read_git(args: list[str], cwd: Path) -> str | None:
+    """The read-only git call the coding checks use (``agentic_ide.git_local.git_out``)."""
+    from dodaios.agentic_ide.git_local import git_out
+
+    return git_out(args, cwd)
 
 
 async def _resolve_coding(job_id: str, rest: str) -> DelegateRecord | str:
@@ -89,8 +97,7 @@ async def _resolve_artifact(job_id: str, rest: str) -> DelegateRecord | str:
 
 def _find_artifact_file(name: str, since_ms: int) -> str:
     """The newest deliverable called ``name`` a mission wrote after ``since_ms``."""
-    from dodaios.core.paths import repo_root
-    from dodaios.missions.isolation.worktree import resolve_readable_outputs_roots
+    from dodaios.core.paths import repo_root, resolve_readable_outputs_roots
 
     best: tuple[float, str] = (0.0, "")
     for root in resolve_readable_outputs_roots(repo_root()):
@@ -130,6 +137,16 @@ async def _resolve_ledger(job_id: str) -> Resolved:
             record.test_command = str(job.meta.get("test_command") or record.test_command)
             record.test_result = str(job.meta.get("test_result") or record.test_result)
         return record
+    if job.kind == "ide_submission" and job.target.startswith("thread:"):
+        from dodaios.briefs.acceptance import with_done_when
+        from dodaios.orchestrator.verification.verdict import for_job
+
+        recorded = await asyncio.to_thread(for_job, job_id)
+        # The order's own done-when points, checked when the turn ended
+        # (``dodaios.briefs.acceptance``), join what the run record says.
+        judged = await asyncio.to_thread(with_done_when, job_id, recorded)
+        if judged is not None:
+            return judged
     if job.kind == "society_assignment" and job.meta.get("event_id"):
         return await _resolve_society(job_id, str(job.meta["event_id"]))
     if job.kind == "artifact":
@@ -203,8 +220,8 @@ class VerifyDelegateTool:
                     success=True,
                     output={"job_id": job_id, "verdict": "unverified", "summary": record},
                 )
-            verification = await asyncio.to_thread(verify_record, record)
-        except Exception as exc:  # noqa: BLE001 - a broken check is reported, never a crash
+            verification = await asyncio.to_thread(verify_record, record, git_out=read_git)
+        except Exception as exc:  # broad-except: a broken check is reported, never a crash
             log.warning("verify_delegate failed for %s", job_id, exc_info=True)
             return ToolResult(success=False, output=None, error=f"Verification failed: {exc}")
         return ToolResult(success=True, output=verification.to_dict())

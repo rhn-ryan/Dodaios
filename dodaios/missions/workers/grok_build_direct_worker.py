@@ -1,7 +1,7 @@
 """GrokBuildDirectWorker — drive the official Grok Build ``grok`` CLI.
 
-Bills mission work against the user's SuperGrok / X Premium+ subscription
-(OAuth via ``~/.grok/auth.json``). Sibling of :class:`CodexDirectWorker` and
+Bills mission work against the user's Grok Build subscription
+(the login in ``~/.grok/auth.json``). Sibling of :class:`CodexDirectWorker` and
 :class:`GoogleCliWorker`.
 
 Headless invocation (official docs):
@@ -11,8 +11,9 @@ Headless invocation (official docs):
 
 The worker:
 
-* isolates ``GROK_HOME`` to an auth-only copy so user hooks/plugins from the
-  interactive TUI cannot run inside a mission;
+* isolates ``GROK_HOME`` so user hooks/plugins from the interactive TUI cannot
+  run inside a mission, and points ``GROK_AUTH_PATH`` at the person's own login
+  (a copy of a rotating login would sign them out);
 * drops ``XAI_API_KEY`` / ``GROK_API_KEY`` so the subscription login wins;
 * translates streaming-json NDJSON into the WorkerProtocol's Claude-shaped
   events so the Critic loop stays CLI-agnostic.
@@ -91,7 +92,7 @@ def _resolve_grok_binary() -> str | None:
         from dodaios.core.path_augment import ensure_cli_paths
 
         ensure_cli_paths()
-    except Exception as exc:  # noqa: BLE001 — PATH augmentation is best-effort
+    except Exception as exc:  # broad-except: PATH augmentation is best-effort
         logger.debug("CLI PATH augmentation failed during grok discovery: %s", exc)
     for name in ("grok", "grok.exe", "grok.cmd"):
         path = shutil.which(name)
@@ -142,13 +143,9 @@ def _build_grok_build_cmd(
 
 
 def _build_grok_build_env(base_env: dict[str, str]) -> dict[str, str]:
-    """Drop API keys so the SuperGrok login wins; isolate GROK_HOME."""
+    """Drop API keys so the subscription login wins; isolate GROK_HOME."""
     env = {k: v for k, v in base_env.items() if k not in _DROP_ENV}
-    isolated = prepare_worker_home()
-    if isolated is not None:
-        env["GROK_HOME"] = str(isolated)
-    else:
-        env["GROK_HOME"] = str(grok_home())
+    env.update(prepare_worker_home() or {"GROK_HOME": str(grok_home())})
     return env
 
 
@@ -295,7 +292,7 @@ class GrokBuildDirectWorker:
             if issued_here and broker_binding is not None:
                 try:
                     broker_binding.close()
-                except Exception:  # noqa: BLE001 - cleanup must not mask cancellation
+                except Exception:  # broad-except: cleanup must not mask cancellation
                     logger.exception(
                         "GrokBuildDirectWorker: broker binding cleanup failed"
                     )

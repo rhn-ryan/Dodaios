@@ -1,4 +1,6 @@
 import { create, type StoreApi, type UseBoundStore } from "zustand";
+import { draftFromSession, draftKey, readDraft, writeDraft, type ComposerDraft } from "./agentChatDraft";
+import { joinPeers, leavePeers, tellPeers, type StorePeer } from "./agentChatPeers";
 import { bindComposerDraftTarget, captureComposerDraftTarget, resetBlankComposerDraftTarget, type ComposerDraftTarget } from "@/components/agentchat/composerDrafts";
 import { discardHeldFiles, moveHeldFiles } from "@/components/agentchat/useChatAttachments";
 
@@ -29,6 +31,7 @@ import {
   type QuestionSubmitAnswer,
   resolveAgentChatPlan,
   type PlanDecision,
+  type PlanReviewPayload,
   type QuestionAnswerInput,
   sendAgentChatMessage,
   saveChatSelection,
@@ -47,13 +50,18 @@ import {
   type PatchSessionInput,
   type ProviderHealth,
 } from "@/lib/agentChatApi";
-import { EMPTY_TIMELINE, localStopEvent, markApprovalAnswering, noteApprovalRule, reduceEvent, reduceEvents, runningTurn, settleApproval, type Timeline, type TurnItem } from "@/components/agentchat/reduce";
+import { CONVERSATION_CLEARED, EMPTY_TIMELINE, localStopEvent, markApprovalAnswering, noteApprovalRule, reduceEvent, reduceEvents, runningTurn, settleApproval, type Timeline, type TurnItem } from "@/components/agentchat/reduce";
+import { isClearCommand } from "@/lib/threadClear";
 import { markAnswered } from "@/components/society/attention/attentionStore";
 import { openQuestionOf } from "@/components/agentchat/questions/questionModel";
 import { jitteredDelay, requestConnect } from "../lib/connectBudget";
 import { HISTORY_CHANGED, reuseHistoryRows } from "@/lib/historyRequests";
 import { outboxEntry, recordedEntries, type OutboxEntry } from "@/components/agentchat/outbox";
 import { bestModelId } from "@/lib/modelRanking";
+import { onLadder } from "@/lib/effortLadder";
+import { catalogRereads } from "@/lib/catalogRereads";
+
+export { draftKey, type ComposerDraft } from "./agentChatDraft";
 
 /**
  * The agent chat's store — one per SURFACE (`createAgentChatStore`).
@@ -80,19 +88,6 @@ import { bestModelId } from "@/lib/modelRanking";
  * otherwise. The one marked active on the Agents tab is the draft's default.
  */
 
-/**
- * Where the composer's draft survives a reload. The front page keeps the key
- * it has always had, so picks made before the surface split still load; an
- * IDE store gets its own so the two never overwrite each other's picks.
- */
-export function draftKey(surface: AgentChatSurface): string {
-  // v2 for the front page (2026-08-25): the v1 draft was written while the
-  // IDE's chat and the front page shared one store, so it carried the IDE's
-  // last folder and a vendor permission mode the Jarvis ladder does not know.
-  // A new key starts the Jarvis chat clean — the active brain, the home
-  // folder, the ladder's default — instead of on a coding session's picks.
-  return surface === "jarvis" ? "jarvis.agentChat.draft.v2" : `jarvis.agentChat.draft.${surface}.v1`;
-}
 /** First retry delay; each further failure doubles it under full jitter. */
 const RECONNECT_MS = 1500;
 /** Ceiling on the retry wait — a flat 1.5 s forever is a spin, not a retry. */
@@ -121,21 +116,6 @@ const LIST_RETRY_MS = 750;
 const OUTBOX_GIVE_UP_MS = 30_000;
 /** Focus and visibility events closer together than this resync only once. */
 const WAKE_RESYNC_MIN_MS = 3_000;
-
-export interface ComposerDraft {
-  provider: string;
-  accountId?: string;
-  model: string;
-  effort: string;
-  /** The coding CLI's speed tier (fast mode); empty or absent = standard. */
-  speed?: string;
-  permissionMode: string;
-  /** The permission mode to go back to when Plan is switched off. */
-  buildMode: string;
-  cwd: string;
-  /** The connected computer a new thread runs on; empty or absent = this computer. */
-  computerId?: string;
-}
 
 export interface ProviderOption extends AgentChatProvider {
   /** Usable right now: credential present (or keyless) and, for a CLI, installed. */
@@ -217,6 +197,7 @@ export interface AgentChatStore {
   locks?: Partial<Record<"provider" | "model" | "effort" | "permissionMode", string>>;
 
   loadCatalog: () => Promise<void>;
+  refreshCatalog: () => void; // a picker was opened: `loadCatalog`, unless it just ran
   loadSessions: () => Promise<void>;
   loadModels: (providerId: string) => Promise<void>;
   providerOptions: () => ProviderOption[];
@@ -247,7 +228,7 @@ export interface AgentChatStore {
    * the backend took the answer, or said nothing waits on it any more; any
    * other failure throws so the card can say why.
    */
-  decide: (approvalId: string, decision: ApprovalDecision, rule?: ApprovalRuleChoice, feedback?: string, edits?: Record<string, string>) => Promise<void>;
+  decide: (approvalId: string, decision: ApprovalDecision, rule?: ApprovalRuleChoice, feedback?: string, edits?: Record<string, string>, review?: PlanReviewPayload) => Promise<void>;
   /**
    * Turn an approval card into a standing rule after the fact ("Allow every
    * time", "Check with me every time"). The card shows it at once; throws so
@@ -276,37 +257,10 @@ export interface AgentChatStore {
    */
   answerByMessage?: (text: string) => Promise<boolean>;
   /** Answer a coding agent's plan card in the active session; throws so the card can say why. */
-  resolvePlan: (turnId: string, decision: PlanDecision, buildMode?: string) => Promise<void>;
+  resolvePlan: (turnId: string, decision: PlanDecision, buildMode?: string, review?: PlanReviewPayload) => Promise<void>;
   /** Tests and the socket: fold one event into the active timeline. */
   ingest: (event: AgentChatEvent) => void;
   disconnect: () => void;
-}
-
-function readDraft(key: string): ComposerDraft {
-  const empty: ComposerDraft = {
-    provider: "",
-    model: "",
-    effort: "",
-    permissionMode: "",
-    buildMode: "",
-    cwd: "",
-  };
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return empty;
-    const parsed = JSON.parse(raw) as Partial<ComposerDraft>;
-    return { ...empty, ...parsed };
-  } catch {
-    return empty;
-  }
-}
-
-function writeDraft(key: string, draft: ComposerDraft): void {
-  try {
-    window.localStorage.setItem(key, JSON.stringify(draft));
-  } catch {
-    /* storage blocked — the draft just does not survive a reload */
-  }
 }
 
 /**
@@ -317,7 +271,7 @@ function writeDraft(key: string, draft: ComposerDraft): void {
  */
 const LEAD_SESSION_KEY = "jarvis.agentChat.leadSession.v1";
 
-function readLeadSessionId(): string | null {
+export function readLeadSessionId(): string | null {
   try {
     return window.localStorage.getItem(LEAD_SESSION_KEY) || null;
   } catch {
@@ -399,14 +353,15 @@ export function joinProviderOptions(
     // A coding CLI the Agents tab has no card for — OpenCode, Kimi,
     // GLM Coding Plan, the DeepSeek harness — keeps its own login where
     // this app has no verified reader; installed is all it can know,
-    // and the live sweep says the rest.
+    // and the live sweep says the rest. Devin has no card either, but
+    // the catalog says whether it is signed in.
     const credentialed = p.keyless
       ? true
       : isApiRunner(p.runner)
         ? Boolean(row?.api_key_set ?? row?.key_set ?? p.api_key_set)
         : row
           ? Boolean(row.key_set)
-          : true;
+          : p.signed_in !== false;
     const installed = p.cli_installed === null ? true : p.cli_installed;
     return {
       ...p,
@@ -419,31 +374,11 @@ export function joinProviderOptions(
   });
 }
 
-/** A session patch the composer's draft must mirror. */
-function draftFromSession(session: AgentChatSession): ComposerDraft {
-  const plan = session.permission_mode === "plan";
-  return {
-    provider: session.provider,
-    accountId: session.account_id ?? "",
-    model: session.model,
-    effort: session.effort,
-    speed: session.speed ?? "",
-    permissionMode: session.permission_mode,
-    // In Plan the session itself says where Build returns to. One that kept
-    // none (a fork, a thread from a grid pane) shows the ladder's ask rung
-    // (`planReturnMode`), never another thread's mode.
-    buildMode: plan ? session.build_mode || "" : session.permission_mode,
-    cwd: session.cwd,
-    computerId: session.computer_id ?? "",
-  };
-}
-
 /**
  * One store per surface. Each holds its own socket, its own draft key and
  * its own session list, so the front page's chat and an IDE's coding
  * sessions can be open at the same time without sharing a connection.
  */
-/** `value` when the ladder offers it (or the ladder is unknown), else `fallback`. */
 /**
  * The mode an approved plan goes on in, as the permission pill shows it: the
  * draft's pick when the ladder offers it, else the ladder's first mode that is
@@ -456,12 +391,6 @@ export function planReturnMode(draft: Pick<ComposerDraft, "buildMode">, provider
   const picked = draft.buildMode && draft.buildMode !== "plan" ? draft.buildMode : "";
   if (offered.length === 0) return picked;
   return picked && offered.includes(picked) ? picked : offered[0];
-}
-
-function onLadder(value: string, ladder: readonly string[], fallback: string): string {
-  if (!value) return fallback;
-  if (ladder.length === 0) return value;
-  return ladder.includes(value) ? value : fallback;
 }
 
 /** How many left-behind transcripts the store keeps for an instant switch-back. */
@@ -531,46 +460,6 @@ function withRunning(session: AgentChatSession, timeline: Timeline, sentAtMs?: n
   return running === session.running ? session : { ...session, running };
 }
 
-/**
- * What one store tells the other stores of its surface. The IDE's thread list
- * reads the main thread store, while a side column runs its own store and
- * socket; without this the list kept a finished side thread's spinner until
- * its next poll.
- */
-interface StorePeer {
-  surface: AgentChatSurface;
-  /** Another store saw this session's turn start or end. */
-  patchRunning: (sessionId: string, running: boolean) => void;
-  /** Another store's list read: a report on the session this store has open. */
-  noteRows: (rows: AgentChatSession[]) => void;
-  /** The window came back (focus, visible, online): resync the open session now. */
-  wake: () => void;
-  refresh: () => void;
-}
-
-const storePeers = new Set<StorePeer>();
-let wakeListening = false;
-
-function wakePeers(): void {
-  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-  for (const peer of [...storePeers]) peer.wake();
-}
-
-function joinPeers(peer: StorePeer): void {
-  storePeers.add(peer);
-  if (wakeListening || typeof window === "undefined") return;
-  wakeListening = true;
-  window.addEventListener("focus", wakePeers);
-  window.addEventListener("online", wakePeers);
-  if (typeof document !== "undefined") document.addEventListener("visibilitychange", wakePeers);
-}
-
-function tellPeers(from: StorePeer, act: (peer: StorePeer) => void): void {
-  for (const peer of [...storePeers]) {
-    if (peer !== from && peer.surface === from.surface) act(peer);
-  }
-}
-
 export function createAgentChatStore(
   surface: AgentChatSurface,
   draftNamespace = "",
@@ -626,6 +515,7 @@ export function createAgentChatStore(
   };
 
   let catalogRequest = 0;
+  const rereads = catalogRereads(() => void chatStore.getState().loadCatalog());
   const patchQueues = new Map<string, Promise<void>>();
   const patchRevisions = new Map<string, number>();
   type SendLane = { tail: Promise<unknown>; pending: number; sessionId: string | null; draftTarget?: ComposerDraftTarget };
@@ -790,7 +680,10 @@ export function createAgentChatStore(
           const base = afterSeq > 0 ? prev.timeline : EMPTY_TIMELINE;
           const tl = reduceEvents(base, frame.events ?? []);
           const session = aligned(frame.session, tl);
-          const sessions = prev.sessions.map((row) => row.session_id === session.session_id ? aligned(row, tl) : row);
+          const sessions = prev.sessions.map((row) => {
+            if (row.session_id !== session.session_id) return row;
+            return surface === "agent" ? { ...row, ...session } : aligned(row, tl);
+          });
           set({
             activeSession: session,
             sessions: sessions.some((row, index) => row !== prev.sessions[index]) ? sessions : prev.sessions,
@@ -869,6 +762,11 @@ export function createAgentChatStore(
         resync();
         void st.loadSessions();
       },
+      credentialsChanged: () => {
+        if (!get().catalog) return;
+        // The sweep kept its answer from before the sign-in: read it fresh.
+        void get().loadCatalog().then(() => (surface === "society" ? undefined : get().loadHealth(true)));
+      },
       refresh: () => {
         void get().loadSessions();
       },
@@ -897,12 +795,15 @@ export function createAgentChatStore(
       outbox: [],
       lastError: null,
 
+      refreshCatalog: rereads.refresh,
       loadCatalog: async () => {
         const requestId = ++catalogRequest;
         const revision = selectionRevision;
         const sessionId = get().activeSessionId;
         try {
-          if (surface === "jarvis" && !sessionId) await selectionWrite;
+          // Wait for a pick still on its way, not for its outcome: a refused
+          // one already said so in `lastError`.
+          if (surface === "jarvis" && !sessionId) await selectionWrite.catch(() => undefined);
           const [raw, connections] = await Promise.all([
             fetchAgentChatCatalog(surface, { sessionId: sessionId ?? undefined, cwd: get().draft.cwd || undefined }),
             fetchAgentConnections().catch(() => [] as AgentConnectionRow[]),
@@ -931,6 +832,7 @@ export function createAgentChatStore(
             })),
           };
           set({ catalog, connections, catalogStale: false, catalogError: null, backendOutdated });
+          rereads.loaded(Boolean(raw.models_loading));
           if (!backendOutdated) writeCatalogSnapshot(surface, { catalog, connections });
           // Deliberately not awaited: the sweep reads CLI logins and can take
           // a moment. It never sends a request to a provider — the dots show
@@ -948,9 +850,12 @@ export function createAgentChatStore(
             draft = { ...draft, provider: catalog.selection.provider, model: catalog.selection.model, effort: catalog.selection.effort, accountId: catalog.selection.account_id ?? "" };
           }
           const known = options.find((o) => o.id === draft.provider);
+          // An open coding thread's snapshot owns its runner and model, even
+          // when the runner disappears or has not yet reported a model.
+          const keepThreadSeat = surface === "agent" && Boolean(sessionId);
           if (!known) {
             const pick = options.find((o) => o.active && o.connected) ?? options.find((o) => o.connected) ?? options[0];
-            if (pick) {
+            if (pick && !keepThreadSeat) {
               draft = {
                 provider: pick.id,
                 model: pick.default_model,
@@ -966,7 +871,7 @@ export function createAgentChatStore(
               // A pick saved before models were chosen by name ("" = the
               // provider's default) settles on the row's model. The brain's own
               // selection is the person's and stays as saved.
-              model: draft.model || catalog.selection ? draft.model : known.default_model, // (model set) or (brain selection) keeps the pick
+              model: keepThreadSeat || catalog.selection ? draft.model : draft.model || known.default_model,
               effort: onLadder(draft.effort, known.effort_levels, known.default_effort),
               // A stored mode the row's ladder does not offer (a vendor word
               // from before the unified ladder, a pick made on another
@@ -1035,6 +940,11 @@ export function createAgentChatStore(
               ? sessions.map((row) => row.session_id === sid ? align(row) : row)
               : sessions;
             const shared = reuseHistoryRows(state.sessions, next, (row) => row.session_id);
+            // A linked thread can open before either its list row or its
+            // socket snapshot arrives. The first row supplies its own seat.
+            const opening = surface === "agent" && sid && !state.activeSession
+              ? shared.find((row) => row.session_id === sid) : undefined;
+            if (opening) return { sessions: shared, activeSession: opening, draft: draftFromSession(opening) };
             const active = state.activeSession && state.activeSession.session_id === sid
               ? align(state.activeSession)
               : state.activeSession;
@@ -1191,6 +1101,10 @@ export function createAgentChatStore(
           // The mode the pill shows. One the ladder no longer offers (an old
           // thread's acceptEdits) would be refused by the session route.
           const back = planReturnMode(st.draft, st.providerById(st.draft.provider));
+          // Before the catalog has arrived there is no ladder to read and no
+          // pick to go back to: an empty mode would be refused as well, so
+          // Plan stays on until the ladder is known.
+          if (!back) return;
           await st.setDraft({ permissionMode: back });
         }
       },
@@ -1251,6 +1165,11 @@ export function createAgentChatStore(
           activeSessionId: sessionId,
           // The list row may be from before the cached turn ended (or began).
           activeSession: row ? aligned(row, timeline) : null,
+          // A thread opened from the list already has a runner and model
+          // before its transcript arrives. Never paint the previous seat.
+          ...(surface === "agent" && {
+            draft: row ? draftFromSession(row) : { ...prev.draft, provider: "", model: "" },
+          }),
           timeline,
           opening: known === null,
           busy: (sendLanes.get(sessionId)?.pending ?? 0) > 0,
@@ -1311,6 +1230,13 @@ export function createAgentChatStore(
         // Enter is a complete gesture — but never nothing at all.
         if (!content && attachments.length === 0) return "failed";
         const st = get();
+        // The turns already on screen: none of them is this message's turn.
+        const turnsBefore = new Set(st.timeline.items.flatMap((item) => item.type === "turn" ? [item.id] : []));
+        // "/clear" in a coding thread starts its conversation over: no message
+        // is written for it, so none is drawn on its way either.
+        const clears = surface === "agent" && attachments.length === 0 && isClearCommand(content);
+        // A thread that does not exist yet has nothing to clear.
+        if (clears && !st.activeSessionId && newChatLane.pending === 0) return "sent";
         const lane = st.activeSessionId
           ? sendLanes.get(st.activeSessionId) ?? { ...emptySendLane(), sessionId: st.activeSessionId }
           : newChatLane;
@@ -1323,13 +1249,16 @@ export function createAgentChatStore(
         lane.pending += 1;
         // The message shows in the chat now, not when the backend has
         // prepared its turn and the socket brought it back a second later.
-        const outgoing = isVisible() ? outboxEntry(lane.sessionId, content, attachments, Date.now()) : null;
+        const outgoing = isVisible() && !clears ? outboxEntry(lane.sessionId, content, attachments, Date.now()) : null;
         set({ busy: true, lastError: null, ...(outgoing ? { outbox: [...(get().outbox ?? []), outgoing] } : {}) });
         // Serialize transport admission, not agent execution. A second send
         // shares an unfinished session creation and reaches the server in order.
         const submission = previous.catch(() => undefined).then(async () => {
         try {
-          await selectionWrite;
+          // A pick still on its way lands first. One the server refused was
+          // already reported and must not fail this message too: it used to
+          // fail every send after it with the same error, until a reload.
+          await selectionWrite.catch(() => undefined);
           if (!lane.sessionId) {
             const d = st.draft;
             const session = await createAgentChatSession({
@@ -1373,16 +1302,23 @@ export function createAgentChatStore(
           // waiting in a queue is drawn there, never as a message of its own.
           if (outgoing && (sent.ritual || sent.steered || sent.queued || sent.side_thread || sent.aside)) dropOutgoing(outgoing.id);
           else if (outgoing) setTimeout(() => dropOutgoing(outgoing.id), OUTBOX_GIVE_UP_MS);
-          if (sent.ritual || sent.aside) {
-            // The message was a ritual's phrase or a side question (/btw): its
-            // card is the answer and no turn is on the way, so nothing here
-            // pretends one is.
+          if (sent.ritual || sent.aside || sent.cleared) {
+            // The message was a ritual's phrase, a side question (/btw) or a
+            // thread's /clear: its card (or the emptied thread) is the answer
+            // and no turn is on the way, so nothing here pretends one is.
             if (surface === "jarvis") writeDraft(DRAFT_KEY, st.draft);
             return isVisible() ? "sent" as const : "stale" as const;
           }
           // The message is in: its turn is on the way even before the socket
           // says so, and the stop control and the row's spinner show it.
-          sentAt.set(sid, Date.now());
+          // Unless the socket was quicker and the turn already started: its
+          // `turn_started` cleared the mark, and one set now would keep the
+          // finished turn "working" for the whole grace (stop control and
+          // spinner up to a minute after the answer).
+          const started = Boolean(sent.turn_id) && get().activeSessionId === sid
+            && !turnsBefore.has(sent.turn_id)
+            && get().timeline.items.some((item) => item.type === "turn" && item.id === sent.turn_id);
+          if (!started) sentAt.set(sid, Date.now());
           if (get().activeSessionId === sid) {
             set((state) => {
               const active = state.activeSession ? aligned(state.activeSession, state.timeline) : null;
@@ -1439,7 +1375,7 @@ export function createAgentChatStore(
         }
       },
 
-      decide: async (approvalId, decision, rule, feedback, edits) => {
+      decide: async (approvalId, decision, rule, feedback, edits, review) => {
         const sid = get().activeSessionId;
         if (!sid) return;
         let outcome: string = decision;
@@ -1447,7 +1383,8 @@ export function createAgentChatStore(
         // the roster now, not when the backend's confirmation arrives.
         set({ timeline: markApprovalAnswering(get().timeline, approvalId, true) });
         try {
-          if (rule) await resolveAgentChatApproval(sid, approvalId, decision, rule, undefined, edits);
+          if (review) await resolveAgentChatApproval(sid, approvalId, decision, undefined, feedback, edits, review);
+          else if (rule) await resolveAgentChatApproval(sid, approvalId, decision, rule, undefined, edits);
           else if (edits && Object.keys(edits).length) await resolveAgentChatApproval(sid, approvalId, decision, undefined, undefined, edits);
           else if (feedback?.trim()) await resolveAgentChatApproval(sid, approvalId, decision, undefined, feedback);
           else await resolveAgentChatApproval(sid, approvalId, decision);
@@ -1528,15 +1465,20 @@ export function createAgentChatStore(
         }
       },
 
-      resolvePlan: async (turnId, decision, buildMode) => {
+      resolvePlan: async (turnId, decision, buildMode, review) => {
         const sid = get().activeSessionId;
         if (!sid) throw new Error("no open chat");
-        await resolveAgentChatPlan(sid, turnId, decision, buildMode);
+        if (review) await resolveAgentChatPlan(sid, turnId, decision, buildMode, review);
+        else await resolveAgentChatPlan(sid, turnId, decision, buildMode);
       },
 
       ingest: (event) => {
         const st = get();
         const tl = reduceEvent(st.timeline, event);
+        if (event.payload?.voice_transcript) {
+          if (tl !== st.timeline) set({ timeline: tl });
+          return;
+        }
         const patch: Partial<AgentChatStore> = {};
         if (tl !== st.timeline) patch.timeline = tl;
         let session = st.activeSession;
@@ -1548,16 +1490,16 @@ export function createAgentChatStore(
         }
         const sid = st.activeSessionId;
         if (sid && event.kind === "turn_started") sentAt.delete(sid);
-        // The stop control reads this flag. The turn's own end is in the
-        // timeline now; leave the flag on and the arrow never comes back.
-        // The row is patched here and now too, not left to the list read
-        // below, which can still meet the backend before the turn left it.
         if (sid) {
           if (session && session.session_id === sid) {
             const next = aligned(session, tl);
             if (next !== session) patch.activeSession = next;
           }
-          const sessions = st.sessions.map((row) => row.session_id === sid ? aligned(row, tl) : row);
+          const sessions = st.sessions.map((row) => {
+            if (row.session_id !== sid) return row;
+            const updated = surface === "agent" && tl.sessionPatch ? { ...row, ...tl.sessionPatch } : row;
+            return aligned(updated, tl);
+          });
           if (sessions.some((row, index) => row !== st.sessions[index])) patch.sessions = sessions;
         }
         if (Object.keys(patch).length === 0) return;
@@ -1566,12 +1508,13 @@ export function createAgentChatStore(
           const running = runningForTimeline(tl, true, { sentAtMs: sentAt.get(sid) }) === true;
           announceRunning(sid, running);
         }
-        if (event.kind === "turn_finished" || event.kind === "user_message") {
+        // A cleared thread may have given up the title its first message gave it.
+        if (event.kind === "turn_finished" || event.kind === "user_message" || event.kind === CONVERSATION_CLEARED) {
           invalidateAgentChatSessions();
           void st.loadSessions();
           // Every other list of this surface (the thread list, when this is a
           // side column's store) reads again too; one shared request serves them.
-          if (event.kind === "turn_finished") tellPeers(peer, (other) => other.refresh());
+          if (event.kind === "turn_finished" || event.kind === CONVERSATION_CLEARED) tellPeers(peer, (other) => other.refresh());
         }
       },
 
@@ -1579,9 +1522,10 @@ export function createAgentChatStore(
         closeSocket();
         // A side column's store goes away with its column; it rejoins on its
         // next connect or list read if it is used again.
-        storePeers.delete(peer);
+        leavePeers(peer);
         if (listRetry !== null) clearTimeout(listRetry);
         listRetry = null;
+        rereads.stop();
         set({ socketState: "idle" });
       },
     };

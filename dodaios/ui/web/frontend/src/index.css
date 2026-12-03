@@ -494,6 +494,16 @@ label,
 .dark .code-block-body .shiki span {
   background-color: transparent !important;
 }
+/* The line a file reference pointed at (CodeBlock `markLine`, the side
+   panel's File tab). Plain CSS for the same reason: Shiki writes the class
+   at runtime. The second selector outranks the transparent rule above. */
+.code-line-marked,
+.dark .code-block-body .shiki span.code-line-marked {
+  display: inline-block;
+  min-width: 100%;
+  background-color: rgb(var(--accent-rgb) / 0.14) !important;
+  box-shadow: inset 2px 0 0 rgb(var(--accent-rgb) / 0.85);
+}
 
 /* xterm.js viewport scrollbar — PLAIN (non-@layer) CSS on purpose. Tailwind
    tree-shakes `@layer utilities` by class usage, and `.xterm-viewport` is
@@ -545,9 +555,9 @@ label,
   height: 0;
 }
 
-/* The icon rail (the deck's dock and the collapsed sidebar) scrolls when the
-   window is shorter than its column of icons, but shows no bar: a 10 px thumb
-   inside a 64 px rail would sit on the icons themselves. Top-level for the
+/* The sidebar's icon rail scrolls when the window is shorter than its column
+   of icons, but shows no bar: a thumb inside a 52 px rail would sit on the
+   icons themselves, and the native one brings its arrow buttons. Top-level for the
    same reason as the rules above. */
 .dock-rail-scroller {
   overscroll-behavior: contain;
@@ -557,6 +567,42 @@ label,
 .dock-rail-scroller::-webkit-scrollbar {
   width: 0;
   height: 0;
+}
+
+/* The sidebar's list: a thin thumb while the pointer is over it (or focus is
+   inside), nothing otherwise. The `*` rule at the top sets the standard
+   scrollbar properties, and those switch the ::-webkit-scrollbar rules off,
+   which brings the native arrow buttons back on Windows; `auto` hands the bar
+   over to the rules below. Chromium (WebView2 too) does not repaint a thumb
+   whose colour changes on :hover, so the scroller itself is hidden and its
+   content shown: the bar alone follows the scroller's visibility. Its room is
+   always kept, so rows are as wide as the head's and do not move when it
+   appears. Top-level for the same reason as the rules above. */
+.sidebar-list-scroller {
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  visibility: hidden;
+}
+
+.sidebar-list-scroller > *,
+.sidebar-list-scroller:hover,
+.sidebar-list-scroller:focus-within {
+  visibility: visible;
+}
+
+@supports selector(::-webkit-scrollbar) {
+  .sidebar-list-scroller {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+}
+
+.sidebar-list-scroller::-webkit-scrollbar {
+  width: 8px;
+}
+
+.sidebar-list-scroller::-webkit-scrollbar-thumb {
+  border-width: 2px;
 }
 
 /* While a boundary is being dragged, the terminal inside a pane keeps the size
@@ -857,12 +903,12 @@ label,
     --info-foreground: 0 0% 100%;
 
     /* --- An agent's presence on a node it is building ---------------------
-       (components/nodes/live, docs/node-live-build.md). Black and white like
-       the rest of the app: near-black ink on paper, the name tag an inverted
-       pill. A second agent at work gets a muted tint of its own, set inline;
-       one agent is always this ink. No hue, no glow. */
-    --presence-ink: 0 0% 9%; /* cursor, frame, tag ground */
-    --presence-on-ink: 0 0% 98%; /* tag text, cursor rim */
+       (components/nodes/live, docs/node-live-build.md). The frame and the
+       skeletons are black and white like the rest of the app. The agent's
+       arrow and its tag (society/card/AgentArrow) are dark with a white rim in
+       both themes, under a glow in the signal colour (--accent). A second
+       agent at work gets a muted tint of its own for its glow and frame. */
+    --presence-ink: 0 0% 9%; /* the frame */
     --presence-frame-alpha: 0.55;
     --presence-pill-bg: 0 0% 100%;
     --presence-pill-ink: 0 0% 25%;
@@ -1060,9 +1106,8 @@ label,
     --info: 212 100% 62%; /* = --accent: one signal hue carries counts and hints too */
     --info-foreground: 0 0% 100%;
 
-    /* An agent's presence: near-white ink on charcoal, the tag a light pill. */
+    /* An agent's presence: a near-white frame on charcoal. */
     --presence-ink: 0 0% 96%;
-    --presence-on-ink: 0 0% 9%;
     --presence-frame-alpha: 0.6;
     --presence-pill-bg: 0 0% 11%;
     --presence-pill-ink: 0 0% 78%;
@@ -1272,11 +1317,9 @@ textarea:not(:focus)::selection {
   }
 
   /*
-   * The reading surface under the gray window bar.
-   *
-   * The fill, the stroke and the corner are one box, so the line bends with
-   * the corner instead of staying square while the fill curves under it.
-   * Children are clipped to that same corner.
+   * The reading surface under the window bar. Its corner is square: its top
+   * line and the one over the sidebar's list are one straight line across
+   * the window (2026-12-01; it was rounded before).
    */
   .jarvis-sheet {
     min-width: 0;
@@ -1284,7 +1327,6 @@ textarea:not(:focus)::selection {
     overflow: hidden;
     border-top: 1px solid hsl(var(--border));
     border-left: 1px solid hsl(var(--border));
-    border-top-left-radius: 12px;
     background: hsl(var(--background));
   }
 

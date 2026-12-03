@@ -6,8 +6,9 @@ import inspect
 import re
 
 from dodaios.core.agent_brief import AGENT_BRIEF_RULE
+from dodaios.core.live_config import LiveConfig
 from dodaios.live import native
-from dodaios.live.config import LiveConfig
+from dodaios.live.config import build_session_config
 from dodaios.live.coordination import (
     NAMED_TOOLS,
     ON_SCREEN_RULE,
@@ -36,8 +37,10 @@ def test_the_rules_spell_out_the_argument_a_small_model_has_to_pass():
 
 
 def _wire(**profile) -> dict:
-    return LiveConfig(configured=True, backend_model="chosen-model", **profile).session_config(
-        language="en", tools=[]
+    return build_session_config(
+        LiveConfig(configured=True, backend_model="chosen-model", **profile),
+        language="en",
+        tools=[],
     )
 
 
@@ -79,11 +82,16 @@ def test_the_executing_model_knows_the_status_board_on_every_engine():
     assert 'conversation_rules("your tools")' in source
 
 
-def test_a_brief_asks_the_agent_to_report_status_decisions_and_blockers():
-    rule = AGENT_BRIEF_RULE.lower()
-    assert "report back what changed" in rule
-    assert "any decision the user has to make" in rule
-    assert "when blocked, report that too" in rule
+def test_an_agent_is_asked_to_report_outcome_decisions_and_what_is_open():
+    # No longer asked for in each brief: it is one of the standing rules every
+    # agent Dodaios starts gets once (``dodaios.briefs.standing``).
+    from dodaios.briefs.standing import WORK_ORDER_RULES
+
+    rules = WORK_ORDER_RULES.lower()
+    assert "report for a reader who saw none of your work" in rules
+    assert "any decision the person has to make" in rules
+    assert "what is open" in rules
+    assert "report back" not in AGENT_BRIEF_RULE.lower()
 
 
 def test_the_prompts_leave_room_for_tools_and_history_on_small_wires():
@@ -92,3 +100,40 @@ def test_the_prompts_leave_room_for_tools_and_history_on_small_wires():
     wire = _wire()
     prompts = wire["instructions"] + wire["delegation"]["responses"]["instructions"]
     assert len(prompts.encode("utf-8")) < 20_000
+
+
+def test_every_live_engine_is_told_how_to_talk():
+    from dodaios.live.coordination import CALL_MANNER
+
+    assert CALL_MANNER in conversation_rules("the backend")
+    assert CALL_MANNER in conversation_rules("your tools")
+    for behaviour in (
+        "no recap of earlier talk and no menu",
+        "Answer what was asked in your first sentence",
+        "never a tally of everything you can see",
+        "gets a fresh look before you answer",
+        "requested until a receipt says it runs",
+        "never the internal error text",
+        "never ask whether to continue, wait or go deeper",
+    ):
+        assert behaviour in CALL_MANNER, behaviour
+
+
+def test_one_misheard_utterance_does_not_move_the_call_to_another_language():
+    from dodaios.live.coordination import LANGUAGE_RULE_AUTO
+
+    wire = build_session_config(
+        LiveConfig(configured=True, backend_model="chosen-model"), language="auto", tools=[]
+    )
+    assert LANGUAGE_RULE_AUTO in wire["instructions"]
+    assert "does not change it" in LANGUAGE_RULE_AUTO
+    # A pinned language still wins over the rule.
+    assert LANGUAGE_RULE_AUTO not in _wire()["instructions"]
+
+
+def test_the_executing_model_answers_the_question_not_the_status_board():
+    from dodaios.live.coordination import SPOKEN_RESULT_RULE
+
+    backend = _wire()["delegation"]["responses"]["instructions"]
+    assert SPOKEN_RESULT_RULE in backend
+    assert "not everything a tool returned" in SPOKEN_RESULT_RULE

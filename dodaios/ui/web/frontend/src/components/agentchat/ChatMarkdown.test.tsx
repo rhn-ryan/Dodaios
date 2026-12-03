@@ -1,9 +1,18 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChatMarkdown, mediaKind, normalizeMediaMarkup, safeMediaUrl } from "./ChatMarkdown";
-import { PictureDisplayContext } from "./MediaPreview";
+import { isRemoteMedia, PictureDisplayContext } from "./MediaPreview";
 
-afterEach(cleanup);
+// The diagram library needs a real layout engine; what it is asked to draw is checked here.
+const renderMermaid = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/mermaidRender", () => ({ renderMermaid }));
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  renderMermaid.mockReset();
+});
 
 describe("chat visual fences", () => {
   it.each(["HTML", "htm", "text/html"])("previews %s instead of leaving source", async language => {
@@ -13,8 +22,10 @@ describe("chat visual fences", () => {
 
   it.each(["SVG", "xml", "image/svg+xml", ""])("previews SVG with the %s label", async language => {
     render(<ChatMarkdown text={`\`\`\`${language}\n<svg width="80" height="40"><rect width="80" height="40"/></svg>\n\`\`\``} />);
-    const image = await screen.findByTestId("inline-svg");
-    expect(decodeURIComponent(image.getAttribute("src")!)).toContain('xmlns="http://www.w3.org/2000/svg"');
+    const frame = await screen.findByTestId("inline-html-frame");
+    // Drawn in the sandboxed frame, and able to scale down to the conversation's width.
+    expect(frame.getAttribute("srcdoc")).toContain('<svg viewBox="0 0 80 40" width="80" height="40">');
+    expect((await screen.findByTestId("rendered-fence")).getAttribute("data-language")).toBe("svg");
   });
 
   it.each(["~~~", "````", "```"])("preserves HTML media during streaming in %s fences", async marker => {
@@ -23,9 +34,51 @@ describe("chat visual fences", () => {
     expect(normalizeMediaMarkup(text)).toBe(text);
     expect(normalizeMediaMarkup(text + marker)).toBe(text + marker);
     const { rerender } = render(<ChatMarkdown text={text} />);
-    expect((await screen.findByTestId("inline-html-frame")).getAttribute("srcdoc")).toContain(code);
+    // Still being written: its place is held, no half-drawn markup and no code.
+    expect(await screen.findByTestId("rendered-fence-pending")).toBeTruthy();
+    expect(screen.queryByTestId("inline-html-frame")).toBeNull();
+    expect(screen.queryByText(/chart\.png/)).toBeNull();
     rerender(<ChatMarkdown text={text + marker} />);
-    expect(screen.getByTestId("inline-html-frame").getAttribute("srcdoc")).toContain(code);
+    expect((await screen.findByTestId("inline-html-frame")).getAttribute("srcdoc")).toContain(code);
+    expect(screen.queryByTestId("rendered-fence-pending")).toBeNull();
+  });
+
+  it("holds only the block that is still being written", async () => {
+    const done = "```svg\n<svg viewBox=\"0 0 4 4\"><title>Done</title></svg>\n```";
+    render(<ChatMarkdown text={`${done}\n\nNext:\n\n\`\`\`html\n<div>half`} />);
+    expect(await screen.findByTestId("rendered-fence-pending")).toBeTruthy();
+    expect((await screen.findAllByTestId("rendered-fence")).map(fence => fence.getAttribute("data-language"))).toEqual(["svg"]);
+  });
+
+  it("draws a block the answer never closed once it stands still", async () => {
+    vi.useFakeTimers();
+    render(<ChatMarkdown text={"```html\n<div>Never closed</div>"} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(screen.queryByTestId("inline-html-frame")).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    vi.useRealTimers();
+    expect((await screen.findByTestId("inline-html-frame")).getAttribute("srcdoc")).toContain("Never closed");
+  });
+
+  it("draws a mermaid block as a diagram, with its text behind Source", async () => {
+    renderMermaid.mockResolvedValue('<svg viewBox="0 0 10 10" id="diagram"><g/></svg>');
+    render(<ChatMarkdown text={"```mermaid\nflowchart LR\n  A --> B\n```"} />);
+    const frame = await screen.findByTestId("inline-html-frame");
+    expect(renderMermaid.mock.calls[0][0]).toBe("flowchart LR\n  A --> B");
+    expect(frame.getAttribute("srcdoc")).toContain('id="diagram"');
+    // Drawn in the app's own colours, so it sits on the conversation's surface.
+    expect(frame.getAttribute("data-look")).toBe("themed");
+    const fence = screen.getByTestId("rendered-fence");
+    expect(fence.getAttribute("data-language")).toBe("mermaid");
+    fireEvent.click(within(fence).getByRole("button", { name: "Source" }));
+    expect(within(fence).getByText(/A --> B/)).toBeTruthy();
+  });
+
+  it("leaves a mermaid block that is no diagram as the code it is", async () => {
+    renderMermaid.mockRejectedValue(new Error("Parse error"));
+    render(<ChatMarkdown text={"```mermaid\nnot a diagram\n```"} />);
+    expect(await screen.findByText("not a diagram")).toBeTruthy();
+    expect(screen.queryByTestId("rendered-fence")).toBeNull();
   });
 
   it("gives fenced code its language and a copy button", async () => {
@@ -49,10 +102,10 @@ describe("chat visual fences", () => {
 
 describe("shared chat media", () => {
   it("renders every image and video in a mixed response", () => {
-    const { container } = render(<ChatMarkdown text={'![First](https://example.test/a.png)\n\n![Second](https://example.test/b.webp)\n\n[Clip](https://example.test/video.mp4)\n\n[Audio](https://example.test/audio.mp3)'} />);
+    const { container } = render(<ChatMarkdown text={'![First](/api/media/a.png)\n\n![Second](/api/media/b.webp)\n\n[Clip](/api/media/video.mp4)\n\n[Audio](/api/media/audio.mp3)'} />);
     expect(screen.getAllByRole("img")).toHaveLength(2);
     const video = container.querySelector("video")!;
-    expect(video.getAttribute("src")).toBe("https://example.test/video.mp4");
+    expect(video.getAttribute("src")).toBe("/api/media/video.mp4");
     expect(video.hasAttribute("controls")).toBe(true);
     expect(video.hasAttribute("autoplay")).toBe(false);
     expect(video.getAttribute("preload")).toBe("metadata");
@@ -67,13 +120,13 @@ describe("shared chat media", () => {
   });
 
   it("honors an extensionless video URL without altering its signed query", () => {
-    const url = "https://example.test/object?signature=a%2Bb#jarvis-media=video%2Fmp4";
+    const url = "/api/media/object?signature=a%2Bb#jarvis-media=video%2Fmp4";
     render(<ChatMarkdown text={`[Video](<${url}>)`} />);
     expect(screen.getByLabelText("Video").getAttribute("src")).toBe(url);
   });
 
   it("renders a video even when a provider used Markdown image syntax", () => {
-    const { container } = render(<ChatMarkdown text="![Movie](https://example.test/movie.webm)" />);
+    const { container } = render(<ChatMarkdown text="![Movie](/api/media/movie.webm)" />);
     expect(container.querySelector("video")).toBeTruthy();
     expect(container.querySelector("img")).toBeNull();
   });
@@ -86,16 +139,16 @@ describe("shared chat media", () => {
   });
 
   it("opens images in an accessible viewer", () => {
-    render(<ChatMarkdown text="![Photo](https://example.test/photo.png)" />);
+    render(<ChatMarkdown text="![Photo](/api/media/photo.png)" />);
     fireEvent.click(screen.getByRole("button", {name:"Enlarge Photo"}));
-    expect(within(screen.getByRole("dialog")).getByRole("img").getAttribute("src")).toBe("https://example.test/photo.png");
+    expect(within(screen.getByRole("dialog")).getByRole("img").getAttribute("src")).toBe("/api/media/photo.png");
   });
 
   it("lists a picture as its download link where the transcript lists files, and still plays a video", () => {
     const base = "/api/outputs/run/files/tasks/chat/artifacts/files/photo.png/download";
     const { container } = render(
       <PictureDisplayContext.Provider value="files">
-        <ChatMarkdown text={`![Photo](${base})\n\n[Clip](https://example.test/video.mp4)`} />
+        <ChatMarkdown text={`![Photo](${base})\n\n[Clip](/api/media/video.mp4)`} />
       </PictureDisplayContext.Provider>,
     );
     expect(container.querySelector("img")).toBeNull();
@@ -104,29 +157,29 @@ describe("shared chat media", () => {
   });
 
   it("shows an explicit error and retains access to a failed video", () => {
-    render(<ChatMarkdown text="[Clip](https://example.test/clip.mp4)" />);
+    render(<ChatMarkdown text="[Clip](/api/media/clip.mp4)" />);
     fireEvent.error(screen.getByLabelText("Clip"));
     expect(screen.getByRole("status").textContent).toContain("cannot be loaded or played");
-    expect(screen.getByRole("link", {name:/Open file/}).getAttribute("href")).toBe("https://example.test/clip.mp4");
+    expect(screen.getByRole("link", {name:/Open file/}).getAttribute("href")).toBe("/api/media/clip.mp4");
   });
 
   it("retries a changed source without retaining the previous error", () => {
-    const {rerender} = render(<ChatMarkdown text="![Photo](https://example.test/old.png)" />);
+    const {rerender} = render(<ChatMarkdown text="![Photo](/api/media/old.png)" />);
     fireEvent.error(screen.getByRole("img"));
-    rerender(<ChatMarkdown text="![Photo](https://example.test/new.png)" />);
-    expect(screen.getByRole("img").getAttribute("src")).toBe("https://example.test/new.png");
+    rerender(<ChatMarkdown text="![Photo](/api/media/new.png)" />);
+    expect(screen.getByRole("img").getAttribute("src")).toBe("/api/media/new.png");
   });
 
   it("preserves playback when streamed text and another image arrive", () => {
-    const text = "[Clip](https://example.test/clip.mp4)";
+    const text = "[Clip](/api/media/clip.mp4)";
     const {rerender} = render(<ChatMarkdown text={text} />);
     (screen.getByLabelText("Clip") as HTMLVideoElement).currentTime = 1.25;
-    rerender(<ChatMarkdown text={text + "\n\nMore text.\n\n![Photo](https://example.test/photo.png)"} />);
+    rerender(<ChatMarkdown text={text + "\n\nMore text.\n\n![Photo](/api/media/photo.png)"} />);
     expect((screen.getByLabelText("Clip") as HTMLVideoElement).currentTime).toBe(1.25);
   });
 
   it("retries without changing a signed media URL", () => {
-    const url = "https://example.test/clip.mp4?signature=abc";
+    const url = "/api/media/clip.mp4?signature=abc";
     render(<ChatMarkdown text={`[Clip](${url})`} />);
     fireEvent.error(screen.getByLabelText("Clip"));
     fireEvent.click(screen.getByRole("button", {name:"Retry"}));
@@ -134,10 +187,77 @@ describe("shared chat media", () => {
   });
 
   it("recognizes safe HTML media tags without running their handlers", () => {
-    const {container} = render(<ChatMarkdown text={'<video controls><source src="https://example.test/clip.mp4" type="video/mp4"></video>\n\n<img src="https://example.test/photo.png" onerror="alert(1)" alt="Photo">'} />);
+    const {container} = render(<ChatMarkdown text={'<video controls><source src="/api/media/clip.mp4" type="video/mp4"></video>\n\n<img src="/api/media/photo.png" onerror="alert(1)" alt="Photo">'} />);
     expect(container.querySelector("video")).toBeTruthy();
     expect(screen.getByRole("img").hasAttribute("onerror")).toBe(false);
     expect(container.querySelector("script")).toBeNull();
+  });
+
+  it("loads nothing from a remote address: a picture, a video and a sound are links that open in the browser", () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({ opened: true }) }));
+    vi.stubGlobal("fetch", fetchMock);
+    const picture = "https://example.test/a.png?d=c2VjcmV0";
+    const { container } = render(<ChatMarkdown text={[
+      `![Chart](${picture})`,
+      "![Movie](https://example.test/movie.webm)",
+      "[Clip](https://example.test/video.mp4)",
+      "[Audio](https://example.test/audio.mp3)",
+      '<video controls><source src="https://example.test/tag.mp4" type="video/mp4"></video>',
+      '<img src="https://example.test/tag.png" alt="Tag">',
+    ].join("\n\n")} />);
+    // No element that would fetch: the answer was drawn and no host was asked.
+    expect(container.querySelector("img, video, audio, source, iframe")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    const media = screen.getAllByTestId("chat-media");
+    expect(media).toHaveLength(6);
+    for (const item of media) expect(item.getAttribute("data-remote")).toBe("true");
+    // The link says where it leads before the click, and opens it outside the window.
+    const link = screen.getByRole("link", { name: /Chart/ });
+    expect(link.getAttribute("title")).toBe(picture);
+    expect(link.hasAttribute("download")).toBe(false);
+    fireEvent.click(link);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith("/api/settings/open-external", expect.objectContaining({
+      body: JSON.stringify({ url: picture }),
+    }));
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    "//example.test/a.png",
+    "http://example.test/a.png",
+    "HTTPS://EXAMPLE.TEST/a.png",
+  ])("treats %s as remote however it is written", url => {
+    const { container } = render(<ChatMarkdown text={`![Chart](<${url}>)`} />);
+    expect(container.querySelector("img")).toBeNull();
+    expect(screen.getByTestId("chat-media").getAttribute("data-remote")).toBe("true");
+  });
+
+  it("tells what the app serves from what another host serves", () => {
+    for (const own of ["/api/media/a.png", "/api/outputs/run/files/a.png/download", `${window.location.origin}/api/media/a.png`, "data:image/png;base64,AAAA"]) {
+      expect(isRemoteMedia(own), own).toBe(false);
+    }
+    // A leading slash is not enough: these begin like a path of the app and lead to another host.
+    for (const other of ["https://example.test/a.png", "//example.test/a.png", "/\\example.test/a.png", "\\\\example.test\\a.png", "http://localhost.example.test/a.png", "http://[bad"]) {
+      expect(isRemoteMedia(other), other).toBe(true);
+    }
+  });
+
+  it("still draws a picture inside the text itself and one the app serves", () => {
+    const pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    render(<ChatMarkdown text={`![Inline](${pixel})\n\n![Stored](/api/media/photo.png)`} />);
+    expect(screen.getAllByRole("img").map(image => image.getAttribute("src"))).toEqual([pixel, "/api/media/photo.png"]);
+  });
+
+  it("lists a remote video as a link where the transcript lists files too", () => {
+    const { container } = render(
+      <PictureDisplayContext.Provider value="files">
+        <ChatMarkdown text={"[Clip](https://example.test/video.mp4)\n\n![Photo](https://example.test/photo.png)"} />
+      </PictureDisplayContext.Provider>,
+    );
+    expect(container.querySelector("img, video")).toBeNull();
+    expect(screen.getByRole("link", { name: /Clip/ }).getAttribute("href")).toBe("https://example.test/video.mp4");
+    expect(screen.getByRole("link", { name: /Photo/ }).getAttribute("href")).toBe("https://example.test/photo.png");
   });
 
   it("does not turn HTML code examples into media tags", () => {
@@ -192,6 +312,54 @@ describe("shared chat media", () => {
       body: JSON.stringify({ url: "https://example.test/notes" }),
     }));
     vi.unstubAllGlobals();
+  });
+});
+
+describe("a page an answer shows", () => {
+  const stored = "/api/outputs/chat-media-abc/files/tasks/chat/artifacts/files/media.html/download?disposition=inline";
+  const page = "<!doctype html><html><head><title>Inner</title></head><body><h1>Latency</h1><script>go()</script></body></html>";
+
+  it("draws the stored page in the sandboxed frame, not as a picture and not as a page of the app", async () => {
+    const fetched = vi.fn(async () => new Response(page));
+    vi.stubGlobal("fetch", fetched);
+    const { container } = render(<ChatMarkdown text={`Here it is:\n\n![Latency report](<${stored}>)`} />);
+    const frame = await screen.findByTestId("inline-html-frame");
+    expect(fetched).toHaveBeenCalledWith(stored);
+    expect(frame.getAttribute("srcdoc")).toContain("<h1>Latency</h1>");
+    expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(frame.getAttribute("data-scripts")).toBe("off");
+    expect(frame.hasAttribute("src")).toBe(false);
+    expect(container.querySelector("img")).toBeNull();
+    // The answer's own words for it are the caption; its scripts wait for a click.
+    const fence = screen.getByTestId("rendered-fence");
+    expect(within(fence).getByText("Latency report")).toBeTruthy();
+    expect(within(fence).getByTestId("inline-html-run-scripts")).toBeTruthy();
+    expect(within(fence).getByTestId("page-download").getAttribute("href")).toBe(stored);
+    // A figure cannot stand inside a paragraph.
+    expect(fence.closest("p")).toBeNull();
+  });
+
+  it("says so when the stored page cannot be read", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("gone", { status: 404 })));
+    render(<ChatMarkdown text={`![Report](<${stored}>)`} />);
+    expect(await screen.findByRole("status")).toBeTruthy();
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("cannot be loaded"));
+    expect(screen.queryByTestId("inline-html-frame")).toBeNull();
+  });
+
+  it("lists the page as a file where the transcript lists files", () => {
+    const fetched = vi.fn();
+    vi.stubGlobal("fetch", fetched);
+    render(<PictureDisplayContext.Provider value="files"><ChatMarkdown text={`![Report](<${stored}>)`} /></PictureDisplayContext.Provider>);
+    expect(screen.getByRole("link", { name: /Report/ }).getAttribute("href")).toBe(stored);
+    expect(fetched).not.toHaveBeenCalled();
+  });
+
+  it("draws only what the chat stored itself", () => {
+    expect(mediaKind(stored)).toBe("page");
+    expect(mediaKind("https://example.test/index.html")).toBeNull();
+    expect(mediaKind("/api/outputs/run-1/files/report.html/download")).toBeNull();
+    expect(mediaKind("/api/outputs/chat-media-abc/files/tasks/chat/artifacts/files/media.png/download")).toBe("image");
   });
 });
 
@@ -250,12 +418,42 @@ describe("web links in an answer", () => {
     vi.unstubAllGlobals();
   });
 
-  it("draws a globe when the site has no logo", async () => {
+  it("draws a globe when a named site's logo does not load", async () => {
     const { resetLinkIconsForTests } = await import("./WebLink");
     resetLinkIconsForTests();
-    render(<ChatMarkdown text="[Somewhere](https://nologo.example/)" />);
+    render(<ChatMarkdown text="[Repo](https://github.com/Dodaios/Dodaios)" />);
     fireEvent.error(screen.getByTestId("web-link-icon"));
     expect(screen.getByTestId("web-link-globe")).toBeTruthy();
+    expect(screen.queryByTestId("web-link-icon")).toBeNull();
+    resetLinkIconsForTests();
+  });
+
+  it.each([
+    "https://nologo.example/",
+    "https://docs.python.org/3/library/re.html",
+    // What an answer wrote into a name: no logo is asked for, so the name goes nowhere.
+    "https://c2vjcmv0lxrva2vu.collect.example.net/x",
+    "https://github.com.example.net/x",
+    "https://a.b.wikipedia.org/wiki/X",
+  ])("draws a globe and asks for no logo for %s", async url => {
+    const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({ opened: true }) }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ChatMarkdown text={`[Somewhere](${url})`} />);
+    const link = screen.getByTestId("web-link");
+    expect(within(link).getByTestId("web-link-globe")).toBeTruthy();
+    // The card on the pointer names the address and asks for no logo either.
+    fireEvent.mouseEnter(link.parentElement!);
+    const card = await screen.findByTestId("web-link-card");
+    expect(within(card).getByTestId("web-link-globe")).toBeTruthy();
+    expect(document.querySelector("img")).toBeNull();
+    expect(screen.queryByTestId("web-link-icon")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("draws a sub-domain of a named site with that site's logo", () => {
+    render(<ChatMarkdown text="[Turing](https://en.wikipedia.org/wiki/Alan_Turing)" />);
+    expect(screen.getByTestId("web-link-icon").getAttribute("src")).toBe("/api/link-icon?host=wikipedia.org");
   });
 
   it("keeps bold words inside a link", () => {

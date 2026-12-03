@@ -1,5 +1,6 @@
 /**
- * The provider page: a Live calls tab on OpenAI GPT-Live, and an Agents tab
+ * The provider page: a Live calls tab on the realtime providers (GPT-Live and
+ * the rest), and an Agents tab
  * with one entry per company — any number on at once, each reached by its
  * subscription or its key — beside the selected company's settings.
  */
@@ -7,20 +8,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-const voiceMode = vi.hoisted(() => ({
-  mode: "realtime",
-  realtimeAvailable: true,
-  setMode: (() => undefined) as (mode: string) => void,
-}));
 vi.mock("@/hooks/useVoiceMode", () => ({
   useVoiceMode: () => ({
-    mode: voiceMode.mode,
-    realtimeAvailable: voiceMode.realtimeAvailable,
+    realtimeAvailable: true,
     statusKnown: true,
-    setMode: voiceMode.setMode,
-    saveError: null,
     isLoading: false,
-    isSaving: false,
     sessionActive: false,
   }),
 }));
@@ -41,7 +33,10 @@ const PROVIDERS = [
   { id: "claude-api", label: "Claude (API-Key)", tier: "brain", auth_mode: "api_key", secret_keys: ["anthropic_api_key"], secrets_set: {}, configured: false, active: false, billing: "api" },
   { id: "claude-cli", label: "Claude (Anthropic subscription)", tier: "brain", auth_mode: "claude_cli", secret_keys: [], secrets_set: {}, configured: true, active: false, billing: "subscription" },
   { id: "gemini", label: "Google Gemini", tier: "brain", auth_mode: "api_key", secret_keys: ["gemini_api_key"], secrets_set: { gemini_api_key: true }, configured: true, active: false, billing: "api" },
+  { id: "openai-live", label: "GPT-Live", tier: "realtime", configuration_surface: "live", auth_mode: "api_key", secret_keys: [], secrets_set: {}, configured: true, active: false, billing: "api" },
   { id: "gemini-live", label: "Gemini Live", tier: "realtime", auth_mode: "api_key", secret_keys: ["realtime_gemini_api_key"], secrets_set: {}, configured: true, active: true, billing: "api" },
+  { id: "grok-realtime", label: "xAI Grok Live", tier: "realtime", auth_mode: "api_key", secret_keys: ["grok_api_key"], secrets_set: { grok_api_key: true }, configured: true, active: false, billing: "api" },
+  { id: "openai-tts", label: "OpenAI TTS", tier: "tts", auth_mode: "api_key", secret_keys: ["openai_api_key"], secrets_set: { openai_api_key: true }, configured: true, active: true, billing: "api" },
 ].map((p) => ({ dashboard_url: null, login_cli: null, install_hint: null, credential_path_hint: null, cli_installed: null, credential_help: null, signup_url: null, alt_credential: null, ...p }));
 
 const FAMILIES = [
@@ -101,12 +96,14 @@ const LIVE = {
 
 let calls: { url: string; method: string; body: unknown }[] = [];
 let prefs: { disabled: string[]; api_only: string[]; hidden_models: Record<string, string[]> };
-let routeOverrides: { providers?: unknown; families?: unknown; agents?: unknown };
+let routeOverrides: {
+  providers?: unknown;
+  families?: unknown;
+  agents?: unknown;
+  geminiAccess?: () => { ok: boolean; status: number; body: unknown };
+};
 
 beforeEach(() => {
-  voiceMode.mode = "realtime";
-  voiceMode.realtimeAvailable = true;
-  voiceMode.setMode = vi.fn();
   calls = [];
   prefs = { disabled: [], api_only: [], hidden_models: {} };
   routeOverrides = {};
@@ -119,12 +116,14 @@ beforeEach(() => {
     "/api/jarvis-agent/status": () => routeOverrides.agents ?? AGENTS,
     "/api/jarvis-agent/switch": { ok: true },
     "/api/brain/switch": { ok: true },
+    "/api/realtime/switch": { ok: true, restart_required: false },
     "/api/claude/status": CLAUDE_STATUS,
     "/api/codex/status": null,
     "/api/secrets/": { ok: true, key: "x", written: ["anthropic_api_key"] },
     "/api/society/provider-prefs": prefs,
     "/api/agent-chat/catalog": CATALOG,
     "/api/live/profile": LIVE,
+    "/api/voice/gemini/access": { mode: "api_key", installed: true },
   };
   vi.stubGlobal(
     "fetch",
@@ -132,6 +131,10 @@ beforeEach(() => {
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
       calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : null });
+      if (url.startsWith("/api/voice/gemini/access") && routeOverrides.geminiAccess) {
+        const res = routeOverrides.geminiAccess();
+        return { ok: res.ok, status: res.status, json: async () => res.body, text: async () => "" } as Response;
+      }
       const match = Object.keys(routes)
         .sort((a, b) => b.length - a.length)
         .find((prefix) => url.startsWith(prefix));
@@ -171,9 +174,72 @@ beforeEach(() => {
 });
 
 describe("ApiKeysView — Live calls", () => {
+  it("keeps the Google subscription and API key inside Gemini's Access row", async () => {
+    renderPage();
+    const voice = await screen.findByTestId("apikeys-voice");
+    const chooser = await within(voice).findByTestId("gemini-live-access");
+    expect(within(chooser).getByRole("radio", { name: "API key" }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(within(chooser).getByRole("radio", { name: "Subscription" }));
+    expect(within(voice).queryByText("Talk with Antigravity")).toBeNull();
+    expect(within(voice).queryByRole("button", { name: /^Test$/i })).toBeNull();
+    expect(within(voice).queryByRole("button", { name: /^Set active$/i })).toBeNull();
+    expect(calls.filter((c) => c.url === "/api/realtime/switch")).toHaveLength(0);
+    fireEvent.click(await within(voice).findByRole("button", { name: "Save and use Gemini Live" }));
+    await waitFor(() => expect(calls.find((c) => c.url === "/api/realtime/switch")?.body)
+      .toMatchObject({ provider: "gemini-live", gemini_access: "subscription", persist: true }));
+    expect(within(voice).queryByRole("button", { name: "Open Gemini Live" })).toBeNull();
+    fireEvent.click(within(chooser).getByRole("radio", { name: "API key" }));
+    fireEvent.click(await within(voice).findByRole("button", { name: "Save and use Gemini Live" }));
+    await waitFor(() => expect(calls.filter((c) => c.url === "/api/realtime/switch").at(-1)?.body)
+      .toMatchObject({ provider: "gemini-live", gemini_access: "api_key" }));
+    fireEvent.click(within(voice).getByTestId("live-model-picker"));
+    fireEvent.click(await screen.findByRole("option", { name: "GPT-Live" }));
+    expect(within(voice).queryByTestId("gemini-live-access")).toBeNull();
+    expect(within(voice).queryByText("Talk with Antigravity")).toBeNull();
+  });
+
+  it("keeps Gemini Live API-key mode working when /api/voice/gemini/access returns 404 on an older backend", async () => {
+    routeOverrides.geminiAccess = () => ({ ok: false, status: 404, body: { detail: "Not Found" } });
+    routeOverrides.providers = { providers: PROVIDERS.map((p) => (p.id === "gemini-live" ? { ...p, active: false } : p)) };
+    renderPage();
+    const voice = await screen.findByTestId("apikeys-voice");
+    fireEvent.click(await within(voice).findByTestId("live-model-picker"));
+    fireEvent.click(await screen.findByRole("option", { name: "Gemini Live" }));
+    const chooser = await within(voice).findByTestId("gemini-live-access");
+    const saveBtn = await within(voice).findByRole("button", { name: "Save and use Gemini Live" });
+    await waitFor(() => expect((saveBtn as HTMLButtonElement).disabled).toBe(false));
+    expect(within(voice).queryByRole("alert")).toBeNull();
+    fireEvent.click(saveBtn);
+    await waitFor(() => {
+      const switchCall = calls.find((c) => c.url === "/api/realtime/switch");
+      expect(switchCall?.body).toEqual({ provider: "gemini-live", persist: true, accept_experimental: false });
+    });
+    // Switching to Subscription on an older backend asks for a restart instead of allowing an unsupported save.
+    fireEvent.click(within(chooser).getByRole("radio", { name: "Subscription" }));
+    expect(within(voice).getByText("Restart required to take effect.")).toBeTruthy();
+    expect((within(voice).getByRole("button", { name: "Save and use Gemini Live" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("offers an inline retry button when /api/voice/gemini/access fails with a server error", async () => {
+    let fail = true;
+    routeOverrides.geminiAccess = () => (fail
+      ? { ok: false, status: 503, body: { detail: "Unavailable" } }
+      : { ok: true, status: 200, body: { mode: "api_key", installed: true } });
+    renderPage();
+    const voice = await screen.findByTestId("apikeys-voice");
+    const alert = await within(voice).findByRole("alert");
+    expect(alert.textContent).toContain("The saved access could not be loaded");
+    fail = false;
+    fireEvent.click(within(alert).getByRole("button", { name: /retry/i }));
+    await waitFor(() => expect(within(voice).queryByRole("alert")).toBeNull());
+    expect(within(voice).getByText("Saved & active")).toBeTruthy();
+  });
+
   it("opens on live calls with the GPT-Live pane and one OpenAI key row", async () => {
     renderPage();
     const voice = await screen.findByTestId("apikeys-voice");
+    fireEvent.click(await within(voice).findByTestId("live-model-picker"));
+    fireEvent.click(await screen.findByRole("option", { name: "GPT-Live" }));
     expect(within(voice).getByTestId("live-profile")).toBeTruthy();
     expect(await within(voice).findByTestId("voice-key")).toBeTruthy();
   });
@@ -184,44 +250,41 @@ describe("ApiKeysView — Live calls", () => {
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "Live calls"]);
   });
 
-  it("offers the Pipeline as the other voice engine", async () => {
+  it("has no engine switch and no pipeline steps: calls always run on realtime", async () => {
     renderPage();
-    const engine = await screen.findByTestId("voice-engine-switch");
-    expect(within(engine).getByRole("radio", { name: "GPT-Live" }).getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(within(engine).getByRole("radio", { name: "Pipeline" }));
-    expect(voiceMode.setMode).toHaveBeenCalledWith("pipeline");
+    const voice = await screen.findByTestId("apikeys-voice");
+    await within(voice).findByTestId("provider-row-gemini-live");
+    expect(screen.queryByTestId("voice-engine-switch")).toBeNull();
+    expect(screen.queryByTestId("voice-pipeline")).toBeNull();
+    expect(voice.textContent).not.toMatch(/pipeline/i);
+    // The brain answers typed messages; it is not picked on the voice tab.
+    expect(within(voice).queryByTestId("provider-row-gemini")).toBeNull();
   });
 
-  it("shows voice input, the brain and voice output while the Pipeline is the engine", async () => {
-    voiceMode.mode = "pipeline";
+  it("lists every realtime provider, Grok with the xAI mark, and switches calls to it", async () => {
     renderPage();
-    const pipeline = await screen.findByTestId("voice-pipeline");
-    expect(screen.queryByTestId("live-profile")).toBeNull();
-    expect(within(pipeline).getByText("Voice Input (STT)")).toBeTruthy();
-    expect(within(pipeline).getByText("Voice Output (TTS)")).toBeTruthy();
-    // The brain is picked right here (#1028): the Agents tab's default only
-    // decides agent tasks, so the old "Change in Agents" link led nowhere.
-    const brain = within(pipeline).getByTestId("voice-pipeline-brain");
-    expect(within(brain).queryByRole("button", { name: "Change in Agents" })).toBeNull();
-    const picker = within(pipeline).getByTestId("voice-pipeline-brain-picker");
-    fireEvent.click(await within(picker).findByTestId("provider-row-gemini"));
+    const realtime = await screen.findByTestId("voice-realtime");
+    expect(await within(realtime).findByTestId("provider-row-gemini-live")).toBeTruthy();
+    fireEvent.click(within(realtime).getByTestId("live-model-picker"));
+    fireEvent.click(await screen.findByRole("option", { name: "xAI Grok Live" }));
+    const grok = await within(realtime).findByTestId("provider-row-grok-realtime");
+    expect(grok.textContent).toContain("xAI Grok Live");
+    expect(within(grok).getByTestId("provider-logo-grok-realtime").getAttribute("data-family")).toBe("xai");
+    expect(within(realtime).queryByTestId("provider-row-gemini-live")).toBeNull();
+    fireEvent.click(within(grok).getByRole("radio"));
     await waitFor(() => {
-      const sw = calls.find((call) => call.method === "POST" && call.url === "/api/brain/switch");
-      expect(sw?.body).toEqual({ provider: "gemini", persist: true });
+      const sw = calls.find((call) => call.method === "POST" && call.url === "/api/realtime/switch");
+      expect(sw?.body).toMatchObject({ provider: "grok-realtime", persist: true });
     });
-    // The Agents default is a different setting and is never written from here.
-    expect(calls.some((call) => call.url.startsWith("/api/jarvis-agent/switch"))).toBe(false);
+    expect(calls.some((call) => call.url.startsWith("/api/settings/voice-mode") && call.method === "PUT")).toBe(false);
   });
 
-  it("shows GPT-Live's settings without switching while no live provider is ready", async () => {
-    voiceMode.mode = "pipeline";
-    voiceMode.realtimeAvailable = false;
+  it("omits read-aloud providers from Live calls", async () => {
     renderPage();
-    const engine = await screen.findByTestId("voice-engine-switch");
-    fireEvent.click(within(engine).getByRole("radio", { name: "GPT-Live" }));
-    expect(await screen.findByTestId("live-profile")).toBeTruthy();
-    expect(voiceMode.setMode).not.toHaveBeenCalled();
-    expect(screen.getByTestId("voice-engine").textContent).toContain("Set up GPT-Live below");
+    await screen.findByTestId("provider-row-gemini-live");
+    expect(screen.queryByTestId("voice-read-aloud")).toBeNull();
+    fireEvent.click(screen.getByTestId("live-model-picker"));
+    expect(screen.queryByRole("option", { name: "OpenAI TTS" })).toBeNull();
   });
 
   it("opens on Agents the first time", async () => {

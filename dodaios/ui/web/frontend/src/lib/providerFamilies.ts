@@ -9,13 +9,13 @@ import type {
 
 /**
  * The provider catalog grouped by company — mirror of
- * `dodaios/ui/web/provider_families.py::build_families()`.
+ * `dodaios/providers/families.py::build_families()`.
  *
  * The API Keys page shows each company once: its subscription login, the one
  * key that serves every feature, and the features it powers. Membership comes
  * from the backend (derived from the catalog), never from a list kept here.
  */
-export type SubscriptionKind = "claude_cli" | "codex" | "antigravity" | "grok_build";
+export type SubscriptionKind = "claude_cli" | "codex" | "antigravity" | "grok_build" | "devin";
 
 export interface ProviderFamily {
   id: string;
@@ -62,6 +62,7 @@ const SUBSCRIPTION_STATUS_URL: Record<SubscriptionKind, string> = {
   claude_cli: "/api/claude/status",
   antigravity: "/api/antigravity/status",
   grok_build: "/api/grok-build/status",
+  devin: "/api/devin/status",
 };
 
 export function subscriptionStatusUrl(kind: SubscriptionKind): string {
@@ -87,7 +88,11 @@ export function subscriptionAccount(status: SubscriptionStatus | null | undefine
   return [email, showPlan ? plan : null].filter(Boolean).join(" · ") || null;
 }
 
+/** A subscription was signed in or out: every list of usable models reloads. */
+export const SUBSCRIPTION_CHANGED = "jarvis:subscription-changed";
+
 const REFRESH_EVENTS = [
+  SUBSCRIPTION_CHANGED,
   "jarvis:secret-configured",
   "jarvis:brain-switched",
   "jarvis:agent-switched",

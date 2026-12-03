@@ -22,5 +22,9 @@ assets/demo/readme/dodaios-demo.gif
 # editor workers are large by nature.
 dodaios/ui/web/dist/*
 
-# Mars outpost model the society map loads (OutpostReference.tsx).
-art/studies/mars-outpost-reference/exports/communications-outpost.glb
+# Synthetic machine-voice clips (130 KB in total) the dictation replay benchmark feeds
+# through the real take; no personal recordings.
+scripts/bench/data/*.wav
+
+# Shared offline CC0 cue used by the native desktop player and WebView (NOTICE).
+dodaios/assets/audio/outgoing-ringback.wav

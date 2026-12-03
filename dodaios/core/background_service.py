@@ -1,8 +1,9 @@
-"""Background agent service — routines and chat channels outlive the window.
+"""Background agent service — routines, chat channels and learning outlive the window.
 
 The desktop app owns everything while it is open. When the user quits it and
-there is work to keep (an armed routine, a running Telegram/Discord channel),
-it starts this service: the same backend as ``launcher --headless``, without a
+there is work to keep (an armed routine, a running Telegram/Discord channel,
+the self-improvement learning the person has not stopped), it starts this
+service: the same backend as ``launcher --headless``, without a
 window, microphone, wake word or overlay. The service takes the single-instance
 lock and the admin port, so routines fire, channels answer, and the Agentic IDE
 re-attaches to its PTY host exactly as in a headless install.
@@ -48,7 +49,8 @@ IDLE_CHECK_S = 300.0
 IDLE_STRIKES = 2
 #: How long the desktop waits for the service to hand back before stopping it.
 TAKEOVER_WAIT_S = 45.0
-#: How long a handing-back service lets routine runs in flight finish.
+#: How long a handing-back service lets routine runs and a learning round in
+#: flight finish.
 HANDOVER_DRAIN_S = 30.0
 
 
@@ -81,7 +83,7 @@ def handover_path() -> Path:
 
 def log_path() -> Path:
     """The service's own log, next to ``jarvis_desktop.log``."""
-    from dodaios.ui.desktop_log import desktop_log_path
+    from dodaios.core.instance import desktop_log_path
 
     return desktop_log_path().with_name("jarvis_background.log")
 
@@ -98,9 +100,22 @@ class BackgroundWork:
     routines: int = 0
     running: int = 0
     channels: tuple[str, ...] = ()
+    #: The self-improvement loop runs and the person has not stopped it
+    #: (``dodaios.rsi.night``). Its rounds are periodic, so while this holds
+    #: the service stays for as long as the computer runs.
+    learning: bool = False
 
     def __bool__(self) -> bool:
-        return bool(self.routines or self.running or self.channels)
+        return bool(self.routines or self.running or self.channels or self.learning)
+
+    def payload(self) -> dict[str, Any]:
+        """The work as the Settings page reads it (``/api/settings/background``)."""
+        return {
+            "routines": self.routines,
+            "running": self.running,
+            "channels": list(self.channels),
+            "learning": self.learning,
+        }
 
     def describe(self) -> str:
         parts: list[str] = []
@@ -110,6 +125,8 @@ class BackgroundWork:
             parts.append(f"{self.running} run(s) in flight")
         if self.channels:
             parts.append("channels: " + ", ".join(self.channels))
+        if self.learning:
+            parts.append("self-improvement learning")
         return "; ".join(parts) or "nothing"
 
 
@@ -139,7 +156,25 @@ def work_from_state(state: Any) -> BackgroundWork:
             )
         except Exception:  # noqa: BLE001 — same: unreadable means none to keep
             logger.opt(exception=True).debug("background: channel state unreadable")
-    return BackgroundWork(routines=int(routines), running=int(running), channels=channels)
+    return BackgroundWork(
+        routines=int(routines),
+        running=int(running),
+        channels=channels,
+        learning=_learning(state),
+    )
+
+
+def _learning(state: Any) -> bool:
+    """The backend has a self-improvement loop and the person has not stopped it."""
+    service = getattr(state, "self_improvement", None)
+    learning = getattr(service, "learning", None)
+    if not callable(learning):
+        return False
+    try:
+        return bool(learning())
+    except Exception:  # noqa: BLE001  # broad-except: an unreadable loop state is no learning to keep
+        logger.opt(exception=True).debug("background: self-improvement state unreadable")
+        return False
 
 
 #: Channels that only serve the app's own windows — nothing outside reaches them.
@@ -258,7 +293,7 @@ def handover_requested(*, now: Callable[[], float] = time.time) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _source_root() -> str:
+def source_root() -> str:
     import dodaios
 
     return str(Path(dodaios.__file__).resolve().parent.parent)
@@ -312,110 +347,63 @@ def service_command(
     ]
 
 
-def _spawn_windows_outside_job(argv: list[str], cwd: str, env: dict[str, str]) -> bool:
-    """Start ``argv`` so no job object of the app can take it down.
+# ---------------------------------------------------------------------------
+# Handing back (the service, when the desktop asks for the app)
+# ---------------------------------------------------------------------------
 
-    Same reasoning as the PTY host (``pty_host_client._start_host_windows``):
-    a child leaves a kill-on-close job only with ``CREATE_BREAKAWAY_FROM_JOB``,
-    and when the job refuses that, WMI starts the process outside every job.
+
+async def drain_running_routines(state: Any, *, drain_s: float, poll_s: float) -> None:
+    """Let routine runs already in flight finish (bounded) before stopping.
+
+    Stopping cancels their token; a long agent run would otherwise be lost
+    just because the user opened the window. The desktop waits longer than
+    this budget before it stops the service itself.
     """
-    import subprocess
+    import asyncio
 
-    from dodaios.ui.relauncher import detached_popen_kwargs
-
-    try:
-        subprocess.Popen(argv, **detached_popen_kwargs(cwd=cwd, env=env))  # type: ignore[call-overload]  # noqa: S603
-        return True
-    except PermissionError:
-        logger.info("background: the app's job refuses breakaway — starting the service via WMI")
-    except OSError as exc:
-        logger.warning("background: service could not be started: {}", exc)
-        return False
-
-    from dodaios.core.process_utils import NO_WINDOW_CREATIONFLAGS
-
-    line = subprocess.list2cmdline(argv).replace("'", "''")
-    folder = cwd.replace("'", "''")
-    script = (
-        "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly "
-        "-Property @{ShowWindow=[uint16]0}; "
-        "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments "
-        f"@{{CommandLine='{line}'; CurrentDirectory='{folder}'; ProcessStartupInformation=$si}}; "
-        "exit [int]$r.ReturnValue"
-    )
-    try:
-        done = subprocess.run(  # noqa: S603 — fixed PowerShell script, our own argv
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            creationflags=NO_WINDOW_CREATIONFLAGS,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("background: WMI start failed: {}", exc)
-        return False
-    if done.returncode != 0:
-        logger.warning("background: WMI start returned {}", done.returncode)
-        return False
-    return True
-
-
-def spawn_service(
-    *, after_pid: int | None, persistent: bool = False, port: int | None = None,
-) -> bool:
-    """Start the service detached from this process. Never raises."""
-    try:
-        from dodaios.core.instance import current_instance
-        from dodaios.ui.relauncher import fresh_user_env, restart_workdir, spawn_detached
-
-        cwd = restart_workdir(_source_root())
-        env = current_instance().environ(fresh_user_env())
-        env["PYTHONIOENCODING"] = "utf-8"
-        argv = service_command(after_pid=after_pid, persistent=persistent, port=port)
-        if sys.platform == "win32":
-            return _spawn_windows_outside_job(argv, cwd, env)
-        spawn_detached(argv, cwd=cwd, env=env)
-        return True
-    except Exception as exc:  # noqa: BLE001 — a failed hand-off must never block quitting
-        logger.opt(exception=exc).warning("background: service could not be started")
-        return False
-
-
-def hand_off_on_quit(state: Any, cfg: Any, *, pid: int | None = None) -> bool:
-    """Called by the quitting desktop app: start the service if there is work.
-
-    Returns ``True`` when a service was started. Never raises.
-    """
-    try:
-        from dodaios.core.instance import current_instance
-
-        section = getattr(cfg, "background", None)
-        persistent = bool(getattr(section, "persistent_server", False)) and not bool(
-            getattr(section, "server_url", "")
-        )
-        if not current_instance().owns_ambient_duties and not persistent:
-            # A dev instance carries no channels and must not linger unseen.
-            return False
-        if not persistent and not keep_running_enabled(cfg):
-            logger.info("background: keep_agents_running is off — everything stops with the app")
-            return False
-        work = work_from_state(state)
-        if not persistent and not work:
-            logger.info("background: no routines or channels to keep — no background service")
-            return False
-        # A leftover request would make the new service exit at once.
-        clear_handover_request()
-        options = {"persistent": True} if persistent else {}
-        started = spawn_service(after_pid=os.getpid() if pid is None else pid, **options)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + drain_s
+    running = work_from_state(state).running
+    if running:
         logger.info(
-            "background: {} the background service to keep {}",
-            "started" if started else "could NOT start",
-            work.describe(),
+            "background: {} routine run(s) still in flight — up to {:.0f}s to finish",
+            running,
+            drain_s,
         )
-        return started
-    except Exception as exc:  # noqa: BLE001 — quitting always wins
-        logger.opt(exception=exc).warning("background: hand-off skipped")
-        return False
+    while running and loop.time() < deadline:
+        await asyncio.sleep(poll_s)
+        running = work_from_state(state).running
+    if running:
+        logger.warning("background: {} run(s) still going — they stop with the service", running)
+
+
+async def hand_back(state: Any, *, drain_s: float, poll_s: float) -> None:
+    """Let the work in flight end before the service lets go, all within ``drain_s``.
+
+    A learning round (``dodaios.rsi.night``) is halted at once: no model call
+    starts, the one in flight is cut, and the round ends by writing its report,
+    like a round the person came back to. Routine runs get the same window to
+    finish. What is still running when it closes stops with the service; a
+    round stopped that way wrote nothing half (its files are written in whole
+    transactions, and without its report it counts as not run).
+    """
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + drain_s
+    learning = getattr(state, "self_improvement", None)
+    halt = getattr(learning, "halt", None)
+    if callable(halt):
+        halt()
+    await drain_running_routines(state, drain_s=drain_s, poll_s=poll_s)
+    wind_down = getattr(learning, "wind_down", None)
+    if not callable(wind_down) or not getattr(learning, "busy", False):
+        return
+    logger.info("background: a learning round is running — it ends without more model calls")
+    if await wind_down(max(0.0, deadline - loop.time()), poll_s=poll_s):
+        logger.info("background: the learning round ended and wrote its report")
+    else:
+        logger.warning("background: the learning round did not end in time — it stops unfinished")
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +418,7 @@ def take_over_from_service(
     wait_s: float = TAKEOVER_WAIT_S,
     find_pid: Callable[[], int | None] = service_pid,
     alive: Callable[[int], bool] = _is_service_process,
-    terminate: Callable[[int], bool] | None = None,
+    terminate: Callable[[int], bool],
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], float] = time.monotonic,
 ) -> Any | None:
@@ -438,8 +426,8 @@ def take_over_from_service(
 
     Returns the acquired lock, or ``None`` when no service holds it (the
     caller then runs its normal "already running" handling). A service that
-    does not let go within ``wait_s`` is stopped: it is our own windowless
-    process and the user has just opened the app.
+    does not let go within ``wait_s`` is stopped with ``terminate``: it is our
+    own windowless process and the user has just opened the app.
     """
     pid = find_pid()
     if pid is None:
@@ -454,15 +442,12 @@ def take_over_from_service(
             except busy_error:  # still shutting down: poll again
                 sleep(0.25)
         if alive(pid):
-            from dodaios.ui.desktop_app import _terminate_pid
-
-            killer = terminate or _terminate_pid
             logger.warning(
                 "launcher: background service pid={} did not hand back in {:.0f}s — stopping it",
                 pid,
                 wait_s,
             )
-            killer(pid)
+            terminate(pid)
         settle = now() + 5.0
         while now() < settle:
             try:
@@ -481,7 +466,8 @@ __all__ = [
     "BackgroundWork",
     "clear_handover_request",
     "clear_marker",
-    "hand_off_on_quit",
+    "drain_running_routines",
+    "hand_back",
     "handover_requested",
     "keep_running_enabled",
     "log_path",
@@ -489,7 +475,6 @@ __all__ = [
     "request_handover",
     "service_command",
     "service_pid",
-    "spawn_service",
     "take_over_from_service",
     "work_from_state",
     "write_marker",

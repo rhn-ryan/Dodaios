@@ -6,7 +6,10 @@ we test with mock update/bot objects and manual instantiation.
 """
 from __future__ import annotations
 
+import asyncio
 import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -32,12 +35,17 @@ def _make_update(
     text: str = "Hallo",
     username: str | None = "alice",
     full_name: str | None = "Alice Tester",
+    sent_ago_s: float | None = 0.0,
 ) -> Any:
+    """A Telegram update; ``sent_ago_s`` is how long ago the message was sent
+    (``None`` leaves the send time out, as a malformed update would)."""
     if chat_id is None:
         chat_id = user_id
     user = SimpleNamespace(id=user_id, username=username, full_name=full_name)
     chat = SimpleNamespace(id=chat_id, type=chat_type)
     message = SimpleNamespace(text=text, chat=chat, from_user=user)
+    if sent_ago_s is not None:
+        message.date = datetime.now(UTC) - timedelta(seconds=sent_ago_s)
     return SimpleNamespace(message=message)
 
 
@@ -53,6 +61,101 @@ def _make_channel(
     fake_bot = SimpleNamespace(send_message=AsyncMock())
     ch._app = SimpleNamespace(bot=fake_bot)  # noqa: SLF001
     return ch
+
+
+@pytest.mark.parametrize(
+    ("text", "answer", "mission_command"),
+    [
+        ("¿Cuál es la capital de España?", "Madrid es la capital de España.", None),
+        ("Hola Jarvis", "¡Hola!", None),
+        ("Status?", "No mission is running right now.", "status"),
+        ("Abort mission build-foo", "Mission cancelled.", "cancel"),
+    ],
+)
+async def test_owner_telegram_update_reaches_the_brain_or_mission_handler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    answer: str,
+    mission_command: str | None,
+) -> None:
+    from dodaios.agent_chat import runner_brain
+    from dodaios.agent_chat.service import AgentChatService
+    from dodaios.agent_chat.store import AgentChatStore
+    from dodaios.brain.manager import BrainManager
+    from dodaios.channels.chat_bridge import ChannelChatBridge
+    from dodaios.channels.output_contract import STYLE_BLOCK
+    from dodaios.core.config import BrainProviderConfig, JarvisConfig
+    from tests.fixtures.brain.fake_brain import FakeBrain
+
+    model = "nvidia/nemotron-3.5-super-vl:free"
+    bus = EventBus()
+    cfg = JarvisConfig()
+    cfg.brain.primary = "openrouter"
+    cfg.brain.providers["openrouter"] = BrainProviderConfig(model=model, deep_model=model)
+    brain = BrainManager(config=cfg, bus=bus, tools={})
+    fake = FakeBrain(text_response=answer)
+    brain._registry._loaded = True  # noqa: SLF001
+    brain._brain_cache[("openrouter@agent", model)] = fake  # noqa: SLF001
+    status = AsyncMock(return_value="No mission is running right now.")
+    cancel = AsyncMock(return_value="Mission cancelled.")
+    brain.set_mission_command_handlers(status_fn=status, cancel_fn=cancel)
+    monkeypatch.setattr(runner_brain, "brain_manager", lambda: brain)
+    svc = AgentChatService(AgentChatStore(":memory:"), bus=lambda: bus)
+    session = svc.create_session(
+        surface="jarvis", provider="openrouter", model=model, cwd=str(tmp_path)
+    )
+    svc.store.set_lead_session_id(session.session_id)
+
+    channel = _make_channel(TelegramConfig(enabled=True, allowed_user_ids=[100]))
+    sent = asyncio.Event()
+    send = channel._app.bot.send_message  # noqa: SLF001
+    send.side_effect = lambda **_kwargs: sent.set()
+    bridge = ChannelChatBridge(
+        bus=bus,
+        manager=SimpleNamespace(started=lambda: ["telegram"], get=lambda _name: channel),
+        get_chat_service=lambda: svc,
+        phone_allows=lambda _kind: True,
+    )
+    bridge.start()
+    try:
+        update = _make_update(text=text)
+        update.message.from_user.language_code = "en"
+        await channel._on_telegram_msg(update, None)  # noqa: SLF001
+        async with asyncio.timeout(60):
+            await sent.wait()
+            await svc.wait_turn(session.session_id)
+    finally:
+        await bridge.stop()
+
+    send.assert_awaited_once()
+    assert send.call_args.kwargs["chat_id"] == 100
+    assert send.call_args.kwargs["text"] == answer
+    assert [
+        event["payload"]["text"]
+        for event in svc.store.list_events(session.session_id)
+        if event["kind"] == "user_message"
+    ] == [text]
+    if mission_command == "status":
+        status.assert_awaited_once_with(None)
+        cancel.assert_not_awaited()
+        assert fake.calls == []
+    elif mission_command == "cancel":
+        cancel.assert_awaited_once_with("build-foo")
+        status.assert_not_awaited()
+        assert fake.calls == []
+    else:
+        status.assert_not_awaited()
+        cancel.assert_not_awaited()
+        assert len(fake.calls) == 1
+        request = fake.calls[0]
+        user_messages = [message.content for message in request.messages if message.role == "user"]
+        assert len(user_messages) == 1
+        assert isinstance(user_messages[0], str)
+        assert user_messages[0].endswith(text)
+        assert STYLE_BLOCK not in user_messages[0]
+        assert STYLE_BLOCK in (request.system or "")
+        assert "Always reply in Spanish." in (request.system or "")
 
 
 @pytest_asyncio.fixture
@@ -240,6 +343,57 @@ async def test_on_msg_refuses_first_contact_after_the_pairing_window(
     assert paired == []
     assert ch._cfg.allowed_user_ids == []  # noqa: SLF001
     assert ch._inbox.qsize() == 0  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent_ago_s", [3600.0, 86_000.0, None])
+async def test_on_msg_refuses_first_contact_sent_before_the_channel_started(
+    monkeypatch: pytest.MonkeyPatch, sent_ago_s: float | None
+) -> None:
+    """Telegram hands a bot the messages it was sent while offline. One of
+    those, or one without a send time, must not claim the empty allowlist."""
+    paired: list[int] = []
+    monkeypatch.setattr(
+        "dodaios.core.config_writer.add_telegram_allowed_user_id",
+        lambda user_id: paired.append(user_id),
+    )
+    cfg = TelegramConfig(enabled=True, allowed_user_ids=[])
+    ch = _make_channel(cfg)
+    await ch._on_telegram_msg(  # noqa: SLF001
+        _make_update(user_id=666, sent_ago_s=sent_ago_s), _ctx=None
+    )
+    assert paired == []
+    assert ch._cfg.allowed_user_ids == []  # noqa: SLF001
+    assert ch._inbox.qsize() == 0  # noqa: SLF001
+
+    # The owner's own message, written now, still pairs.
+    await ch._on_telegram_msg(_make_update(user_id=999, text="Hi"), _ctx=None)  # noqa: SLF001
+    assert paired == [999]
+    assert ch._inbox.qsize() == 1  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_on_msg_pairs_when_the_clocks_differ_a_little(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Telegram's clock and this computer's are not the same clock."""
+    monkeypatch.setattr(
+        "dodaios.core.config_writer.add_telegram_allowed_user_id", lambda user_id: None
+    )
+    ch = _make_channel(TelegramConfig(enabled=True, allowed_user_ids=[]))
+    await ch._on_telegram_msg(_make_update(user_id=999, sent_ago_s=30.0), _ctx=None)  # noqa: SLF001
+    assert ch._cfg.allowed_user_ids == [999]  # noqa: SLF001
+
+
+def test_an_unclaimed_channel_asks_telegram_to_drop_what_waited() -> None:
+    """Only while nobody is allowed: an owner's waiting messages are kept."""
+    assert _make_channel(TelegramConfig(enabled=True))._unclaimed() is True  # noqa: SLF001
+    owned = TelegramConfig(enabled=True, allowed_user_ids=[100])
+    assert _make_channel(owned)._unclaimed() is False  # noqa: SLF001
+    group = TelegramConfig(enabled=True, allowed_chat_ids=[-5])
+    assert _make_channel(group)._unclaimed() is False  # noqa: SLF001
+    off = TelegramConfig(enabled=True, pair_on_first_private_message=False)
+    assert _make_channel(off)._unclaimed() is False  # noqa: SLF001
 
 
 @pytest.mark.asyncio

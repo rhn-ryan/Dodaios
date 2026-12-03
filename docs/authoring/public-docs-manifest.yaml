@@ -132,7 +132,6 @@ pages:
       - dodaios/speech/pipeline.py
       - dodaios/realtime/session.py
       - dodaios/ui/web/voice_runtime.py
-      - dodaios/ui/web/frontend/src/components/VoiceIndicator.tsx
     related:
       - voice-conversations
       - audio-and-wake-word
@@ -169,11 +168,11 @@ pages:
     file: docs/product/everyday-use/voice-conversations.md
     title: Voice Conversations
     diataxis: explanation
-    summary: Understand how Pipeline and Realtime handle spoken questions, actions, privacy, interruptions, and fallback.
+    summary: Understand how a realtime voice call handles spoken questions, actions, privacy, interruptions, and failures.
     authoritative_sources:
       - dodaios/speech/pipeline.py
       - dodaios/realtime/session.py
-      - dodaios/browser_voice/session.py
+      - dodaios/realtime/factory.py
       - dodaios/core/turn_language.py
     related:
       - audio-and-wake-word
@@ -276,7 +275,6 @@ pages:
     summary: Keep your own preferences and the people you mention organized, and understand how both support more relevant conversations.
     authoritative_sources:
       - dodaios/ui/web/frontend/src/views/ProfileView.tsx
-      - dodaios/ui/web/frontend/src/views/contacts/ContactsView.tsx
       - dodaios/ui/web/profile_routes.py
       - dodaios/ui/web/contacts_routes.py
       - dodaios/contacts/store.py
@@ -304,6 +302,8 @@ pages:
       - dodaios/dictation/history.py
       - dodaios/dictation/take.py
       - dodaios/dictation/formatting.py
+      - dodaios/dictation/paragraphs.py
+      - dodaios/dictation/grammar.py
       - dodaios/dictation/recognizers.py
       - dodaios/speech/pipeline.py
     related:
@@ -325,6 +325,8 @@ pages:
     authoritative_sources:
       - dodaios/ui/web/frontend/src/views/ApiKeysView.tsx
       - dodaios/ui/web/provider_routes.py
+      - dodaios/providers/catalog.py
+      - dodaios/providers/families.py
       - dodaios/brain/provider_registry.py
       - dodaios/brain/resolver.py
       - dodaios/core/config.py
@@ -368,7 +370,7 @@ pages:
     summary: Choose reply language, speech language, and speaking voice while keeping every layer of a conversation consistent.
     authoritative_sources:
       - dodaios/ui/web/frontend/src/views/settings/LanguagesGroup.tsx
-      - dodaios/ui/web/frontend/src/views/apikeys/VoiceEngine.tsx
+      - dodaios/ui/web/frontend/src/views/ApiKeysView.tsx
       - dodaios/core/turn_language.py
       - dodaios/plugins/tts/grok_voice_tts.py
       - dodaios/realtime/factory.py
@@ -433,7 +435,7 @@ pages:
       - docs/telephony.md
       - dodaios/ui/web/frontend/src/views/TelephonyView.tsx
       - dodaios/ui/web/telephony_routes.py
-      - dodaios/telephony/session.py
+      - dodaios/telephony/call.py
       - dodaios/telephony/security.py
     related:
       - providers-and-api-keys
@@ -451,6 +453,7 @@ pages:
     diataxis: howto
     summary: Run chat and speech on your own machine, or connect a trusted self-hosted server, without making cloud access mandatory.
     authoritative_sources:
+      - dodaios/providers/catalog.py
       - dodaios/ui/web/provider_spec.py
       - dodaios/ui/web/provider_routes.py
       - dodaios/speech/local_models.py
@@ -628,7 +631,7 @@ pages:
       - dodaios/ui/web/mcp_routes.py
       - dodaios/mcp/registry.py
       - dodaios/mcp/client.py
-      - mcp.json.example
+      - docs/examples/mcp.json.example
     related:
       - plugins
       - skills
@@ -672,7 +675,6 @@ pages:
       - dodaios/plugins/tool/computer_use_tool.py
       - dodaios/harness/native_computer_use.py
       - dodaios/vision/engine.py
-      - dodaios/safety/vision_telemetry.py
     related:
       - permissions
       - safety-and-approvals
@@ -690,10 +692,10 @@ pages:
     diataxis: explanation
     summary: See how reusable workflows, natural-language actions, REST routes, and CLI commands connect to the same underlying capability.
     authoritative_sources:
-      - dodaios/ui/web/frontend/src/views/WorkflowsView.tsx
       - dodaios/ui/web/workflows_routes.py
       - dodaios/workflows/runner.py
       - dodaios/commands/registry.py
+      - dodaios/commands/defs/
       - docs/commands-reference.md
     related:
       - tasks-and-reminders
@@ -714,9 +716,10 @@ pages:
     summary: Open a project workspace, coordinate coding agents in live terminal panes, and keep every instruction and result visible.
     authoritative_sources:
       - dodaios/ui/web/frontend/src/views/AgenticIdeView.tsx
-      - dodaios/ui/web/frontend/src/components/agentic/AgenticGrid.tsx
+      - dodaios/ui/web/frontend/src/components/agentic/FolderPicker.tsx
       - dodaios/ui/web/agentic_ide_routes.py
       - dodaios/agentic_ide/session.py
+      - dodaios/agentic_ide/github_clone.py
       - dodaios/agentic_ide/resume_store.py
       - dodaios/agentic_ide/notifications.py
       - dodaios/workspace/trust.py
@@ -807,8 +810,8 @@ pages:
     authoritative_sources:
       - dodaios/core/config.py
       - dodaios/core/control_key.py
+      - dodaios/core/plugin_token_store.py
       - dodaios/core/redact.py
-      - dodaios/marketplace/token_store.py
       - dodaios/memory/secret_guard.py
     related:
       - providers-and-api-keys
@@ -874,7 +877,6 @@ pages:
     diataxis: troubleshooting
     summary: Diagnose startup, connection, provider, voice, permission, and extension problems using safe checks before changing configuration.
     authoritative_sources:
-      - docs/README-desktop-black-screen.md
       - dodaios/diagnostics/doctor.py
       - dodaios/ui/web/diagnostics_routes.py
     related:
@@ -918,7 +920,6 @@ pages:
     authoritative_sources:
       - docs/dodaios-cli.md
       - docs/dodaios-cli-reference.md
-      - docs/reference/dodaios-cli.md
       - dodaios/cli_ctl
       - scripts/ci/gen_cli_reference.py
     related:
@@ -965,6 +966,7 @@ pages:
       - dodaios/core/config_writer.py
       - pyproject.toml
       - dodaios/ui/web/settings_routes.py
+      - dodaios/providers/catalog.py
       - dodaios/ui/web/provider_spec.py
     related:
       - settings-and-appearance
@@ -985,6 +987,7 @@ pages:
     authoritative_sources:
       - docs/commands-reference.md
       - dodaios/commands/registry.py
+      - dodaios/commands/defs/
       - dodaios/ui/web/commands_routes.py
       - scripts/ci/gen_commands_reference.py
     related:

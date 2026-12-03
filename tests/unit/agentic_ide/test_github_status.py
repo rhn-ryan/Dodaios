@@ -1,5 +1,6 @@
 """Session badges must describe the exact GitHub branch and pushed commit."""
 
+import itertools
 import time
 from types import SimpleNamespace
 
@@ -84,6 +85,14 @@ def test_pr_states_survive_branch_deletion(state, extra, expected):
     value = status.parse_status(TARGET, payload(pr(state=state, **extra), head=""), 123)
     assert value.published and value.state == expected
     assert value.ci.state == "success"
+
+
+def test_a_pull_request_says_whether_it_merges_by_itself():
+    armed = pr(autoMergeRequest={"enabledAt": "2026-12-01T10:00:00Z"})
+    assert status.parse_status(TARGET, payload(armed), 1).to_dict()["auto_merge"] is True
+    by_hand = pr(autoMergeRequest=None)
+    assert status.parse_status(TARGET, payload(by_hand), 1).auto_merge is False
+    assert "autoMergeRequest" in status._FRAGMENTS
 
 
 def test_local_only_is_unpublished_and_green_checks_do_not_mean_merged():
@@ -245,7 +254,7 @@ def test_multiple_panes_share_requests_and_errors_are_unknown(monkeypatch):
     monkeypatch.setattr(status, "checkout", local)
     monkeypatch.setattr(
         status,
-        "pane_branches",
+        "ranked_branches",
         lambda record: [
             SimpleNamespace(folder="worktree", branch=TARGET.branch, created_at=0, unproven=False)
         ],
@@ -255,7 +264,12 @@ def test_multiple_panes_share_requests_and_errors_are_unknown(monkeypatch):
     )
     monkeypatch.setattr(github_link, "graphql", graphql)
     records = [status.PaneBranchRecord(pane, pane, "worktree") for pane in ("t1", "t2")]
-    panes = status.statuses(records)
+    # A clock that moves on with every look: a coarse one would hide that the
+    # panes were stamped one after the other.
+    ticks = itertools.count(time.time())
+    with monkeypatch.context() as clock:
+        clock.setattr(status.time, "time", lambda: next(ticks))
+        panes = status.statuses(records)
     assert len(reads) == len(requests) == 1
     assert panes["t1"] == panes["t2"]
     cached = status._snapshot(TARGET, "test-token")
@@ -280,7 +294,7 @@ def _session(monkeypatch, branches, answers, unproven=()):
     )
     monkeypatch.setattr(
         status,
-        "pane_branches",
+        "ranked_branches",
         lambda record: [
             SimpleNamespace(
                 folder="worktree", branch=branch, created_at=0, unproven=branch in unproven
@@ -586,14 +600,14 @@ def test_a_visit_takes_over_a_read_ahead_that_has_not_begun(boards):
 def test_one_pane_that_cannot_be_read_does_not_cost_the_others_their_status(monkeypatch):
     answers = {"claude/fine": _answer("claude/fine", 6, "OPEN")}
     _session(monkeypatch, list(answers), answers)
-    working = status.pane_branches
+    working = status.ranked_branches
 
     def pane_branches(record):
         if record.pane == "broken":
             raise OSError("record vanished mid-read")
         return working(record)
 
-    monkeypatch.setattr(status, "pane_branches", pane_branches)
+    monkeypatch.setattr(status, "ranked_branches", pane_branches)
     records = [
         status.PaneBranchRecord("broken", "broken", "worktree"),
         status.PaneBranchRecord("t1", "t1", "worktree"),
@@ -651,3 +665,62 @@ def test_a_pull_request_carries_its_title_and_size():
     )
     assert (value.title, value.additions, value.deletions) == ("feat: approval modes", 731, 30)
     assert value.to_dict()["title"] == "feat: approval modes"
+
+
+def test_more_than_64_polled_threads_do_not_evict_finished_boards(boards):
+    """Regression: a busy sidebar with >64 threads must not evict older finished boards."""
+    boards.release.set()
+    for index in range(80):
+        key = f"thread:s-{index}"
+        status.board(key, _records("thread", history=f"h-{index}"))
+        _settle(lambda k=key: k in status._boards and not status._boards[k].reading)
+    # The earliest finished thread is still cached and never drops back to empty/waiting.
+    first = status.board("thread:s-0", _records("thread", history="h-0"))
+    assert first["panes"] == {"thread": {"branch": "h-0-thread"}}
+    assert first["waiting"] == []
+
+
+def test_settled_thread_board_is_not_re_read_every_ten_seconds(boards):
+    """A finished thread whose PRs are merged and whose events have not grown rests longer."""
+    boards.release.set()
+    merged = {
+        "repo": "owner/repo",
+        "branch": "feat/old",
+        "url": "https://github.com/owner/repo/pull/42",
+        "published": True,
+        "owned": True,
+        "available": True,
+        "reason": "",
+        "fetched_at": time.time(),
+        "state": "merged",
+        "number": 42,
+        "others": [],
+        "more": 0,
+    }
+    boards.answer = lambda records: {record.pane: dict(merged) for record in records}
+    stamp = [10]
+    rec = [
+        status.PaneBranchRecord(
+            "thread", "s1", "folder", events_stamp=lambda: stamp[0]
+        )
+    ]
+    status.board("thread:s1", rec)
+    _settle(lambda: not status._boards["thread:s1"].reading)
+    assert len(boards.reads) == 1
+
+    # After 20s (past _BOARD_TTL = 10s), a settled unchanged thread is NOT re-read.
+    status._boards["thread:s1"].tried_at -= 20
+    status._boards["thread:s1"].read_at -= 20
+    answer = status.board("thread:s1", rec)
+    assert not answer["refreshing"]
+    assert answer["panes"]["thread"]["number"] == 42
+    assert len(boards.reads) == 1
+
+    # Once new events arrive in the thread, it re-reads promptly.
+    boards.release.clear()
+    stamp[0] = 11
+    status._boards["thread:s1"].tried_at -= status._RETRY_S + 1
+    answer = status.board("thread:s1", rec)
+    assert answer["refreshing"]
+    boards.release.set()
+    _settle(lambda: len(boards.reads) == 2 and not status._boards["thread:s1"].reading)

@@ -49,7 +49,7 @@ phone route answer 403.
 ### Reaching the computer from the phone
 
 The desktop app listens on `127.0.0.1` by default; a phone cannot reach that.
-For the LAN case start the app with `JARVIS_BIND_HOST=0.0.0.0` **and** a
+For the LAN case start the app with `DODAIOS_BIND_HOST=0.0.0.0` **and** a
 control key (`assert_bind_safe` refuses a network bind without one; see
 `docs/dodaios-control-api.md`). The Phone page says so and offers no code
 while the bind is loopback-only. A settings switch for "listen on my network"
@@ -128,10 +128,11 @@ way Telegram is built:
   `DODAIOS_WHATSAPP_ENABLED=1`); a disabled channel starts silently so the
   channel manager stays green; the Settings switch writes the flag and takes
   effect on the next start;
-- exactly one sender is answered: the owner. The first private message within
-  the ten-minute pairing window after the channel comes up claims the owner
-  seat (persisted); everybody else, groups and broadcasts are dropped without
-  a reply;
+- exactly one sender is answered: the owner. The first private message sent
+  within the ten-minute pairing window after the channel comes up claims the
+  owner seat (persisted). A message the bridge kept from before the channel
+  started (judged by its `ts`) claims nothing; everybody else, groups and
+  broadcasts are dropped without a reply;
 - the chat bridge (`chat_bridge._lead_service`) routes the owner's private
   chat into the lead conversation and sends the answer back to the same chat,
   exactly as the Telegram private chat does;

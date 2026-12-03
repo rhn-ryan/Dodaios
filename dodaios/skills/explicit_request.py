@@ -29,6 +29,7 @@ to a skill called "focus".
 """
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -40,6 +41,8 @@ from dodaios.skills.match_eval import (
     MatchDecision,
 )
 from dodaios.skills.relevance import normalize_text
+
+log = logging.getLogger(__name__)
 
 #: Imperative use-verbs in DE / EN / ES, matched against the RAW utterance
 #: (umlaut and digraph forms both listed). Infinitives are included because
@@ -68,7 +71,7 @@ _EXPLICIT_VERB_RE = re.compile(
 #: request forms ("kannst du …", "can you …") stay commands. Mirrors the
 #: manager's ``_QUESTION_OPENER_RE`` shape.
 _INFO_QUESTION_OPENER_RE = re.compile(
-    r"^\s*(?:(?:hey|hallo|hi|hello|ok(?:ay)?|bitte|please|jarvis)[\s,]+){0,3}"
+    r"^[\s¿¡]*(?:(?:hey|hallo|hi|hello|ok(?:ay)?|bitte|please|por\s+favor|jarvis)[\s,¿¡]+){0,3}"
     r"(?:"
     r"was|wie|wieso|warum|weshalb|wann|wer|wen|wem|wessen|"  # i18n-allow: speech-input vocabulary
     r"welche[rsnm]?|wof[üu]r|wofuer|wozu|woher|wohin|wo|"  # i18n-allow: speech-input vocabulary
@@ -168,7 +171,11 @@ def resolve_explicit_skill_request(
             candidates=(candidate,),
         )
         return skill, decision
-    except Exception:  # noqa: BLE001 — resolution must never break a turn
+    except Exception:  # broad-except: resolution must never break a turn
+        log.warning(
+            "resolve_explicit_skill_request: resolution must never break a turn",
+            exc_info=True,
+        )
         return None
 
 

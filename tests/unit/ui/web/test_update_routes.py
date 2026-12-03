@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -46,6 +47,19 @@ def _patch_latest(monkeypatch: pytest.MonkeyPatch, result: dict | None) -> None:
         return result
 
     monkeypatch.setattr(u, "_fetch_latest_release", _fake)
+
+
+@pytest.fixture(autouse=True)
+def _the_release_key_agrees(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Which commit the release key signed has tests of its own
+    # (test_update_routes_signed_commit.py). The releases in this file carry no
+    # signed commit, so both halves of that check are answered here and the
+    # tests below stay about the rest of the apply path.
+    async def _agrees(assets: object, release_tag: str, target_revision: str) -> None:
+        return None
+
+    monkeypatch.setattr(u, "_signed_commit_assets", lambda release, release_tag: None)
+    monkeypatch.setattr(u, "_require_signed_commit", _agrees)
 
 
 # --------------------------------------------------------------------------- #
@@ -528,6 +542,65 @@ def test_status_reports_pending_update_and_last_result(
         "rolled_back": True,
         "completed_at": 123,
     }
+
+
+@pytest.mark.parametrize(
+    ("stage", "restored"), [("checkout", True), ("installer", False), ("bundle", True)]
+)
+def test_windows_managed_update_reports_post_restart_failure(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    stage: str, restored: bool,
+) -> None:
+    from dodaios.ui import relauncher
+
+    _patch_managed(monkeypatch, tmp_path)
+    monkeypatch.setattr(u, "_running_version", lambda: "4.0.1")
+    _patch_latest(monkeypatch, {
+        "version": "5.7.0", "tag": "v5.7.0", "notes": "", "published_at": None,
+        "release_url": None,
+    })
+    target = "b" * 40
+    _patch_git_show(monkeypatch, {f"{target}:dodaios/__init__.py": '__version__ = "5.7.0"'})
+    (tmp_path / ".git").mkdir()
+    (tmp_path / relauncher.MANAGED_MARKER).write_text('{"profile":"full"}', encoding="utf-8")
+    python = tmp_path / ".venv" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+
+    assert client.get("/api/update/status").json()["update_available"]
+    assert client.post("/api/update/apply").json()["restart_required"]
+    # Exercise the Windows finalizer and its persisted verdict. Stand in for
+    # external processes so every failure stage is deterministic on any OS.
+    revision = ""
+
+    def run(cmd, **kwargs):
+        nonlocal revision
+        assert kwargs["creationflags"] & 0x08000000
+        if cmd[:3] == ["git", "reset", "--hard"]:
+            revision = cmd[-1]
+            failed = revision == target and stage == "checkout"
+        else:
+            assert cmd == [
+                str(python), str(tmp_path / "install" / "installer.py"),
+                "--no-launch", "--with-desktop",
+            ]
+            failed = stage == "installer" if revision == target else not restored
+        return SimpleNamespace(returncode=int(failed))
+
+    with monkeypatch.context() as windows:
+        windows.setattr(relauncher.sys, "platform", "win32")
+        windows.setattr(relauncher.subprocess, "run", run)
+        windows.setattr(relauncher, "update_log_path", lambda: tmp_path / "update-install.log")
+        windows.setattr(
+            relauncher, "_ui_bundle_ready", lambda _: revision != target or stage != "bundle"
+        )
+        assert relauncher.finalize_pending_update(tmp_path) is False
+
+    status = client.get("/api/update/status").json()
+    assert status["pending_update"] is None
+    assert status["last_result"]["ok"] is False
+    assert status["last_result"]["rolled_back"] is restored
+    assert status["last_result"]["failure_stage"] == stage
 
 
 def test_status_hides_stale_manifest_for_non_newer_version(

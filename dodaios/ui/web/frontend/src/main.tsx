@@ -10,15 +10,22 @@ import { installPreloadRecovery } from "./lib/preloadRecovery";
 import { POLL_MS, bundleFingerprint, installBundleWatch } from "./lib/bundleWatch";
 import { reloadHeld, setReloadHold } from "./lib/reloadHold";
 import { useEventStore } from "./store/events";
+import { AGENT_PROVIDER_PREFS_KEY } from "./lib/agentProviderPrefs";
+import { SUBSCRIPTION_CHANGED } from "./lib/providerFamilies";
 import { browserSafeReloadDeps, reloadWhenServable } from "./lib/safeReload";
 import { loadUiLocale, useI18nStore } from "./i18n";
 import { installDomMutationGuard } from "./lib/domMutationGuard";
 import { installSelectAllScope } from "./lib/selectAllScope";
+import { installExternalLinkGuard } from "./lib/externalLinkGuard";
 import "./index.css";
 
 // Before React touches the page: a translator or extension that rewrites
 // nodes under the app must cost one stale label, not the whole view.
 installDomMutationGuard();
+
+// A link in text written elsewhere (a model's reasoning, a README) opens in
+// the person's browser instead of replacing this window with another site.
+installExternalLinkGuard();
 
 // When the frontend is rebuilt while the window is open, the old main bundle
 // still references lazy chunks by their previous content hash; those URLs now
@@ -138,6 +145,13 @@ const queryClient = new QueryClient({
   },
 });
 
+// A subscription signed in or out changes which models every picker offers.
+window.addEventListener(SUBSCRIPTION_CHANGED, () => {
+  for (const queryKey of [AGENT_PROVIDER_PREFS_KEY, ["agent-chat"], ["society", "providers"], ["society", "model-menu"]]) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
+});
+
 // The appshot editor's own desktop window (a click on the corner card) loads
 // just the editor, not the app around it. Lazy, so the app never carries it.
 const AppshotEditorWindow = React.lazy(() =>
@@ -146,7 +160,9 @@ const AppshotEditorWindow = React.lazy(() =>
 // "Select all" outside a text field selects the conversation, not the window.
 installSelectAllScope();
 
-const isEditorWindow = new URLSearchParams(window.location.search).get("view") === "appshot-editor";
+const toolView = new URLSearchParams(window.location.search).get("view");
+const isEditorWindow = toolView === "appshot-editor";
+const CallTranscriptWindow = React.lazy(() => import("./views/CallTranscriptWindow"));
 
 function renderApp(): void {
   ReactDOM.createRoot(document.getElementById("root")!).render(
@@ -158,7 +174,7 @@ function renderApp(): void {
             resetKey="root"
             onRecover={() => window.location.reload()}
           >
-            <AuthGate quiet={isEditorWindow}>
+            <AuthGate quiet={isEditorWindow || toolView === "call-transcript"}>
               {isEditorWindow ? (
                 <React.Suspense
                   fallback={
@@ -167,6 +183,8 @@ function renderApp(): void {
                 >
                   <AppshotEditorWindow />
                 </React.Suspense>
+              ) : toolView === "call-transcript" ? (
+                <React.Suspense fallback={null}><CallTranscriptWindow /></React.Suspense>
               ) : (
                 <>
                   <App />

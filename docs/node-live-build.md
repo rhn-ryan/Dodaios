@@ -75,6 +75,7 @@ interface RevealStep {
 
 interface RevealAdapter<S> {
   steps(input: RevealInput<S>): RevealStep[];   // in the order they play
+  lateJoin?: boolean;      // DOM changes just after the batch started join it (docs only)
 }
 ```
 
@@ -100,8 +101,13 @@ elements alone instead of growing around everything written. An `{ element }`
 target may sit inside a shadow root of the body (the slide canvas does).
 
 A step may set `framed: false` to play without growing the presence frame (a
-new tab in a tab bar). An adapter may set `tagCorner: "bottom"` to put the name
-tag on the frame's lower-left corner (default: top-left).
+new tab in a tab bar).
+
+An adapter sets `lateJoin: true` only when its editor draws after React's
+commit (the docs text editor): then DOM changes in the body within
+`captureMs` of the batch start join it as units. Every other type leaves it
+off. There such changes are the editor's own chrome (the Clips time readout,
+a ruler, a counter), and the frame and cursor would jump to them.
 
 To use `path` targets, add `data-live-path="<JSON Pointer>"` to the elements
 that draw spec items.
@@ -115,24 +121,82 @@ that draw spec items.
 | sheets | `adapters/sheets.ts` | `editors/sheets` |
 | data (Analytics) | `adapters/data.ts` | `editors/data` |
 | motion (Clips) | `adapters/motion.ts` | `editors/motion` |
-| whiteboard | `adapters/whiteboard.ts` | `whiteboard/WhiteboardEditor`. It is not on `EditorShell`: `canvas/BoardPresence.tsx` mounts `LivePresence` and a `LivePlayer` over the canvas, with one invisible marker per piece (`data-live-path="/elements/<first id>"`) that follows the canvas's scroll and zoom. `canvas/liveBuild.ts` plans the pieces (frames, then shapes with their labels, then arrows) and lands them on the canvas on `revealDelays`; the adapter turns the plan into steps. |
+| whiteboard | `canvas/BoardPresence.tsx` | `whiteboard/WhiteboardEditor`. It is not on `EditorShell`: `canvas/BoardPresence.tsx` mounts `LivePresence` and a `LivePlayer` over the canvas, with one invisible marker per piece (`data-live-path="/elements/<first id>"`) that follows the canvas's scroll and zoom. `canvas/liveBuild.ts` plans the pieces (frames, then shapes with their labels, then arrows). The presence takes the landing over (`BuildListener.begin` returns true): each piece's `gesture` grows it through `grow(index, share)` (`partialElement`), and it lands at 1. Without such a listener the board lands the pieces on `revealDelays`. |
 
 ## Presence and tokens
 
 `LivePresence.tsx` draws the pieces and `LivePlayer` (`playback.ts`) moves
-them. The look is black and white, from tokens in `src/index.css` for both
-themes:
+them. They are the ones a colleague's cursor has in a shared document:
+
+- **The cursor** is the agent's arrow, the same as over its browser
+  (`components/society/card/AgentArrow.tsx`): a rounded arrowhead without a
+  tail, dark with a white rim, under a soft glow in the app's signal colour
+  (`--accent`). It arrives out of a soft blur. It leans with its speed as it
+  travels (up to `LEAN_MAX_DEG`). After a move of `RING_AFTER_PX` or more, a
+  ring opens in the glow's colour where it lands. When the agent starts to
+  think, it gives one small shake. Reduced motion drops all four.
+  While text is written at a caret it stays at the caret. Otherwise it rests
+  at the end of the last line written, or at the lower right corner of a
+  picture, chart or shape. An editor's controls inside a block ("Add row")
+  and a chart's axis labels are not its text. The cursor moves with an
+  exponential ease-out that is re-aimed every frame (`CARET_EASE_MS`,
+  `HOP_EASE_MS`), so it keeps up with a caret that moves every few
+  milliseconds. When the element it rests on scrolls, the cursor moves with it.
+- **The name tag** hangs under the tip, dark with white words. The corner
+  nearest the arrow is drawn sharp, like a speech bubble's. Near the right or
+  bottom edge it moves to the left or above, and the sharp corner moves with
+  it. Between edits, after `THINKING_AFTER_MS` of quiet, the tag says what
+  the agent is doing, with a slow sheen over the words. There is no separate
+  status pill. `live/agentActivity.ts` reads the running turn of the
+  conversation the node is built from (the chat store beside the node, else
+  the lead's). The tag shows the latest tool call in the work trace's own
+  words ("Dodaios · Searched the web · …", "Dodaios · Read notes.md"), or the
+  headline of a thought ("Thinking…" when the runner hides it). The node
+  tool's own writes do not count, because they are the build. Without a loaded
+  conversation the tag says "Dodaios is working…" ("is drawing" on a board).
+- **The frame** grows around what this batch has written. When the next
+  target does not overlap it (the next slide, a part of the editor far away),
+  the frame does not glide across the editor. It lands on the new target and
+  fades in.
+- Nothing is drawn until the cursor rests on something written
+  (`data-placed`). Before that, the chat card's "being built" line is the
+  only sign.
+- **Scrolling.** A scroll moves the frame and the cursor rigidly, in the same
+  frame as the content: the player follows the work's scroller offsets each
+  frame. A target that only moved (a board pan, a resized window, an inner
+  area that scrolled) takes the frame along at once. Only the presence's own
+  growth and moves are eased.
+- **Out of view.** When the work lies outside the visible area (the person
+  scrolled away), the cursor is not drawn at the edge. A chip with the
+  agent's name sits in the middle of that edge and points toward the work.
+  Pressing it brings the work back into view (`LivePlayer.resume`, a pan on a
+  board) and the view follows the writing again.
+
+The cursor works where the work is (`live/writing.ts`):
+
+| Type | What the hand does |
+|------|--------------------|
+| docs | A paragraph, a heading, a list item and a quote are written word group by word group at the caret. A table row is typed cell by cell. |
+| sheets | The header and each row are typed cell by cell from the left (`cellsWriting`, `CELL_MS` each). |
+| slides | Text is written at its caret. A picture shows a skeleton first. |
+| motion (Clips) | A new clip is pulled out to its length: the cursor drags its right edge while it grows (`gesture`, `PULL_MS`). |
+| whiteboard | Each piece is drawn: a shape grows from its corner as the cursor drags to the opposite one, and an arrow is pulled along its points. A text is typed letter by letter, and a label appears once its box is drawn. |
+| data | A figure counts up and a chart draws, with the cursor at the end of the card. |
+
+Arrow and tag look the same in both themes, so they read on any page. The
+frame and the skeletons come from tokens in `src/index.css`:
 
 | Token | Light | Dark | Used for |
 |-------|-------|------|----------|
-| `--presence-ink` | near-black | near-white | cursor fill, frame, tag ground |
-| `--presence-on-ink` | near-white | near-black | tag text, cursor rim |
+| `--presence-ink` | near-black | near-white | the frame |
+| `--accent` | signal blue | signal blue | the arrow's glow and the landing ring (`--agent-glow` overrides it) |
 | `--presence-frame-alpha` | 0.55 | 0.6 | the frame's strength |
-| `--presence-pill-bg`, `--presence-pill-ink` | | | the status pill |
+| `--presence-pill-bg`, `--presence-pill-ink` | | | the slides editor's "working on slide N" chip |
 | `--presence-skeleton`, `--presence-skeleton-sheen` | | | skeleton blocks and their shimmer |
 
 When two or more agents build at once, `presenceTint` gives each one a muted
-tint. A single agent is always the plain ink. Do not use gold, hues or glow.
+tint. It sets `--agent-glow` (the glow and the ring) and `--presence-ink` (the
+frame). A single agent always glows in the signal colour. Use no other hue.
 
 ## Timings
 
@@ -145,8 +209,21 @@ tint. A single agent is always the plain ink. Do not use gold, hues or glow.
 | `maxBatchMs` | 3000 | A batch never plays longer. Long batches are compressed. |
 | `maxUnits` | 60 | More units are revealed in groups. |
 | `settleWaitMs` | 160 | The wait before a retry, and before opening mid-build. |
-| `captureMs` | 700 | DOM changes this long after the batch started still join it. |
+| `captureMs` | 700 | DOM changes this long after the batch started still join it (only with `lateJoin`). |
 | `openSlideMs` | 150 | The node window sliding in. |
+
+The presence, also in `playback.ts`:
+
+| Name | Value | Meaning |
+|------|-------|---------|
+| `CARET_EASE_MS` | 35 | The cursor's ease-out time constant while it follows a caret. |
+| `HOP_EASE_MS` | 110 | The same for a move from one written block to the next. |
+| `THINKING_AFTER_MS` | 600 | Quiet after a batch before the tag shows the status. |
+| `LEAN_MAX_DEG` | 10 | The most the arrow leans while it travels. |
+| `RING_AFTER_PX` | 48 | A move at least this long opens a ring where the cursor lands. |
+| `CELL_MS` (`writing.ts`) | 120 | One cell of a row being typed. |
+| `PULL_MS` (`adapters/motion.ts`) | 460 | A new clip pulled out to its length. |
+| `DRAW_MS` (`BoardPresence.tsx`) | 420 / 480 / 380 | A board shape, frame or arrow drawn. A text takes 220 ms plus 22 ms per letter, at most 900 ms. |
 
 Presence fades `PRESENCE_LINGER_MS` (1.5 s) after the agent's turn ends. A
 build with no agent write for `IDLE_SETTLE_MS` (90 s) ends anyway.
@@ -155,7 +232,7 @@ build with no agent write for `IDLE_SETTLE_MS` (90 s) ends anyway.
 
 - Typing, a click into the content, the wheel or a touch in the body finishes
   the playback at once. The view then stops following the writing until the
-  build ends.
+  person presses the edge chip or the build ends.
 - The view follows the writing (`scrollIntoView`, nearest) only until then.
 - With `prefers-reduced-motion`, the batch shows at once. Only the presence
   moves.
@@ -174,6 +251,13 @@ The `node` tool's guide for docs, slides, sheets and data ends with
 with its title and a skeleton spec, then fills it with several `update` calls
 with `changes`, in reading order. Each call is one batch. The playback only
 smooths each step.
+
+A sheet's skeleton names each column's type and unit. The grid infers an
+untyped column's type from its cells, so an empty column counts as text: it
+is 160 px wide and shares the free width. When the first number arrives, the
+column becomes a fixed 112 px number column, and every column jumps to new
+widths in the middle of the build. With the type known from the start, the
+grid lays out once.
 
 ## Testing a reveal by hand
 

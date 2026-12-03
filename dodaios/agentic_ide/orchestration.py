@@ -21,17 +21,21 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from dodaios.core.protocols import CodingSessionGateway
+from dodaios.core.workspace_view import VIEW_CHAT, VIEW_GRID
 from dodaios.live.state import LiveLedger
 
+from . import pane_launch
 from .awareness import snapshot
 from .chat_threads import (
     ChatThreads,
     chat_provider,
     is_thread,
-    provider_for_model,
     session_of,
     spawn_mode,
 )
+from .creation_claims import UNCLAIMED, Claim, CreationClaims, agents_of, place_of
+from .pane_launch import coding_cli as _coding_cli
+from .pane_launch import default_cli as _default_cli
 from .session import (
     MAX_PANES_PER_REQUEST,
     AgentBusyError,
@@ -42,7 +46,6 @@ from .session import (
     terminals_added_event,
 )
 from .workspace_catalog import project_graph
-from .workspace_view import VIEW_CHAT, VIEW_GRID
 
 
 def _matches(reference: str, *values: str) -> bool:
@@ -77,7 +80,9 @@ _WORKSPACE_ACTIONS = frozenset({"open_workspace", "restore", "show"})
 # Chat threads one request may open. Each is a coding CLI working at once.
 MAX_THREADS_PER_REQUEST = 16
 # What a chat thread takes besides a task; the rest belongs to terminal panes.
-_THREAD_ACTIONS = frozenset({"resolve", "send", "observe", "context", "interrupt", "watch"})
+_THREAD_ACTIONS = frozenset(
+    {"resolve", "send", "observe", "context", "interrupt", "watch", "respond"}
+)
 # How much of an agent's last prompt the status board repeats.
 _STATUS_JOB_CHARS = 200
 # How many times one request may be re-attempted after receipts proving that
@@ -120,48 +125,9 @@ _KEY_GAP_S = 0.08
 # An apostrophe inside a name joins, it does not split: the workspace "VM`s"
 # is spoken "VMs" (live 2026-10-01), and "vm s" never matched "vms".
 _JOINERS = re.compile("['`\u00b4\u2018\u2019]")
-# Words around a spoken CLI name that never name the CLI ("Claude Code agent").
-_CLI_FILLER = frozenset(
-    {
-        "agent", "agents", "agenten", "terminal", "terminals", "session", "sessions",
-        "pane", "panes", "coding", "cli", "new",
-    }
-)  # fmt: skip
-
-
 def _words(text: str) -> list[str]:
     joined = _JOINERS.sub("", text.casefold())
     return [w for w in re.sub(r"[\W_]+", " ", joined).split() if w not in _FILLER]
-
-
-def _coding_cli(spoken: str) -> str | None:
-    """The coding CLI a spoken or typed name means, or ``None``.
-
-    Reads it the way the spoken spawn path does (``intent.canonical_agent``),
-    then forgives what a transcript wraps around the name or garbles after it:
-    "Claude Code agent" and "Claude Cotec" both mean a Claude Code pane.
-    """
-    from .intent import canonical_agent
-
-    words = [w for w in re.split(r"[\s_-]+", spoken.casefold()) if w]
-    kept = [w for w in words if w not in _CLI_FILLER] or words
-    for attempt in (" ".join(words), " ".join(kept), *kept[:1]):
-        found = canonical_agent(attempt) if attempt else None
-        if found and accepts_prompts(found):
-            return found
-    return None
-
-
-def _default_cli() -> str | None:
-    """The first installed coding CLI, for a request that names none."""
-    from dodaios.workspace import agents as workspace_agents
-
-    from .session import agent_argv
-
-    for info in workspace_agents.coding_agents():
-        if accepts_prompts(info.name) and agent_argv(info.name) is not None:
-            return info.name
-    return None
 
 
 def _score(reference: str, ids: Iterable[str], names: Iterable[str]) -> int:
@@ -255,29 +221,9 @@ def _assignment(args: dict) -> str:
     return json.dumps([str(args.get("prompt") or "").strip(), args.get("image_refs", [])])
 
 
-def _pane_picks(cli: str | None, entry: dict[str, Any], args: dict[str, Any]) -> dict[str, str]:
-    """The model and effort a new pane starts on, as this CLI spells them.
-
-    Read from the group's own entry, else from the request. Words the person
-    used ("Fable 5.2", "max") are folded onto what the CLI takes; a pick it
-    cannot take is left out, so the pane still opens, on its default.
-    """
-    model = str(entry.get("model") or args.get("model") or "").strip()
-    effort = str(entry.get("effort") or args.get("effort") or "").strip()
-    if not cli or not (model or effort):
-        return {}
-    from dodaios.workspace import launch_picks
-
-    row = chat_provider(cli)
-    if model and row is not None:
-        from dodaios.society.coding_threads import match_model
-
-        model = match_model(row, model)
-    picks = {
-        "model": launch_picks.normalize_model(cli, model),
-        "effort": launch_picks.normalize_effort(cli, effort),
-    }
-    return {key: value for key, value in picks.items() if value}
+def _deliveries_accepted(deliveries: list[dict[str, Any]]) -> bool:
+    """Every assignment was delivered and none has already failed at startup."""
+    return all(d.get("status") == "accepted" and d.get("success") is not False for d in deliveries)
 
 
 def _git_brief(folder: str) -> dict[str, Any] | None:
@@ -316,11 +262,12 @@ class WorkspaceOrchestrator:
             inspect.signature(ledger.claim).bind(
                 "", "", "", {}, 0, deduplicate_unconfirmed=True,
             )
-            self._ledger_compatible = callable(getattr(ledger, "operation", None))
+            self._ledger_compatible = callable(getattr(ledger, "operations", None))
         except (AttributeError, TypeError, ValueError):
             # No ledger (resolve-only use) or an old one: surface a restart
             # requirement below instead of a partial dispatch.
             self._ledger_compatible = False
+        self.creations = CreationClaims(ledger)
         # request_id -> (target IDs, issued at, prompt sent under it or "")
         self._issued: dict[str, tuple[dict[str, str], float, str]] = {}
         # request_ids minted for a pane the caller NAMED (call-sign, custom
@@ -463,7 +410,7 @@ class WorkspaceOrchestrator:
         threads = await self._threads_in(args, graph)
         for thread in threads:
             counts[thread["state"]] = counts.get(thread["state"], 0) + 1
-            if thread["state"] == "needs_input":
+            if thread["state"] in {"needs_input", "needs_attention"}:
                 needs_you.append(f"{thread['name']} (chat thread)")
         return {
             "status": "ok",
@@ -473,7 +420,8 @@ class WorkspaceOrchestrator:
             **({"threads": threads} if threads else {}),
             **({"closed_workspaces": closed} if closed else {}),
             "note": (
-                "busy = in a turn; needs_input = showing a question; idle = its conversation "
+                "starting = waiting for runner output; busy = in a turn; "
+                "needs_input = showing a question; idle = its conversation "
                 "is waiting; empty = unused; needs_attention = stopped, failed or exited. "
                 "A finished turn says nothing about whether the work is correct. observe one "
                 "agent for what it wrote; git counts uncommitted files per workspace folder. "
@@ -790,25 +738,22 @@ class WorkspaceOrchestrator:
 
     async def create(self, args: dict[str, Any], *, trace_id: str = "") -> dict[str, Any]:
         """Claim creation before allocating panes; a retry only reads its receipt."""
-        request_id = str(
-            args.get("_dispatch_scope") or args.get("request_id") or trace_id or uuid4().hex
-        )
-        arguments = {k: v for k, v in args.items() if not k.startswith("_") and k != "request_id"}
-        # Scope is part of image authorization, even though it is host-owned.
-        if args.get("image_refs"):
-            arguments["image_scope"] = args.get("_image_scope", "")
-        previous = await asyncio.to_thread(
-            self.ledger.claim, "workspace-create", request_id, "create", arguments, 0,
+        claim, previous = await asyncio.to_thread(
+            self.creations.claim, args, self._send_tokens(), trace_id=trace_id,
         )
         if previous is not None:
             return previous
-        result = await self._create(args, trace_id=trace_id, creation_id=request_id)
-        result["request_id"] = request_id
-        await asyncio.to_thread(self.ledger.finish, "workspace-create", request_id, result)
+        result = await self._create(args, trace_id=trace_id, claim=claim)
+        result["request_id"] = claim.call_id
+        await asyncio.to_thread(self.ledger.finish, *claim, result)
         return result
 
+    def _send_tokens(self) -> frozenset[str]:
+        with self._issued_lock:
+            return frozenset(self._issued)
+
     async def _create(
-        self, args: dict[str, Any], *, trace_id: str, creation_id: str,
+        self, args: dict[str, Any], *, trace_id: str, claim: Claim,
     ) -> dict[str, Any]:
         """Open new coding agents in one workspace, then optionally brief them.
 
@@ -826,7 +771,7 @@ class WorkspaceOrchestrator:
         """
         fallback = ""
         if spawn_mode(args.get("mode")) == VIEW_CHAT:
-            opened = await self._create_threads(args, trace_id=trace_id, creation_id=creation_id)
+            opened = await self._create_threads(args, trace_id=trace_id, claim=claim)
             if isinstance(opened, dict):
                 return opened
             fallback = opened
@@ -846,72 +791,41 @@ class WorkspaceOrchestrator:
                 "status": "stale_target", "success": False,
                 "reason": "The explicit workspace/project IDs do not match. Nothing was created.",
             }
-        spoken_cli = str(args.get("cli") or "").strip()
-        cli = _coding_cli(spoken_cli) if spoken_cli else None
-        if spoken_cli and cli is None:
-            from dodaios.workspace import agents as workspace_agents
-
-            return {
-                "status": "needs_clarification",
-                "kind": "cli",
-                "reason": f"'{spoken_cli}' is not a coding CLI this app can open.",
-                "candidates": [
-                    a.name for a in workspace_agents.coding_agents() if accepts_prompts(a.name)
-                ],
-            }
-        try:
-            count = int(args.get("count") or 1)
-        except (TypeError, ValueError):  # a malformed count falls back to one terminal
-            count = 1
-        count = max(1, min(count, MAX_PANES_PER_REQUEST))
-        name = str(args.get("name") or "").strip()
+        owner = self.registry.get(workspace["id"])
+        computer = Registry.new_pane_computer(owner) if owner else ""
+        groups = await pane_launch.groups(
+            args, folder=workspace["folder"], inherit=True, remote=bool(computer),
+        )
+        if isinstance(groups, dict):
+            return groups
+        count = sum(n for _, n, _ in groups)
+        name = str(args.get("name") or "").strip() if count == 1 else ""
         created = []
         capped = False
         creation_error = ""
-        mixed = args.get("agents")
-        if isinstance(mixed, list) and mixed:
-            # "Five Claude Code and three Codex" in one call.
-            groups = self._groups(args)
-            if isinstance(groups, dict):
-                return groups
-            count = sum(n for _, n, _ in groups)
-        # A model or effort the person named: the pane starts on it.
-        picks = (
-            _pane_picks(cli or _default_cli(), args, args)
-            if args.get("model") or args.get("effort") else {}
-        )
         try:
-            if isinstance(mixed, list) and mixed:
-                created, capped = [], False
-                for group_cli, group_count, group_picks in groups:
-                    if group_picks:
-                        for _ in range(group_count):
-                            created.append(await self.registry.add_terminal(
-                                workspace_id=workspace["id"], agent=group_cli, **group_picks
-                            ))
-                        continue
+            if computer:
+                await pane_launch.check_remote_runners(
+                    computer, [cli for cli, _, _ in groups if cli],
+                    Registry._computer_label(computer),
+                )
+            for cli, group_count, picks in groups:
+                if picks or name:
+                    for _ in range(group_count):
+                        created.append(await self.registry.add_terminal(
+                            workspace_id=workspace["id"], agent=cli,
+                            name=name or None, model=picks.get("model"), effort=picks.get("effort"),
+                        ))
+                else:
                     made, cut = await self.registry.add_terminals(
-                        group_count, agent=group_cli, workspace_id=workspace["id"]
+                        group_count, agent=cli, workspace_id=workspace["id"]
                     )
                     created.extend(made)
                     capped = capped or cut
-            elif picks or (count == 1 and name):
-                for _ in range(count):
-                    created.append(await self.registry.add_terminal(
-                        workspace_id=workspace["id"],
-                        agent=cli or (_default_cli() if picks else None),
-                        **({"name": name} if name and count == 1 else {}),
-                        **picks,
-                    ))
-                capped = False
-            else:
-                created, capped = await self.registry.add_terminals(
-                    count, agent=cli, workspace_id=workspace["id"]
-                )
         except SessionError as exc:  # Return the refusal or partial creation receipt to the caller.
             if not created:
                 return {
-                    "status": "not_accepted",
+                    "status": "not_accepted", "success": False,
                     "reason": str(exc),
                     "project_id": project["id"],
                     "workspace_id": workspace["id"],
@@ -937,8 +851,7 @@ class WorkspaceOrchestrator:
             "project_id": project["id"],
             "workspace_id": workspace["id"],
             "agents": [
-                {"terminal_id": target["terminal_id"], "name": term.name, "cli": term.agent,
-                 "request_id": request_id}
+                pane_launch.receipt(term, target["terminal_id"], request_id)
                 for target, term, request_id in zip(targets, created, delivery_ids, strict=True)
             ],
             "requested": count,
@@ -948,8 +861,8 @@ class WorkspaceOrchestrator:
         # Persist identity before slow CLI startup. Cancellation or a late result
         # must never turn "pane allocated" into permission to allocate another.
         await asyncio.to_thread(
-            self.ledger.finish, "workspace-create", creation_id,
-            {**result, "status": "uncertain", "success": False, "request_id": creation_id,
+            self.ledger.finish, *claim,
+            {**result, "status": "uncertain", "success": False, "request_id": claim.call_id,
              "reason": "New panes exist; startup/delivery is pending. Observe only these IDs. "
                        "Do not recreate, reassign or send correction prompts."},
         )
@@ -973,6 +886,9 @@ class WorkspaceOrchestrator:
                                 "prompt": prompt,
                                 "image_refs": args.get("image_refs", []),
                                 "_image_scope": args.get("_image_scope", ""),
+                                # Decided once for the creation; a new pane's
+                                # first prompt is not checked a second time.
+                                "_brief": args.get("_brief"),
                             },
                             trace_id=trace_id,
                         )
@@ -980,20 +896,18 @@ class WorkspaceOrchestrator:
                     )
                 )
             )
-            result["success"] = not creation_error and all(
-                d.get("status") == "accepted" for d in result["deliveries"]
-            )
+            result["success"] = not creation_error and _deliveries_accepted(result["deliveries"])
         return result
 
     async def _create_threads(
-        self, args: dict[str, Any], *, trace_id: str, creation_id: str,
+        self, args: dict[str, Any], *, trace_id: str, claim: Claim,
     ) -> dict[str, Any] | str:
         """Open the new coding agents as chat threads, the IDE's Chat mode.
 
         Returns the creation receipt, or the sentence saying why these agents
         can only be terminal panes; the caller then opens them in the grid.
-        One creation is allowed per request, so that fallback happens here and
-        is never left to a second call.
+        The call owns one claim, so that fallback happens here and is never
+        left to a second call.
         """
         from dodaios.core.delegation import current_delegation_origin
         from dodaios.core.image_references import get_store
@@ -1001,25 +915,26 @@ class WorkspaceOrchestrator:
         service = self.threads.service()
         if service is None:
             return "Chat threads are not available in this build; opened as terminal panes."
-        groups = self._thread_groups(args, service)
-        if not isinstance(groups, list):
-            return groups
+        from dodaios.society.coding_threads import _ensure_project, _label_of
+
         graph = await asyncio.to_thread(self.graph)
         place = self._thread_place(args, graph)
         if "folder" not in place:
             return place
         folder = place["folder"]
-        from dodaios.society.coding_threads import _ensure_project, _installed_clis, _label_of
-
-        installed = await _installed_clis()
-        missing = [_label_of(row.id) for row, *_ in groups if not installed.get(row.agent, True)]
-        if missing:
-            return {
-                "status": "not_accepted",
-                "reason": f"{', '.join(dict.fromkeys(missing))} is not installed on this "
-                          "computer. Nothing was created.",
-                **{k: place[k] for k in ("project_id", "workspace_id")},
-            }
+        groups = await self._launch_thread_groups(args, service, place)
+        if not isinstance(groups, list):
+            return groups
+        decision = args.get("_brief")
+        efforts: dict[str, Any] = {}
+        if decision is not None:
+            # No effort was named: each agent starts on the one its job size
+            # calls for on its model (``dodaios.briefs.effort``).
+            sized = []
+            for row, count, picks in groups:
+                picks, efforts[str(row.id)] = self._effort_pick(decision, row, picks)
+                sized.append((row, count, picks))
+            groups = sized
         requested = sum(count for _, count, _ in groups)
         wanted = [
             (row, picks) for row, count, picks in groups for _ in range(count)
@@ -1036,6 +951,9 @@ class WorkspaceOrchestrator:
         created: list[dict[str, Any]] = []
         creation_error = ""
         seen: dict[str, int] = {}
+        from dodaios.orchestrator.verification import workdir
+
+        worktrees: dict[str, Any] = {}
         try:
             for row, picks in wanted:
                 # The CLI's own name as the IDE shows it ("Claude Code"),
@@ -1046,11 +964,20 @@ class WorkspaceOrchestrator:
                 label = name if name and len(rows) == 1 else (
                     f"{shown} {seen[shown]}" if several else shown
                 )
-                created.append(self.threads.create(
-                    folder=folder, row=row, name=label,
+                # A checkout of its own for the thread, only with
+                # ``[rsi] worktree_per_run = true`` (off by default); else
+                # ``None`` and the thread runs in the project folder.
+                made = await asyncio.to_thread(workdir.for_new_thread, folder, label)
+                thread = self.threads.create(
+                    folder=made.folder if made is not None else folder, row=row, name=label,
                     title=name if name and len(rows) == 1 else "",
                     **picks,
-                ))
+                )
+                if made is not None:
+                    workdir.bind(made, session_of(thread["terminal_id"]))
+                    thread = {**thread, "folder": made.folder, "branch": made.branch}
+                    worktrees[thread["terminal_id"]] = made
+                created.append(thread)
         except Exception as exc:  # noqa: BLE001 - earlier threads exist; keep their IDs
             from loguru import logger
 
@@ -1091,8 +1018,8 @@ class WorkspaceOrchestrator:
         # Persist identity before the first turn starts, as the grid does: a
         # cancelled or late result must never become permission to open more.
         await asyncio.to_thread(
-            self.ledger.finish, "workspace-create", creation_id,
-            {**result, "status": "uncertain", "success": False, "request_id": creation_id,
+            self.ledger.finish, *claim,
+            {**result, "status": "uncertain", "success": False, "request_id": claim.call_id,
              "reason": "New chat threads exist; delivery is pending. Observe only these IDs. "
                        "Do not recreate, reassign or send correction prompts."},
         )
@@ -1101,15 +1028,49 @@ class WorkspaceOrchestrator:
             images = get_store().resolve(
                 str(args.get("_image_scope") or ""), args.get("image_refs", [])
             )
+            briefs: list[Any] = [None] * len(created)
+            if decision is not None:
+                from dodaios.briefs import handoff
+
+                # Each new agent reads the brief as its own model wants it. The
+                # standing rules reach a thread Dodaios opens through its runner.
+                briefs = [
+                    handoff.delivery_for(
+                        decision,
+                        cli=str(row.agent or ""),
+                        model=str(thread.get("model") or getattr(row, "default_model", "") or ""),
+                        effort=efforts.get(str(row.id)),
+                    )
+                    for (row, _picks), thread in zip(wanted, created, strict=False)
+                ]
+            # A thread in its own worktree is told so, and reads the files the
+            # brief names there: what it is shown and what it reads alike.
+            sent: list[str] = []
+            for index, thread in enumerate(created):
+                made = worktrees.get(thread["terminal_id"])
+                if made is None:
+                    sent.append(prompt)
+                    continue
+                sent.append(workdir.localize(prompt, made))
+                if briefs[index] is not None:
+                    from dataclasses import replace
+
+                    briefs[index] = replace(
+                        briefs[index], text=workdir.localize(briefs[index].text, made)
+                    )
             deliveries = await asyncio.gather(
                 *(
                     self.threads.send(
-                        session_of(thread["terminal_id"]), prompt, name=thread["name"],
-                        origin=origin, images=images,
+                        session_of(thread["terminal_id"]), text, name=thread["name"],
+                        origin=origin, images=images, brief=brief,
                     )
-                    for thread in created
+                    for thread, text, brief in zip(created, sent, briefs, strict=True)
                 )
             )
+            if decision is not None:
+                result["brief"] = handoff.receipt(
+                    decision, [made for made in briefs if made is not None]
+                )
             result["deliveries"] = [
                 {**delivery, "target": target, "request_id": request_id, "trace_id": trace_id}
                 for delivery, target, request_id in zip(
@@ -1118,14 +1079,75 @@ class WorkspaceOrchestrator:
             ]
             for request_id in delivery_ids:
                 self._mark_sent(request_id, _assignment(args))
-            result["success"] = not creation_error and all(
-                d.get("status") == "accepted" for d in result["deliveries"]
-            )
+            result["success"] = not creation_error and _deliveries_accepted(result["deliveries"])
         await self._show_threads([session_of(t["terminal_id"]) for t in created], origin)
         return result
 
+    async def _launch_thread_groups(
+        self, args: dict[str, Any], service: Any, place: dict[str, str],
+    ) -> list[tuple[Any, int, dict[str, str]]] | dict[str, Any] | str:
+        """Check every group's selected CLI before allocating any worktree or thread."""
+        from dodaios.agent_chat.launch_models import check_launch_login, coding_runner, live_catalog
+        from dodaios.society.coding_threads import _installed_clis
+
+        installed = await _installed_clis()
+        folder = place["folder"]
+        named_model = args.get("model") or any(
+            isinstance(entry, dict) and entry.get("model") for entry in args.get("agents") or []
+        )
+        live = await live_catalog(folder, installed) if named_model else None
+        groups = await asyncio.to_thread(
+            self._thread_groups, args, service, installed, live, folder
+        )
+        if not isinstance(groups, list):
+            return groups
+        try:
+            for row in dict.fromkeys(row for row, *_ in groups):
+                if not installed.get(row.agent, False):
+                    raise ValueError(f"Could not confirm {row.label} is installed here.")
+                await asyncio.to_thread(coding_runner, row)
+                await asyncio.to_thread(check_launch_login, row)
+        except ValueError as exc:  # Return the runner setup error before allocating threads.
+            return {
+                "status": "not_accepted", "success": False, "reason": str(exc),
+                "project_id": place["project_id"], "workspace_id": place["workspace_id"],
+            }
+        return groups
+
+    def _thread_provider(
+        self, spoken: str, picks: dict[str, str], service: Any, installed: dict[str, bool] | None,
+        live: dict[str, list[dict[str, Any]]] | None, folder: str,
+    ) -> Any:
+        """The provider for a group and its canonical model, or a refusal."""
+        cli = _coding_cli(spoken) if spoken else None
+        if spoken and cli is None:
+            from .pane_launch import unknown_cli
+
+            return unknown_cli(spoken)
+        row = chat_provider(cli) if cli else None
+        if picks["model"] and (row is not None or not cli):
+            from dodaios.agent_chat.launch_models import LaunchModelError, resolve_model
+
+            try:
+                row, picks["model"] = resolve_model(
+                    picks["model"], row=row, installed=installed,
+                    cwd=folder,
+                    live=live,
+                )
+            except LaunchModelError as exc:  # Its receipt explains the refusal to the caller.
+                return exc.receipt()
+        elif not cli:
+            row = self.threads.default_provider(service, _default_cli())
+        if row is None:
+            return (
+                f"{spoken or 'The coding CLI'} runs only as a terminal pane; opened in "
+                "the grid instead of Chat."
+            )
+        return row
+
     def _thread_groups(
-        self, args: dict[str, Any], service: Any,
+        self, args: dict[str, Any], service: Any, installed: dict[str, bool] | None = None,
+        live: dict[str, list[dict[str, Any]]] | None = None, folder: str = "",
     ) -> list[tuple[Any, int, dict[str, str]]] | dict[str, Any] | str:
         """``(chat provider, count, model and effort)`` per requested CLI.
 
@@ -1138,34 +1160,14 @@ class WorkspaceOrchestrator:
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            spoken = str(entry.get("cli") or "").strip()
+            spoken = str(entry.get("cli") or args.get("cli") or "").strip()
             picks = {
                 key: str(entry.get(key) or args.get(key) or "").strip()
                 for key in ("model", "effort")
             }
-            cli = _coding_cli(spoken) if spoken else None
-            if spoken and cli is None:
-                from dodaios.workspace import agents as workspace_agents
-
-                return {
-                    "status": "needs_clarification",
-                    "kind": "cli",
-                    "reason": f"'{spoken}' is not a coding CLI this app can open.",
-                    "candidates": [
-                        a.name for a in workspace_agents.coding_agents() if accepts_prompts(a.name)
-                    ],
-                }
-            row = (
-                chat_provider(cli) if cli
-                # "A Fable 5.2 agent": the model says which CLI is meant.
-                else (picks["model"] and provider_for_model(picks["model"]))
-                or self.threads.default_provider(service, _default_cli())
-            )
-            if row is None:
-                return (
-                    f"{spoken or 'The coding CLI'} runs only as a terminal pane; opened in "
-                    "the grid instead of Chat."
-                )
+            row = self._thread_provider(spoken, picks, service, installed, live, folder)
+            if isinstance(row, (str, dict)):
+                return row
             try:
                 count = int(entry.get("count") or 1)
             except (TypeError, ValueError):  # a malformed count falls back to one thread
@@ -1292,8 +1294,20 @@ class WorkspaceOrchestrator:
             return {
                 "status": "not_accepted", "target": target,
                 "reason": f"{action} belongs to terminal panes. A chat thread takes send, "
-                          "observe, interrupt and watch; the person answers its question, "
-                          "plan and approval cards and archives it in the Agentic IDE.",
+                          "observe, interrupt, watch and respond (an answer to its open "
+                          "question); the person answers its plan and approval cards and "
+                          "archives it in the Agentic IDE.",
+            }
+        if action == "respond":
+            # An agent's question goes to the one who handed the work over first.
+            answer = str(args.get("prompt") or "").strip()
+            if not answer:
+                raise ValueError("Responding requires the answer as prompt.")
+            return {
+                **await self.threads.answer(
+                    session_id, answer.splitlines(), origin=current_delegation_origin.get(),
+                ),
+                "target": target,
             }
         if action in {"observe", "context", "resolve"}:
             skip = None
@@ -1348,13 +1362,27 @@ class WorkspaceOrchestrator:
                 break
         if previous is not None:
             return {"target": target, "request_id": request_id, **previous}
+        decision, brief = args.get("_brief"), None
+        if decision is not None:
+            from dodaios.briefs import handoff
+
+            known = decision.order.recipient
+            brief = handoff.delivery_for(
+                decision,
+                cli=known.cli,
+                model=known.model,
+                # A thread the person opened has no other way to the standing rules.
+                rules_in_message=known.first_order and not known.system_channel,
+            )
         result = {
             **await self.threads.send(
                 session_id, prompt, origin=current_delegation_origin.get(),
                 images=get_store().resolve(image_scope, refs),
                 when_busy="refuse" if while_busy == "queue" else while_busy,
+                brief=brief,
             ),
             "target": target, "request_id": request_id, "trace_id": trace_id,
+            **({"brief": handoff.receipt(decision)} if decision is not None else {}),
         }
         await asyncio.to_thread(
             self.ledger.finish, "workspace-orchestration", receipt_id, result
@@ -1625,26 +1653,19 @@ class WorkspaceOrchestrator:
                 "workspace": session.name,
                 "agents": [t.name for t in session.terminals],
             }
-        scope = str(args.get("_dispatch_scope") or "")
-        if not scope:
-            return await self._open_workspace(args, graph, trace_id=trace_id, creation_id="")
-        # One request scope opens at most one workspace: a retry, or a second
-        # call in the same turn, reads the receipt instead of opening another.
-        arguments = {k: v for k, v in args.items() if not k.startswith("_") and k != "request_id"}
-        if args.get("image_refs"):
-            arguments["image_scope"] = args.get("_image_scope", "")
-        previous = await asyncio.to_thread(
-            self.ledger.claim, "workspace-create", scope, "open_workspace", arguments, 0,
-        )
+        if not args.get("_dispatch_scope"):
+            return await self._open_workspace(args, graph, trace_id=trace_id, claim=UNCLAIMED)
+        # A retry reads the receipt instead of opening another workspace.
+        claim, previous = await asyncio.to_thread(self.creations.claim, args, self._send_tokens())
         if previous is not None:
             return previous
-        result = await self._open_workspace(args, graph, trace_id=trace_id, creation_id=scope)
-        result["request_id"] = scope
-        await asyncio.to_thread(self.ledger.finish, "workspace-create", scope, result)
+        result = await self._open_workspace(args, graph, trace_id=trace_id, claim=claim)
+        result["request_id"] = claim.call_id
+        await asyncio.to_thread(self.ledger.finish, *claim, result)
         return result
 
     async def _open_workspace(
-        self, args: dict[str, Any], graph: dict[str, Any], *, trace_id: str, creation_id: str,
+        self, args: dict[str, Any], graph: dict[str, Any], *, trace_id: str, claim: Claim,
     ) -> dict[str, Any]:
         """Open a folder by path, or a known project by name or ID, for new agents.
 
@@ -1663,7 +1684,7 @@ class WorkspaceOrchestrator:
             # The tab name of a workspace is not a thread's title.
             opened = await self._create_threads(
                 {**args, "name": "", "workspace": "", "workspace_id": ""},
-                trace_id=trace_id, creation_id=creation_id,
+                trace_id=trace_id, claim=claim,
             )
             if isinstance(opened, dict):
                 return opened
@@ -1686,7 +1707,7 @@ class WorkspaceOrchestrator:
                     {"project": p["name"], "folder": p["path"]} for p in graph["projects"]
                 ],
             }
-        groups = self._groups(args)
+        groups = await pane_launch.groups(args, folder=folder)
         if isinstance(groups, dict):
             return groups
         requested = [
@@ -1729,19 +1750,18 @@ class WorkspaceOrchestrator:
             "workspace": session.name,
             "folder": session.folder,
             "agents": [
-                {"terminal_id": target["terminal_id"], "name": t.name, "cli": t.agent,
-                 "request_id": request_id}
+                pane_launch.receipt(t, target["terminal_id"], request_id)
                 for target, t, request_id in zip(
                     targets, session.terminals, delivery_ids, strict=True
                 )
             ],
         }
-        if creation_id:
+        if claim.call_id:
             # Persist identity before the brief, as create does: a cancelled or
             # late result must never become permission to open another workspace.
             await asyncio.to_thread(
-                self.ledger.finish, "workspace-create", creation_id,
-                {**result, "status": "uncertain", "success": False, "request_id": creation_id,
+                self.ledger.finish, *claim,
+                {**result, "status": "uncertain", "success": False, "request_id": claim.call_id,
                  "reason": "The new workspace exists; startup/delivery is pending. Observe "
                            "only these IDs. Do not reopen, reassign or send correction prompts."},
             )
@@ -1754,51 +1774,141 @@ class WorkspaceOrchestrator:
                 request_ids=delivery_ids,
                 image_refs=args.get("image_refs", []),
                 image_scope=args.get("_image_scope", ""),
+                brief=args.get("_brief"),
             )
-            result["success"] = all(d.get("status") == "accepted" for d in result["deliveries"])
+            result["success"] = _deliveries_accepted(result["deliveries"])
         return result
 
-    @staticmethod
-    def _groups(
-        args: dict[str, Any],
-    ) -> list[tuple[str | None, int, dict[str, str]]] | dict[str, Any]:
-        """``agents: [{cli, count}]`` (or one ``cli``/``count``) as (CLI, count, picks).
+    async def _brief_recipients(self, args: dict[str, Any], action: str) -> list[Any]:
+        """Who would receive this hand-off's brief, as far as it can be told now.
 
-        "Five Claude Code and three Codex" is one request; each group keeps the
-        CLI as spoken until ``_coding_cli`` names the pane's real CLI. The
-        picks are the model and effort the group's panes start on, when named.
+        Read-only, and never the reason a hand-off fails: what cannot be
+        resolved here (a name that needs a question, a missing folder) comes
+        back as a recipient with fewer facts, and the hand-off itself then
+        gives its own answer.
         """
+        from dodaios.briefs import standing
+        from dodaios.briefs.model import Recipient
+
+        if action == "send":
+            terminal_id = str(args.get("terminal_id") or "")
+            if is_thread(terminal_id):
+                return [await asyncio.to_thread(self.threads.recipient, session_of(terminal_id))]
+            try:
+                target, _ = self._reconcile(args, action)
+            except ValueError:  # an unresolved target is refused by the send itself
+                return [Recipient(kind="pane")]
+            owner = self.registry.get(target["workspace_id"])
+            found = (
+                self.registry.find_terminal(target["terminal_id"], target["workspace_id"])
+                if owner is not None else None
+            )
+            if owner is None or found is None:
+                return [Recipient(kind="pane")]
+            term = found[1]
+            return [Recipient(
+                kind="pane",
+                cli=str(term.agent or ""),
+                model=str(getattr(term, "model", "") or ""),
+                effort=str(getattr(term, "effort", "") or ""),
+                folder=str(term.cwd(owner.folder) or ""),
+                first_order=not any(
+                    standing.has_rules(entry.text) for entry in term.prompt_records
+                ),
+            )]
+        graph = await asyncio.to_thread(self.graph)
+        place = self._thread_place(args, graph)
+        folder = str(place.get("folder") or "")
+        service = self.threads.service()
+        groups = (
+            await asyncio.to_thread(self._thread_groups, args, service, folder=folder)
+            if service else None
+        )
+        if isinstance(groups, list) and groups:
+            return [
+                Recipient(
+                    kind="coding_agent",
+                    cli=str(row.agent or ""),
+                    model=str(picks.get("model") or getattr(row, "default_model", "") or ""),
+                    effort=str(picks.get("effort") or ""),
+                    folder=folder,
+                )
+                for row, _count, picks in groups
+            ]
         raw = args.get("agents")
         entries = raw if isinstance(raw, list) and raw else [args]
-        groups: list[tuple[str | None, int, dict[str, str]]] = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            spoken = str(entry.get("cli") or "").strip()
-            cli = _coding_cli(spoken) if spoken else _default_cli()
-            if cli is None:
-                from dodaios.workspace import agents as workspace_agents
+        return [
+            Recipient(
+                kind="coding_agent",
+                cli=str(_coding_cli(str(entry.get("cli") or "")) or ""),
+                model=str(entry.get("model") or args.get("model") or ""),
+                effort=str(entry.get("effort") or args.get("effort") or ""),
+                folder=folder,
+            )
+            for entry in entries
+            if isinstance(entry, dict)
+        ] or [Recipient(kind="coding_agent", folder=folder)]
 
-                return {
-                    "status": "needs_clarification",
-                    "kind": "cli",
-                    "reason": f"'{spoken}' is not a coding CLI this app can open.",
-                    "candidates": [
-                        a.name for a in workspace_agents.coding_agents() if accepts_prompts(a.name)
-                    ],
-                }
-            try:
-                count = int(entry.get("count") or 1)
-            except (TypeError, ValueError):  # a malformed count falls back to one terminal
-                count = 1
-            groups.append((
-                cli, max(1, min(count, MAX_PANES_PER_REQUEST)), _pane_picks(cli, entry, args),
-            ))
-        return groups or [(_default_cli(), 1, {})]
+    async def _brief_gate(
+        self, args: dict[str, Any], action: str,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Pass a hand-off's brief through the shared check (``dodaios.briefs``).
+
+        Returns the arguments with the decision under ``_brief`` and ``None``,
+        or the reply for a brief that goes back to its writer. Runs before
+        anything is claimed, created or typed, so a brief that is sent back has
+        cost nothing. A fault here lets the hand-off through as it was.
+        """
+        from dodaios.briefs import handoff
+
+        if not handoff.enabled():
+            return args, None
+        try:
+            recipients = await self._brief_recipients(args, action)
+            decision = await handoff.check(args, recipients)
+        except Exception:  # noqa: BLE001 - the check must not cost the person their hand-off
+            from loguru import logger
+
+            logger.opt(exception=True).warning("Brief check failed; the hand-off goes on")
+            return args, None
+        if not decision.send:
+            return args, decision.reply()
+        handoff.learn_words(decision.order.recipient.folder, args.get("_resolved_words"))
+        return {**args, "_brief": decision}, None
+
+    async def _brief_kit(self, args: dict[str, Any]) -> dict[str, Any]:
+        """The facts for a request before its brief is written; sends nothing."""
+        from dodaios.briefs import handoff
+
+        action = "send" if str(args.get("terminal_id") or "").strip() else "create"
+        if action == "send":
+            coded = await self._coded_thread(args)
+            if isinstance(coded, dict):
+                return coded
+            if coded:
+                args = {**args, "terminal_id": coded}
+        recipients = await self._brief_recipients(args, action)
+        return await handoff.kit_for(args, recipients)
+
+    @staticmethod
+    def _effort_pick(decision: Any, row: Any, picks: dict[str, str]) -> tuple[dict[str, str], Any]:
+        """A group's picks with the effort its job size calls for, when none was named."""
+        from dodaios.agent_chat.effort import normalize_effort
+        from dodaios.briefs import handoff
+
+        model = str(picks.get("model") or getattr(row, "default_model", "") or "")
+        choice = handoff.effort_for(
+            decision, str(row.agent or ""), model, named=str(picks.get("effort") or "")
+        )
+        if picks.get("effort") or not choice.level:
+            return picks, choice
+        level = normalize_effort(str(row.id), choice.level)
+        return ({**picks, "effort": level} if level else picks), choice
 
     async def _brief(
         self, targets: list[dict[str, str]], prompt: str, trace_id: str,
         *, request_ids: list[str], image_refs: list[str] | None = None, image_scope: str = "",
+        brief: Any = None,
     ) -> list[dict[str, Any]]:
         return list(
             await asyncio.gather(
@@ -1811,6 +1921,9 @@ class WorkspaceOrchestrator:
                             "prompt": prompt,
                             "image_refs": image_refs or [],
                             "_image_scope": image_scope,
+                            # Decided once for the creation; a new pane's first
+                            # prompt is not checked a second time.
+                            "_brief": brief,
                         },
                         trace_id=trace_id,
                     )
@@ -1928,7 +2041,7 @@ class WorkspaceOrchestrator:
                 self._issued[request_id] = (target, time.monotonic(), prompt)
 
     async def _gate_existing(
-        self, action: str, args: dict[str, Any], creation: dict[str, Any] | None,
+        self, action: str, args: dict[str, Any], creations: list[dict[str, Any]],
     ) -> dict[str, Any] | None:
         """Existing-pane work inside a request that asks for NEW panes.
 
@@ -1944,7 +2057,8 @@ class WorkspaceOrchestrator:
                       "new workspace). An existing agent is addressed only by its name "
                       "(resolve with agent=<its call-sign or name>); never an idle pick, a CLI "
                       "kind, this request's new task, or a correction to other agents.",
-            "creation": creation,
+            "creation": next(reversed(creations), None),
+            "creations": creations,
         }
         agent_ref = str(args.get("agent") or "").strip()
         if action == "resolve":
@@ -1979,7 +2093,7 @@ class WorkspaceOrchestrator:
             with self._issued_lock:
                 briefs = {
                     self._issued[a["request_id"]][2]
-                    for a in (creation or {}).get("agents", [])
+                    for a in agents_of(creations)
                     if a.get("request_id") in self._issued
                 }
             if assignment in briefs:
@@ -2003,22 +2117,27 @@ class WorkspaceOrchestrator:
 
         # A thread's result reaches the conversation over the same bus as a pane's.
         self.threads.publish = self.publish
+        if action == "brief_kit":
+            # What a brief writer should know before it writes. A read: it
+            # creates nothing and sends nothing, so none of the gates below
+            # (new panes only, claimed creations) apply to it.
+            self.threads.service()
+            return await self._brief_kit(args)
         # Built here, on the loop, when this is its first use: the reads below
         # that leave the loop must only ever find it, never build it.
         self.threads.service()
         refs = args.get("image_refs", [])
         image_scope = str(args.get("_image_scope") or "")
-        dispatch_scope = str(args.get("_dispatch_scope") or "")
-        creation = (
-            await asyncio.to_thread(self.ledger.operation, "workspace-create", dispatch_scope)
-            if dispatch_scope else None
+        creations = await asyncio.to_thread(
+            self.creations.receipts, str(args.get("_dispatch_scope") or "")
         )
         # open_workspace always starts a NEW workspace with NEW panes, so it is
         # a creation like create (live 2026-10-07: a new-agent workspace request
         # was refused as pane reuse and nothing opened).
-        created = {a["terminal_id"] for a in (creation or {}).get("agents", [])}
-        to_created = action == "send" and str(args.get("terminal_id") or "") in created
-        if (args.get("_requires_new") or creation) and not to_created and action not in {
+        owned = {a["terminal_id"]: c for c in creations for a in agents_of([c])}
+        creation = owned.get(str(args.get("terminal_id") or ""))
+        to_created = action == "send" and creation is not None
+        if (args.get("_requires_new") or creations) and not to_created and action not in {
             "inspect", "create", "open_workspace", "context", "observe", "status", "watch",
             "git", "find",
         }:
@@ -2026,12 +2145,12 @@ class WorkspaceOrchestrator:
             # may also carry independent work for an agent the user NAMED
             # (live 2026-10-07: "first update the PR #430 session, then start a
             # new bug-fix session" refused the update as pane reuse).
-            gated = await self._gate_existing(action, args, creation)
+            gated = await self._gate_existing(action, args, creations)
             if gated is not None:
                 return gated
         if creation and to_created:
             # create(prompt=...) already owns delivery, including uncertainty.
-            if creation and (creation.get("deliveries") or creation.get("status") == "uncertain"):
+            if creation.get("deliveries") or creation.get("status") == "uncertain":
                 return {
                     "status": "delivery_already_owned", "success": False,
                     "reason": "Creation already owns this delivery. Observe its returned IDs; "
@@ -2049,6 +2168,8 @@ class WorkspaceOrchestrator:
             raise ValueError("Image references require a specific task prompt.")
         if action in {"create", "open_workspace"}:
             get_store().resolve(image_scope, refs)
+            graph = await asyncio.to_thread(self.graph)
+            args = {**args, "_place": place_of(self._thread_place, args, graph)}
         if action == "find":
             return await self.find(args)
         if action not in {"create", "open_workspace"}:
@@ -2058,6 +2179,18 @@ class WorkspaceOrchestrator:
                 return coded
             if coded:
                 args = {**args, "terminal_id": coded}
+        if (
+            action in {"create", "open_workspace", "send"}
+            and str(args.get("prompt") or "").strip()
+            and "_brief" not in args
+            # A creation that is already answered needs no check of its brief.
+            and (action == "send" or not await asyncio.to_thread(
+                self.creations.answered, args, self._send_tokens()
+            ))
+        ):
+            args, sent_back = await self._brief_gate(args, str(action))
+            if sent_back is not None:
+                return sent_back
         if is_thread(args.get("terminal_id")) and action not in {"create", "open_workspace"}:
             return await self._thread_action(args, trace_id=trace_id)
         if action in {"inspect", "resolve"}:
@@ -2169,6 +2302,7 @@ class WorkspaceOrchestrator:
             "image_scope": image_scope, "trace_id": trace_id, "request_id": request_id,
             "limit": args.get("limit", 30),
             "cursor": args.get("cursor"),
+            "brief": args.get("_brief"),
         }
         result = await self._deliver(
             delivery, when_busy="refuse" if while_busy == "queue" else while_busy,
@@ -2233,6 +2367,24 @@ class WorkspaceOrchestrator:
                         "continues the agent's own conversation and stops nothing), then "
                         "resend this request with the same request_id and prompt.",
             }
+        made, decision = None, delivery.get("brief") if action == "send" else None
+        if decision is not None:
+            from dodaios.briefs import handoff, standing
+
+            from .session import MAX_PROMPT_CHARS
+
+            # What is typed is the brief as this pane's model wants it, with the
+            # standing rules the first time Dodaios sends into this pane. The
+            # receipt and the pane's history keep the writer's own brief.
+            made = handoff.delivery_for(
+                decision,
+                cli=str(found[1].agent or ""),
+                model=str(getattr(found[1], "model", "") or ""),
+                rules_in_message=not any(
+                    standing.has_rules(entry.text) for entry in found[1].prompt_records
+                ),
+                max_chars=MAX_PROMPT_CHARS - 600,
+            )
         # The low-level gateway enforces idle/asking state and refuses exited
         # agents. It never falls through to a shell or a different pane.
         try:
@@ -2243,18 +2395,24 @@ class WorkspaceOrchestrator:
                     "terminal_id": terminal_id,
                     **(
                         {"prompt": delivery["prompt"], "image_refs": delivery["refs"],
-                         "_image_scope": delivery["image_scope"], "when_busy": when_busy}
+                         "_image_scope": delivery["image_scope"], "when_busy": when_busy,
+                         **({"_brief_text": made.text} if made is not None else {})}
                         if action == "send"
                         else {"limit": delivery["limit"], "cursor": delivery.get("cursor")}
                     ),
                 }
             )
+            if made is not None and decision is not None:
+                handoff.note_delivery(
+                    made, f"pane:{delivery['request_id']}", thread_id=terminal_id
+                )
             return {
                 **reply,
                 "status": reply.get("delivery", reply.get("status", "observed")),
                 "target": target,
                 "trace_id": delivery["trace_id"],
                 "request_id": delivery["request_id"],
+                **({"brief": handoff.receipt(decision)} if decision is not None else {}),
             }
         except AgentBusyError as exc:
             # Pre-write, like every SessionError, and the one refusal the

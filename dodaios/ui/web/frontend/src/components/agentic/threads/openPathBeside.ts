@@ -1,49 +1,72 @@
-import { openOutsideFile } from "@/components/agentic/editor/editorApi";
-import { openLocalPath } from "@/lib/openLocalPath";
-import { useIdeChatStore } from "@/store/ideChat";
-import { revealInExplorer } from "@/store/ideExplorer";
-import { useIdeProjectsStore } from "@/store/ideProjects";
+import { openOutsideFile, type OpenedPath } from "@/components/agentic/editor/editorApi";
+import { fetchTypeahead } from "@/lib/agentChatApi";
 import { absoluteFilePath, useSideFileStore } from "@/store/sideFile";
+import { matchProjectPath } from "./projectPathMatch";
 
 /** A path with no drive, no leading slash and no `~`: an answer named it from some folder. */
 function isRelative(path: string): boolean {
   return !/^(?:[a-z]:[\\/]|[\\/]|~(?:[\\/]|$))/i.test(path.trim());
 }
 
+/** The most entries one lookup reads; the search ranks exact names first. */
+const LOOKUP_LIMIT = 1000;
+
 /**
- * Open a path a thread's answer names, beside the conversation: a file in the
- * side panel's File tab, a folder of the project in its Files tab. A folder
- * elsewhere on the computer has no tree here, so the file manager shows it.
+ * The full path of the one file or folder of the project a relative path
+ * means when it is not there as written (`core/config.py` for
+ * `dodaios/core/config.py`); null when none or several fit.
  *
- * Agents often name a file by where it is under the home folder
- * (`Downloads\demo\clip.mp4`), not by the project. A relative path that is not
- * in the project is looked for in the home folder before it reads as missing,
- * and the File tab then shows the path that was found.
- *
- * Only a click calls this, so it may grant a file outside the project to the
- * panel, the same way a modifier-click on a terminal path does.
+ * The candidates are the files and folders under the thread's folder whose
+ * name holds the named one, from the composer's file search (`@`): it reads
+ * the thread's own folder, whichever workspace is open, and the server keeps
+ * the listing warm.
  */
-export async function openPathBeside(path: string, folder: string): Promise<void> {
+async function findInProject(path: string, folder: string): Promise<string | null> {
+  const target = path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const name = target.slice(target.lastIndexOf("/") + 1);
+  if (!name) return null;
+  try {
+    const found = await fetchTypeahead({ surface: "agent", provider: "", cwd: folder, trigger: "@", q: name, limit: LOOKUP_LIMIT });
+    // Folders come back as `path/`, which is how the match tells them from files.
+    const entries = found.items.filter((item) => item.kind === "file" || item.kind === "folder").map((item) => item.value);
+    const match = matchProjectPath(path, folder, entries);
+    return match ? absoluteFilePath(match.path, folder) : null;
+  } catch {
+    return null; // The lookup is a second chance; without it the path reads as missing.
+  }
+}
+
+/**
+ * Resolve a clicked chat path from the thread's folder. A relative path
+ * can also name a unique match deeper in the project, or a home-relative
+ * path such as Downloads/notes.md.
+ */
+export async function resolveChatPath(
+  workspaceId: string,
+  path: string,
+  folder: string,
+): Promise<{ target: OpenedPath; absolute: string }> {
   const absolute = absoluteFilePath(path, folder);
-  const workspaceId = useIdeChatStore.getState().workspace?.id ?? useIdeProjectsStore.getState().activeWorkspaceId;
-  const show = (shown = path) => useSideFileStore.getState().show({ path: shown, folder, diff: null });
-  if (!workspaceId) { show(); return; }
-  const candidates = [absolute];
-  if (isRelative(path) && folder) candidates.push(`~/${path.trim().replace(/^\.[\\/]/, "").replace(/\\/g, "/")}`);
-  for (const candidate of candidates) {
+  const open = async (candidate: string) => {
+    const target = await openOutsideFile(workspaceId, candidate, true);
+    return { target, absolute: isRelative(target.path) ? candidate : target.path };
+  };
+  try {
+    return await open(absolute);
+  } catch (error) {
+    if (!isRelative(path) || !folder) throw error;
+  }
+  const inProject = await findInProject(path, folder);
+  if (inProject && inProject !== absolute) {
     try {
-      const found = await openOutsideFile(workspaceId, candidate);
-      if (found.kind === "directory") revealInExplorer({ workspaceId, path: found.path });
-      else if (candidate === absolute) show();
-      // The server answers with the full path of a file outside the project.
-      else show(isRelative(found.path) ? candidate : found.path);
-      return;
+      return await open(inProject);
     } catch {
-      // Not here: try the next place it may be.
+      // The project index can be stale. Try the home-relative name as well.
     }
   }
-  // Not a file, and not a folder of the project: a folder elsewhere opens
-  // on the computer; anything else reads as unavailable in the File tab.
-  if (!/\.[A-Za-z0-9]{1,10}$/.test(absolute.replace(/[\\/]+$/, "")) && await openLocalPath(absolute)) return;
-  show();
+  return open(`~/${path.trim().replace(/^\.[\\/]/, "").replace(/\\/g, "/")}`);
+}
+
+export function openPathBeside(path: string, folder: string, line?: number): void {
+  useSideFileStore.getState().show({ path, folder, diff: null, fromChat: true, line });
 }

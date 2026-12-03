@@ -39,6 +39,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _route_sources  # noqa: E402
+import _split_origins  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = REPO_ROOT / "dodaios" / "agent_runtimes" / "runtime-versions.json"
 RUNTIMES: tuple[str, ...] = ("hermes", "openclaw")
@@ -48,13 +52,14 @@ _COMMIT = re.compile(r"[0-9a-f]{40}")
 #: Code whose change can break an agent on Hermes or OpenClaw.
 PREFIXES: tuple[str, ...] = (
     "dodaios/agent_runtimes/",
+    "dodaios/agent_chat/service_parts/",
     "tests/unit/agent_runtimes/",
+    "dodaios/agent_chat/runner_cli/",
     "scripts/spikes/agent_runtimes_",
 )
 FILES: frozenset[str] = frozenset(
     {
         "dodaios/agent_chat/runner_acp.py",
-        "dodaios/agent_chat/runner_cli.py",
         "dodaios/agent_chat/service.py",
         "dodaios/agent_chat/send_queue.py",
         "dodaios/agent_chat/control.py",
@@ -100,7 +105,10 @@ HEADLESS: tuple[str, ...] = ("tests/unit/agent_runtimes",)
 def touches(path: str) -> bool:
     """Whether a changed repo-relative path reaches the runtime lane."""
     path = path.strip().replace("\\", "/")
-    return path.startswith(PREFIXES) or path in FILES
+    return any(
+        p.startswith(PREFIXES) or any(_route_sources.covers(f, p) for f in FILES)
+        for p in _split_origins.with_origins([path])
+    )
 
 
 def _existing(paths: tuple[str, ...]) -> list[str]:

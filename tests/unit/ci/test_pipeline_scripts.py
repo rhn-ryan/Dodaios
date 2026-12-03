@@ -4,6 +4,7 @@ impact selection, conflict resolution, release cut)."""
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -78,7 +79,7 @@ def test_unrelated_python_change_leaves_the_updater_lane_off():
     [
         # Packaging: the spec, the build script, the entitlements and the single
         # usage-string table both macOS bundles load.
-        "dodaios.spec",
+        "packaging/dodaios.spec",
         "packaging/macos/build.sh",
         "packaging/macos/entitlements.plist",
         "packaging/macos/README.md",
@@ -146,7 +147,7 @@ def test_unrelated_paths_leave_the_macos_lane_off(path):
 
 def test_the_macos_lane_gate_names_the_new_paths_it_adds_to_the_prefix_tables():
     """Guard the data, not just the outcome: a refactor must not drop an entry."""
-    assert {"dodaios.spec", "dodaios/core/macos_privacy_strings.py"} <= classify_changes._MACOS_FILES
+    assert {"packaging/dodaios.spec", "dodaios/core/macos_privacy_strings.py"} <= classify_changes._MACOS_FILES
     assert "dodaios/ui/web/permissions_routes.py" in classify_changes._MACOS_FILES
     assert {
         "dodaios/plugins/tool/screen_snapshot.py",
@@ -440,6 +441,90 @@ def test_memory_gate_is_open_where_memory_cannot_be_read():
     assert gate.waits == 0
 
 
+# --------------------------------------------------------------------------- sharing the machine
+
+
+def test_a_local_run_uses_half_the_threads_and_ci_uses_all():
+    """Two agents landing at once ran 16 processes each on a 16-thread desktop."""
+    assert run_tests_parallel.default_workers(16, env={}) == 8
+    assert run_tests_parallel.default_workers(16, env={"CI": "true"}) == 16
+    assert run_tests_parallel.default_workers(16, env={"GITHUB_ACTIONS": "true"}) == 16
+    assert run_tests_parallel.default_workers(2, env={}) == 2
+
+
+def test_ci_and_a_run_inside_a_running_run_do_not_wait_for_the_slot():
+    ci = run_tests_parallel.share_the_machine(env={"CI": "true"})
+    nested = run_tests_parallel.share_the_machine(env={"JARVIS_TEST_RUNNER_ISOLATED": "1"})
+    assert not isinstance(ci, run_tests_parallel.LocalSlot)
+    assert not isinstance(nested, run_tests_parallel.LocalSlot)
+    local = run_tests_parallel.share_the_machine(env={})
+    assert isinstance(local, run_tests_parallel.LocalSlot)
+
+
+def test_a_second_local_run_waits_until_the_first_one_ends(tmp_path, capsys):
+    path = tmp_path / "slot.lock"
+    first = run_tests_parallel.LocalSlot(path, poll_seconds=0.01)
+    first.acquire()
+    entered = threading.Event()
+    second = run_tests_parallel.LocalSlot(path, poll_seconds=0.01, notice_seconds=60)
+    worker = threading.Thread(target=lambda: (second.acquire(), entered.set()), daemon=True)
+    worker.start()
+    try:
+        assert not entered.wait(0.3)
+        assert f"process {os.getpid()}" in capsys.readouterr().out
+        first.release()
+        assert entered.wait(5)
+        assert second.waited > 0
+    finally:
+        first.release()
+        worker.join(5)
+        second.release()
+
+
+def test_a_run_that_dies_never_leaves_the_next_one_waiting(tmp_path):
+    """The lock belongs to the operating system: a killed holder frees it."""
+    path = tmp_path / "slot.lock"
+    holder = subprocess.Popen(  # noqa: S603 - our own interpreter and code
+        [
+            sys.executable,
+            "-c",
+            "import sys, time\n"
+            "from scripts.ci import run_tests_parallel as r\n"
+            # Kept in a name: a slot nothing refers to is collected, which frees it.
+            f"slot = r.LocalSlot(r.Path({str(path)!r}))\n"
+            "slot.acquire()\n"
+            "print('held', flush=True)\n"
+            "time.sleep(120)\n",
+        ],
+        cwd=run_tests_parallel.REPO_ROOT,
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "held"
+        entered = threading.Event()
+        slot = run_tests_parallel.LocalSlot(path, poll_seconds=0.02)
+        worker = threading.Thread(target=lambda: (slot.acquire(), entered.set()), daemon=True)
+        worker.start()
+        assert not entered.wait(0.5)
+        assert slot.holder() == str(holder.pid)
+        holder.kill()
+        holder.wait(10)
+        assert entered.wait(10)
+        worker.join(5)
+        slot.release()
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(10)
+        if holder.stdout is not None:
+            holder.stdout.close()
+
+
+
 # --------------------------------------------------------------------------- ratchet
 
 
@@ -721,6 +806,39 @@ def test_train_uses_the_newest_pull_request_verdict():
     new = _run("pull_request", "completed", "success", "2", 2)
     assert agent_integrate.run_state([new, old]) == ("success", 2)
     assert agent_integrate.run_state([old]) == ("failure", 1)
+
+
+def test_train_never_reads_a_pull_request_from_the_runs_of_a_fork(monkeypatch):
+    """A fork can open a pull request at the very commit of an eligible one.
+
+    GitHub lists its runs under the same head commit. The train must not take
+    the fork's parked run for the eligible pull request's verdict, and so
+    never approves or re-runs it.
+    """
+    repo = "example/project"
+
+    def run(run_id: int, conclusion: str, created: str, origin: object) -> dict:
+        own = _run("pull_request", "completed", conclusion, created, run_id)
+        return {**own, "head_repository": origin}
+
+    listed = [
+        run(1, "success", "1", {"full_name": "Example/Project"}),
+        run(2, "action_required", "2", {"full_name": "stranger/project"}),
+        run(3, "cancelled", "3", None),
+        run(4, "failure", "4", {}),
+    ]
+    asked: list[str] = []
+
+    def fake_gh_json(*args: str) -> object:
+        asked.append(args[1])
+        return {"workflow_runs": listed}
+
+    monkeypatch.setattr(agent_integrate, "gh_json", fake_gh_json)
+
+    assert [r["id"] for r in agent_integrate.gate_runs(repo, "abc")] == [1]
+    assert agent_integrate.gate_state(repo, "abc") == ("success", 1)
+    assert [r["id"] for r in agent_integrate.queue_group_runs(repo)] == [1]
+    assert all(path.startswith(f"repos/{repo}/actions/workflows/ci.yml/runs?") for path in asked)
 
 
 def test_train_updates_only_conflicting_or_stale_red_branches():
@@ -1007,6 +1125,117 @@ def test_apply_rejects_a_bundle_not_built_on_the_planned_head(tmp_path, repo, mo
     outcome = agent_integrate.apply_update(work, plan, forged, False, applier)
     assert outcome.startswith("update bundle rejected"), outcome
     assert _git(origin, "rev-parse", "feature").strip() == plan["entries"][0]["head"]
+
+
+def test_apply_rejects_an_update_without_main_whatever_stopping_point_its_state_names(
+    tmp_path, repo, monkeypatch
+):
+    """The state file comes from the job that ran pull-request code.
+
+    It may name the commit of main an update stops at (a branch from before
+    the package move stops one commit early). The apply job works that commit
+    out itself: a state that names an older commit of main must not get an
+    update pushed that leaves main out.
+    """
+    origin, integrate, applier, plan = _origin_with_feature(
+        tmp_path, repo, {"app.py": "VALUE = 2\n"}, {"CHANGELOG.md": "# Changelog\n\n- b\n"}
+    )
+    head, main = plan["entries"][0]["head"], plan["main"]
+    base = _git(integrate, "merge-base", head, main).strip()
+    forged = tmp_path / "forged"
+    _git(integrate, "worktree", "add", "-q", "--detach", str(forged), head)
+    _git(forged, "commit", "-q", "--allow-empty", "-m", "not an update with main")
+    sha = _git(forged, "rev-parse", "HEAD").strip()
+    _git(forged, "update-ref", "refs/train/pr-3", "HEAD")
+    work = tmp_path / "train"
+    (work / "bundles").mkdir(parents=True)
+    (work / "state").mkdir()
+    bundle = work / "bundles" / "pr-3.bundle"
+    _git(forged, "bundle", "create", str(bundle), "refs/train/pr-3", "--not", head, main)
+    monkeypatch.setattr(agent_integrate, "gh", _FakeGh())
+
+    for claim in ({"onto": base}, {}):
+        state = {"status": "ready", "sha": sha, "resolved": [], **claim}
+        (work / "state" / "pr-3.json").write_text(json.dumps(state), encoding="utf-8")
+        outcome = agent_integrate.apply_update(work, plan, plan["entries"][0], False, applier)
+        assert outcome.startswith("update bundle rejected"), (claim, outcome)
+        assert _git(origin, "rev-parse", "feature").strip() == head
+
+
+def test_apply_reads_the_files_of_the_integrate_job_as_data(tmp_path, monkeypatch):
+    """Whatever that job wrote, the apply job neither crashes nor repeats it raw."""
+    fake = _FakeGh()
+    monkeypatch.setattr(agent_integrate, "gh", fake)
+    plan = {"repo": "example/project", "main": "m" * 40}
+    entry = {"number": 3, "branch": "feature", "head": "h" * 40, "labels": []}
+    state_file = tmp_path / "state" / "pr-3.json"
+    state_file.parent.mkdir()
+
+    def outcome_for(text: str) -> str:
+        state_file.write_text(text, encoding="utf-8")
+        return agent_integrate.apply_update(tmp_path, plan, entry, False, tmp_path)
+
+    for not_a_state in ("[1, 2]", '"ready"', "not json", "null"):
+        assert outcome_for(not_a_state).startswith("update was not prepared")
+    assert "unexpected state" in outcome_for('{"status": "ready"}')
+    assert "unexpected state" in outcome_for('{"status": "ready", "sha": "--upload-pack=x"}')
+    assert "unexpected state" in outcome_for('{"status": ["ready"], "sha": 7}')
+    assert fake.calls == []
+
+    names = ["app.py", "a`b\nc\r\n- [x](http://example.invalid)", 7, None, "y" * 500, " "]
+    outcome = outcome_for(json.dumps({"status": "conflict", "unresolved": [*names, *["z"] * 99]}))
+    listed = outcome.removeprefix("conflict - ").split(", ")
+    assert listed[:3] == ["app.py", "abc- [x](http://example.invalid)", "y" * 200]
+    assert len(listed) == 3 + 44, "at most fifty names are read, and only strings count"
+    comment = next(call for call in fake.calls if call[:2] == ("pr", "comment"))
+    body = comment[comment.index("--body") + 1]
+    assert "- `abc- [x](http://example.invalid)`" in body
+    starts = ("- `", "The merge train", "Resolve locally")
+    assert all(not line or line.startswith(starts) for line in body.splitlines()), body
+
+
+def test_apply_takes_the_plan_and_the_updates_from_separate_folders(tmp_path, monkeypatch):
+    """The workflow unpacks the integrate job's files apart from the plan."""
+    plan_dir, updates_dir = tmp_path / "train", tmp_path / "train-updates"
+    plan_dir.mkdir()
+    updates_dir.mkdir()
+    plan = {"repo": "example/project", "main": "m" * 40, "entries": []}
+    (plan_dir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    forged = {**plan, "entries": [{"number": 9, "action": "merge", "id": "x", "head": "f" * 40}]}
+    (updates_dir / "plan.json").write_text(json.dumps(forged), encoding="utf-8")
+    seen: list[tuple[Path, dict]] = []
+    monkeypatch.setattr(
+        agent_integrate, "apply", lambda root, data, *_flags: seen.append((root, data)) or 0
+    )
+
+    argv = ["apply", "--dir", str(plan_dir), "--updates-dir", str(updates_dir)]
+    assert agent_integrate.main(argv) == 0
+    assert seen == [(updates_dir, plan)]
+
+    # Without the option one folder serves both, as in a local run.
+    assert agent_integrate.main(["apply", "--dir", str(plan_dir)]) == 0
+    assert seen[-1] == (plan_dir, plan)
+
+
+def test_a_resolution_is_recorded_before_the_phase_that_runs_pull_request_code(tmp_path, repo):
+    """The workflow saves git's rerere cache between `resolve` and `finish`."""
+    _origin, integrate, _applier, plan = _origin_with_feature(
+        tmp_path, repo, {"app.py": "VALUE = 2\n"}, {"app.py": "VALUE = 3\n"}
+    )
+    work = tmp_path / "train"
+    assert agent_integrate.integrate_merge(work, plan, integrate) == 1
+    recorded = integrate / ".git" / "rr-cache"
+    assert not list(recorded.glob("*/postimage*"))
+    resolver = tmp_path / "resolver.py"
+    resolver.write_text(
+        "from pathlib import Path\nPath('app.py').write_text('VALUE = 5\\n')\n", encoding="utf-8"
+    )
+    command = f"{shlex.quote(sys.executable)} {shlex.quote(str(resolver))}"
+
+    agent_integrate.integrate_resolve(work, plan, command)
+
+    assert list(recorded.glob("*/postimage*")), "the resolution would be lost with the cache"
+    agent_integrate.cleanup_worktrees(work, integrate)
 
 
 def test_apply_enqueues_green_pull_requests_and_reports_the_rest(tmp_path, monkeypatch):

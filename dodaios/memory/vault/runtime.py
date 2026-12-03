@@ -11,11 +11,13 @@ from __future__ import annotations
 import logging
 import re
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from dodaios.memory.vault.models import WriteResult
+from dodaios.memory.vault.models import Memory, WriteResult
 from dodaios.memory.vault.store import MemoryVault
+from dodaios.rsi import overlay, params
 
 log = logging.getLogger(__name__)
 
@@ -72,7 +74,7 @@ def set_active(vault: MemoryVault | None) -> None:
     if old is not None and old is not vault:
         try:
             old.close()
-        except Exception:  # noqa: BLE001 — closing an old handle never fails a swap
+        except Exception:  # broad-except: closing an old handle never fails a swap
             log.debug("memory vault: could not close the old handle", exc_info=True)
 
 
@@ -92,21 +94,29 @@ def budget_chars(*, compact: bool = False) -> int:
     return _budgets["compact" if compact else "full"]
 
 
-def prompt_block(*, compact: bool = False) -> str:
-    """The always-on memory block, ``""`` while no vault runs or it is empty."""
-    vault = _active
+def prompt_block(*, compact: bool = False, vault: MemoryVault | None = None) -> str:
+    """The always-on memory block, ``""`` while no vault runs or it is empty.
+
+    ``vault`` reads another vault than the live one (a benchmark run's copy).
+    Such a read, and any read inside a benchmark run, neither uses nor fills
+    the cache: the cache belongs to live turns.
+    """
+    replay = vault is not None or overlay.replaying()
+    vault = vault or _active
     if vault is None:
         return ""
-    cached = _cache.get(compact)
-    if cached is not None and cached[0] == _generation:
-        return cached[1]
+    if not replay:
+        cached = _cache.get(compact)
+        if cached is not None and cached[0] == _generation:
+            return cached[1]
     try:
         body = vault.profile_block(max_chars=_budgets["compact" if compact else "full"])
-    except Exception:  # noqa: BLE001 — a vault fault never breaks a prompt build
+    except Exception:  # broad-except: a vault fault never breaks a prompt build
         log.warning("memory vault: could not build the prompt block", exc_info=True)
         return ""
     block = f"{_HEADER}\n{body}" if body else ""
-    _cache[compact] = (_generation, block)
+    if not replay:
+        _cache[compact] = (_generation, block)
     return block
 
 
@@ -143,11 +153,8 @@ _STOPWORDS = frozenset(
     ).split()
 )
 
-#: Budget and size of the per-message recall.
-TURN_MAX_CHARS = 900
-TURN_LIMIT = 6
-#: A hit must score at least this share of the best hit to be shown.
-TURN_RELATIVE_FLOOR = 0.35
+#: Budget and size of the per-message recall are the parameters ``recall.turn_max_chars``,
+#: ``recall.turn_limit`` and ``recall.relative_floor`` (dodaios/rsi/params/catalog.py).
 
 _TURN_HEADER = (
     "## Possibly relevant memories (looked up for this message)\n"
@@ -155,62 +162,126 @@ _TURN_HEADER = (
 )
 
 
-def turn_block(user_text: str, *, compact: bool = False) -> str:
-    """Memories that match this message and are not already always in mind.
+@dataclass(frozen=True, slots=True)
+class Recall:
+    """What one message brings to the model's mind."""
 
-    Cheap and local: one FTS query on the vault, no model call. ``""`` when
-    nothing fits, no vault runs or the message has no content words.
+    #: Ids of the memories the always-on block holds anyway.
+    in_mind: frozenset[str]
+    #: The memories looked up for this message, best first.
+    chosen: tuple[Memory, ...]
+    #: Their lines as the prompt shows them.
+    lines: tuple[str, ...]
+
+    @property
+    def chars(self) -> int:
+        """Characters this recall adds to the prompt (the header included)."""
+        if not self.lines:
+            return 0
+        return len(_TURN_HEADER) + sum(len(line) + 1 for line in self.lines)
+
+    def shows(self, memory_id: str) -> bool:
+        """True when the model has this memory in front of it for the message."""
+        return memory_id in self.in_mind or any(m.id == memory_id for m in self.chosen)
+
+
+_NOTHING = Recall(frozenset(), (), ())
+
+
+def in_mind_ids(vault: MemoryVault, *, compact: bool = False) -> frozenset[str]:
+    """Ids of the memories the always-on block holds: what the model has without a lookup."""
+    budget = _budgets["compact" if compact else "full"]
+    hidden = overlay.hidden_memories()
+    return frozenset(
+        m.id
+        for _, memories in vault.profile_selection(max_chars=budget)
+        for m in memories
+        if m.id not in hidden
+    )
+
+
+def recall_for(
+    vault: MemoryVault,
+    user_text: str,
+    *,
+    compact: bool = False,
+    in_mind: frozenset[str] | None = None,
+) -> Recall:
+    """Which memories this message brings up. Reads only: nothing is counted or cached.
+
+    Cheap and local: one FTS query on the vault, no model call. ``in_mind``
+    hands in the always-on ids when the caller already has them (a benchmark
+    run asks hundreds of messages against one unchanged vault).
     """
-    vault = _active
-    if vault is None or not user_text.strip():
-        return ""
     words = [
         w for w in re.findall(r"\w+", user_text.casefold()) if len(w) > 2 and w not in _STOPWORDS
     ]
     if not words:
-        return ""
-    try:
-        budget = _budgets["compact" if compact else "full"]
-        in_mind = {
-            m.id for _, memories in vault.profile_selection(max_chars=budget) for m in memories
-        }
-        hits = [
-            h
-            for h in vault.search(" ".join(words), limit=TURN_LIMIT * 2)
-            if h.memory.id not in in_mind
-        ]
-        hits = _with_lessons(vault, user_text, hits, in_mind)
-    except Exception:  # noqa: BLE001 — recall must never break a turn
-        log.warning("memory vault: per-message recall failed", exc_info=True)
-        return ""
+        return _NOTHING
+    limit = int(params.get("recall.turn_limit"))
+    max_chars = int(params.get("recall.turn_max_chars"))
+    if in_mind is None:
+        in_mind = in_mind_ids(vault, compact=compact)
+    # A message that matches nothing well enough brings up nothing. The relative
+    # floor below cannot say that: the best hit always passes its own share.
+    min_score = float(params.get("recall.min_score"))
+    hidden = overlay.hidden_memories()
+    hits = [
+        h
+        for h in vault.search(" ".join(words), limit=limit * 2)
+        if h.memory.id not in in_mind and h.memory.id not in hidden and h.score >= min_score
+    ]
+    hits = _with_lessons(vault, user_text, hits, in_mind)
     if not hits:
-        return ""
-    floor = hits[0].score * TURN_RELATIVE_FLOOR
+        return Recall(in_mind, (), ())
+    floor = hits[0].score * float(params.get("recall.relative_floor"))
     lines: list[str] = []
     used = 0
-    chosen = []
+    chosen: list[Memory] = []
     for hit in hits:
-        if hit.score < floor or len(lines) >= TURN_LIMIT:
+        if hit.score < floor or len(lines) >= limit:
             break
         memory = hit.memory
         line = f"- {memory.text}"
         if memory.valid_from and memory.origin != "imported":
             line += f" (since {memory.valid_from[:10]})"
-        if used + len(line) > TURN_MAX_CHARS:
+        if used + len(line) > max_chars:
             break
         lines.append(line)
         used += len(line) + 1
-        chosen.append(memory.id)
-    if not lines:
+        chosen.append(memory)
+    return Recall(in_mind, tuple(chosen), tuple(lines))
+
+
+def turn_block(user_text: str, *, compact: bool = False, vault: MemoryVault | None = None) -> str:
+    """Memories that match this message and are not already always in mind.
+
+    ``""`` when nothing fits, no vault runs or the message has no content
+    words. A live turn counts the shown memories as used; a benchmark run
+    (another ``vault``, or an active overlay) counts nothing.
+    """
+    replay = vault is not None or overlay.replaying()
+    vault = vault or _active
+    if vault is None or not user_text.strip():
         return ""
     try:
-        vault.mark_used(chosen)
-    except Exception:  # noqa: BLE001 — a usage counter is not worth failing a turn over
-        log.debug("memory vault: could not count recall use", exc_info=True)
-    return _TURN_HEADER + "\n" + "\n".join(lines)
+        found = recall_for(vault, user_text, compact=compact)
+    except Exception:  # broad-except: recall must never break a turn
+        log.warning("memory vault: per-message recall failed", exc_info=True)
+        return ""
+    if not found.lines:
+        return ""
+    if not replay:
+        try:
+            vault.mark_used([m.id for m in found.chosen])
+        except Exception:  # broad-except: a usage counter is not worth failing a turn over
+            log.debug("memory vault: could not count recall use", exc_info=True)
+    return _TURN_HEADER + "\n" + "\n".join(found.lines)
 
 
-def _with_lessons(vault: Any, user_text: str, hits: list[Any], in_mind: set[str]) -> list[Any]:
+def _with_lessons(
+    vault: Any, user_text: str, hits: list[Any], in_mind: frozenset[str]
+) -> list[Any]:
     """Rank lessons and how-to notes that fit this message in with the search hits.
 
     A lesson is recalled by what it was about (its words and the situation
@@ -220,13 +291,20 @@ def _with_lessons(vault: Any, user_text: str, hits: list[Any], in_mind: set[str]
     from dodaios.memory.vault import lessons
     from dodaios.memory.vault.models import SearchHit
 
-    fitting = [(m, s) for m, s in lessons.recall(vault, user_text) if m.id not in in_mind]
+    hidden = overlay.hidden_memories()
+    fitting = [
+        (m, s)
+        for m, s in lessons.recall(vault, user_text)
+        if m.id not in in_mind and m.id not in hidden
+    ]
     if not fitting:
         return hits
     top = hits[0].score if hits else 1.0
+    base = float(params.get("recall.lesson_base"))
+    cap = float(params.get("recall.lesson_cap"))
     best: dict[str, SearchHit] = {h.memory.id: h for h in hits}
     for memory, similarity in fitting:
-        score = top * min(1.5, 0.6 + similarity)
+        score = top * min(cap, base + similarity)
         known = best.get(memory.id)
         if known is None or known.score < score:
             best[memory.id] = SearchHit(memory, score)
@@ -306,7 +384,7 @@ def learned_user_name() -> str | None:
         return None
     try:
         memories = vault.list(kind="profile")
-    except Exception:  # noqa: BLE001 — no learned name is the honest answer
+    except Exception:  # broad-except: no learned name is the honest answer
         log.debug("memory vault: profile unreadable for the name", exc_info=True)
         return None
     for memory in memories:
@@ -329,7 +407,7 @@ def dated_notes(*, days: int = 30) -> list[tuple[Any, str]]:
         return []
     try:
         memories = vault.upcoming(days=days)
-    except Exception:  # noqa: BLE001 — dates are grounding, never a turn breaker
+    except Exception:  # broad-except: dates are grounding, never a turn breaker
         log.debug("memory vault: upcoming read failed", exc_info=True)
         return []
     notes = []
@@ -354,7 +432,7 @@ def learning_paused() -> bool:
         return False
     try:
         return vault.learning_paused_until() is not None
-    except Exception:  # noqa: BLE001 — an unreadable flag must not stop learning silently
+    except Exception:  # broad-except: an unreadable flag must not stop learning silently
         log.warning("memory vault: pause flag unreadable", exc_info=True)
         return False
 
@@ -381,7 +459,7 @@ def agent_block(*, max_chars: int = AGENT_BLOCK_MAX_CHARS) -> str:
             # A memory the user marked private never reaches their agents.
             if m.sensitivity == "normal" and m.scope in ("global", "work")
         ]
-    except Exception:  # noqa: BLE001 — the agents work on without the user's preferences
+    except Exception:  # broad-except: the agents work on without the user's preferences
         log.debug("memory vault: agent block unavailable", exc_info=True)
         return ""
     memories.sort(key=lambda m: (not m.pinned, m.kind != "procedural", m.recorded_at))
@@ -413,6 +491,6 @@ def record_checkpoint(session: str, through_seq: int, summary: str) -> bool:
 
     try:
         return enqueue(vault, session, through_seq, summary)
-    except Exception:  # noqa: BLE001 — compaction must never fail over memory
+    except Exception:  # broad-except: compaction must never fail over memory
         log.warning("memory vault: could not queue a conversation checkpoint", exc_info=True)
         return False

@@ -1,22 +1,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useIdeChatStore } from "@/store/ideChat";
 import { useSideFileStore } from "@/store/sideFile";
-import { openPathBeside } from "./openPathBeside";
+import { openPathBeside, resolveChatPath } from "./openPathBeside";
 
 function answer(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
 const missing = () => answer({ detail: "That file is unavailable." }, 404);
+/** The file search's answer: files, and folders as `path/`. */
+const listing = (paths: string[]) => answer({
+  trigger: "@", truncated: false,
+  items: paths.map((value) => ({ value, label: value, hint: "", kind: value.endsWith("/") ? "folder" : "file", group: "" })),
+});
+/** The paths asked for, in order; a search in the thread's folder reads as "search <folder> <name>". */
 const asked = (fetchMock: ReturnType<typeof vi.fn>) =>
-  fetchMock.mock.calls.map(([, init]) => JSON.parse(String((init as RequestInit).body)).path as string);
+  fetchMock.mock.calls.map(([url, init]) => {
+    if (!String(url).includes("/typeahead?")) return JSON.parse(String((init as RequestInit).body)).path as string;
+    const query = new URL(String(url), "http://x").searchParams;
+    return `search ${query.get("cwd")} ${query.get("q")}`;
+  });
 
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   useSideFileStore.setState({ file: null, nonce: 0 });
-  useIdeChatStore.setState({ workspace: { id: "w1", name: "Repo", path: "C:\\Repo" } });
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -26,26 +34,76 @@ afterEach(() => { vi.unstubAllGlobals(); });
 describe("a path an answer names", () => {
   it("opens from the thread's folder when it is there", async () => {
     fetchMock.mockResolvedValueOnce(answer({ workspace_id: "w1", path: "src/app.py", kind: "file" }));
-    await openPathBeside("src\\app.py", "C:\\Repo");
+    const resolved = await resolveChatPath("w1", "src\\app.py", "C:\\Repo");
     expect(asked(fetchMock)).toEqual(["C:\\Repo\\src\\app.py"]);
-    expect(useSideFileStore.getState().file).toEqual({ path: "src\\app.py", folder: "C:\\Repo", diff: null });
+    expect(resolved).toMatchObject({ absolute: "C:\\Repo\\src\\app.py", target: { path: "src/app.py", kind: "file" } });
   });
 
   it("is looked for in the home folder when the project does not have it, and shows where it was found", async () => {
     const found = "C:\\Users\\me\\Downloads\\demo\\clip.mp4";
     fetchMock
       .mockResolvedValueOnce(missing())
+      .mockResolvedValueOnce(listing(["src/app.py"]))
       .mockResolvedValueOnce(answer({ workspace_id: "w1", path: found, kind: "file" }));
-    await openPathBeside("Downloads\\demo\\clip.mp4", "C:\\Repo");
-    expect(asked(fetchMock)).toEqual(["C:\\Repo\\Downloads\\demo\\clip.mp4", "~/Downloads/demo/clip.mp4"]);
+    const resolved = await resolveChatPath("w1", "Downloads\\demo\\clip.mp4", "C:\\Repo");
+    expect(asked(fetchMock)).toEqual(["C:\\Repo\\Downloads\\demo\\clip.mp4", "search C:\\Repo clip.mp4", "~/Downloads/demo/clip.mp4"]);
     // The File tab reads and names the real file, not one under the project.
-    expect(useSideFileStore.getState().file?.path).toBe(found);
+    expect(resolved.absolute).toBe(found);
+  });
+
+  it("finds the project file an answer named from inside a package", async () => {
+    // The open workspace is another project's: the search reads the thread's own folder.
+    fetchMock
+      .mockResolvedValueOnce(missing())
+      .mockResolvedValueOnce(listing(["dodaios/core/config.py", "tests/unit/test_config.py"]))
+      .mockResolvedValueOnce(answer({ workspace_id: "w1", path: "dodaios/core/config.py", kind: "file" }));
+    const resolved = await resolveChatPath("w1", "core/config.py", "/Users/me/Dodaios");
+    expect(asked(fetchMock)).toEqual(["/Users/me/Dodaios/core/config.py", "search /Users/me/Dodaios config.py", "/Users/me/Dodaios/dodaios/core/config.py"]);
+    expect(resolved.absolute).toBe("/Users/me/Dodaios/dodaios/core/config.py");
+  });
+
+  it("finds a project folder an answer named from inside a package", async () => {
+    const path = "/Users/me/Dodaios/web/src/components/arcade";
+    fetchMock
+      .mockResolvedValueOnce(missing())
+      .mockResolvedValueOnce(listing(["web/src/components/arcade/", "web/src/components/arcade/Arcade.tsx"]))
+      .mockResolvedValueOnce(answer({ workspace_id: "w1", path, kind: "directory", entries: [] }));
+    const resolved = await resolveChatPath("w1", "components/arcade/", "/Users/me/Dodaios");
+    expect(asked(fetchMock)).toEqual(["/Users/me/Dodaios/components/arcade/", "search /Users/me/Dodaios arcade", path]);
+    expect(resolved.target).toMatchObject({ path, kind: "directory", entries: [] });
+  });
+
+  it("requests a folder in another checkout from the editor route", async () => {
+    const path = "C:/demo/pt-sc";
+    fetchMock.mockResolvedValueOnce(answer({ workspace_id: "w1", path, kind: "directory", entries: [] }));
+    const resolved = await resolveChatPath("w1", "../pt-sc/", "C:/demo/project");
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/agentic-ide/workspaces/w1/outside-files");
+    expect(JSON.parse(init.body)).toEqual({ path: "C:/demo/project/../pt-sc/", browse_directory: true });
+    expect(resolved.absolute).toBe(path);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not guess between two project files that both fit", async () => {
+    fetchMock
+      .mockResolvedValueOnce(missing())
+      .mockResolvedValueOnce(listing(["a/memory.py", "b/memory.py"]))
+      .mockResolvedValueOnce(missing());
+    await expect(resolveChatPath("w1", "memory.py", "/Users/me/Dodaios")).rejects.toThrow("That file is unavailable.");
+    expect(asked(fetchMock)).toEqual(["/Users/me/Dodaios/memory.py", "search /Users/me/Dodaios memory.py", "~/memory.py"]);
   });
 
   it("does not look in the home folder for a full path", async () => {
     fetchMock.mockResolvedValueOnce(missing());
-    await openPathBeside("C:\\Elsewhere\\gone.txt", "C:\\Repo");
+    await expect(resolveChatPath("w1", "C:\\Elsewhere\\gone.txt", "C:\\Repo")).rejects.toThrow("That file is unavailable.");
     expect(asked(fetchMock)).toEqual(["C:\\Elsewhere\\gone.txt"]);
-    expect(useSideFileStore.getState().file?.path).toBe("C:\\Elsewhere\\gone.txt");
+  });
+
+  it("opens the side tab immediately with the named line", () => {
+    openPathBeside("core/config.py", "/Users/me/Dodaios", 3134);
+    expect(useSideFileStore.getState().file).toMatchObject({
+      path: "core/config.py", folder: "/Users/me/Dodaios", fromChat: true, line: 3134,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

@@ -18,7 +18,9 @@ them the same two moments, without any vendor cooperation:
   gets a ``plan_ready`` card. *Build* switches the session to the runner's
   build mode and sends the go-ahead as the next message; *Keep planning* just
   closes the card. Claude's own ``ExitPlanMode`` still asks mid-turn; when it
-  is approved the session leaves plan mode, so no second card follows.
+  is approved the session leaves plan mode, so no second card follows. Either
+  answer can carry the person's review of the plan, their edits and comments
+  (``plan_review``).
 
 Both cards are event-sourced. A card is open while its event has no closing
 event and no later turn started — a reopened chat, or an app restart, answers
@@ -35,10 +37,13 @@ from typing import Any, Final
 
 from dodaios.agent_chat.questions import (
     DECLINED,
+    DELEGATOR,
+    DELEGATOR_NOTE,
     MAX_OPTIONS,
     MAX_QUESTIONS,
     MIN_OPTIONS,
     MOVED_ON,
+    PERSON,
     SKIPPED,
     QuestionAnswer,
     QuestionSpec,
@@ -67,8 +72,22 @@ ASK_PROTOCOL: Final[str] = (
     "where several options may be picked. Then stop; the answers arrive as your next message.\n\n"
 )
 
+#: The thread renders ordinary progress messages as soon as the runner emits them.
+PROGRESS_GUIDE: Final[str] = (
+    "For multi-step work, send brief progress messages while you work, in the person's "
+    "language. Before the first group of tools, say what you will check and why. When a "
+    "result changes or confirms the next step, report what you found and what you will "
+    "do with it before starting that step. Use an ordinary interim assistant message "
+    "with a concrete sentence that names the relevant file, check, or result. Keep simple "
+    "answers direct and respect requests for silence or an exact output format.\n\n"
+)
+
 #: What the agent is told when the person approved its plan.
 PLAN_GO_AHEAD: Final[str] = "The plan is approved. Implement it now."
+
+#: What the timeline shows as the person's message when they send a plan back
+#: with comments or edits (``plan_review.shown``).
+PLAN_KEEP_SHOWN: Final[str] = "Keep planning."
 
 #: The answers to a plan card.
 PLAN_BUILD: Final[str] = "build"
@@ -219,8 +238,9 @@ def answer(
     option_index: int | None,
     text: str | None,
     option_indices: list[int] | None = None,
+    source: str = PERSON,
 ) -> list[QuestionAnswer | None]:
-    """The card's answers with question ``index`` answered by the person.
+    """The card's answers with question ``index`` answered by the person (or ``source``).
 
     Raises ``ValueError`` for an answer that does not fit, ``IndexError`` for a
     question that does not exist or was already answered.
@@ -229,7 +249,8 @@ def answer(
         raise IndexError(index)
     answers = list(card.answers)
     answers[index] = answer_from(
-        card.specs[index], option_index=option_index, text=text, option_indices=option_indices
+        card.specs[index], option_index=option_index, text=text, option_indices=option_indices,
+        source=source,
     )
     return answers
 
@@ -253,6 +274,8 @@ def answers_prompt(specs: Sequence[QuestionSpec], answers: Sequence[QuestionAnsw
             )
         elif picked.source == DECLINED or not answer_text:
             lines.append(f"- {spec.question} -> skipped; decide it yourself.")
+        elif picked.source == DELEGATOR:
+            lines.append(f"- {spec.question} -> {answer_text} ({DELEGATOR_NOTE})")
         else:
             lines.append(f"- {spec.question} -> {answer_text}")
     return "\n".join(lines)
@@ -273,6 +296,7 @@ __all__ = [
     "PLAN_DECISIONS",
     "PLAN_GO_AHEAD",
     "PLAN_KEEP",
+    "PLAN_KEEP_SHOWN",
     "OpenAsk",
     "OpenPlan",
     "answer",

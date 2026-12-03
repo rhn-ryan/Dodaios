@@ -69,6 +69,15 @@ def test_live_openrouter_response_keeps_every_gpt_5_6_text_model() -> None:
 
 
 def test_direct_openai_and_codex_catalogs_offer_current_gpt_models() -> None:
+    assert {
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-sol",
+        "gpt-6-astra",
+        "gpt-6-luna",
+    } <= _ids(CURATED_MODELS["openai"])
     assert {"gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"} <= _ids(
         CURATED_MODELS["openai"]
     )
@@ -97,6 +106,11 @@ def test_gemini_fallback_uses_current_non_media_models() -> None:
     ids = _ids(CURATED_MODELS["gemini"])
 
     assert {
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-3.8-flash",
         "gemini-3.5-flash",
         "gemini-3.1-pro-preview",
         "gemini-3-flash-preview",
@@ -150,19 +164,17 @@ def test_current_realtime_models_and_voices() -> None:
         "cedar",
     }
     assert {
-        "gemini-3.1-flash-live-preview",
-        "gemini-2.5-flash-native-audio-latest",
-        "gemini-2.5-flash-native-audio-preview-12-2025",
+        "gemini-4-live",
+        "gemini-3.8-live",
     } == _ids(REALTIME_MODELS["gemini-live"])
     assert len(_ids(REALTIME_VOICES["gemini-live"])) == 30
     assert _ids(REALTIME_MODELS["vertex-live"]) == {
         "gemini-live-2.5-flash-native-audio",
     }
     assert _ids(REALTIME_VOICES["vertex-live"]) == _ids(REALTIME_VOICES["gemini-live"])
-    # grok-realtime was removed 2026-07-16 (BUG-064 deaf-session wedge);
-    # neither catalog may resurrect it.
-    assert "grok-realtime" not in REALTIME_MODELS
-    assert "grok-realtime" not in REALTIME_VOICES
+    assert REALTIME_MODELS["grok-realtime"][0].id == "grok-voice-latest"
+    assert REALTIME_VOICES["grok-realtime"][0].id == "eve"
+    assert len(_ids(REALTIME_VOICES["grok-realtime"])) == 26
 
 
 def test_gemini_voice_roster_is_identical_across_runtime_and_pickers() -> None:

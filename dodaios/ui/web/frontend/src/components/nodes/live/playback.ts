@@ -16,13 +16,14 @@
  * Nothing here touches the editor's own styles or attributes: hiding and
  * fading are Web Animations on the units, so React's next render of the
  * editor never fights them. docs/node-live-build.md, "Timings".
+ *
+ * The cursor moves the way a person's does in a shared document: it sets off
+ * at once and settles softly (an exponential ease-out, re-aimed every frame),
+ * so it keeps up with a caret that moves every few milliseconds instead of
+ * restarting a slow glide each time. The arrow leans with its speed, a ring
+ * opens where it lands after a longer move, and it gives a small shake when
+ * the agent starts to think.
  */
-import {
-  aimCursor,
-  beginCursor,
-  stepCursor,
-  type CursorMotion,
-} from "@/components/society/card/agentCursorMotion";
 import type { RevealStep } from "./reveal";
 
 export const LIVE_TIMING = {
@@ -241,11 +242,16 @@ export function schedule(units: readonly RevealUnit[], timing = LIVE_TIMING): { 
 const VIEW_FOOT = 104;
 const VIEW_HEAD = 24;
 
-/** Scroll `scroller` the least that brings `rect` (viewport pixels) into its free area. */
+/**
+ * Scroll `scroller` the least that brings `rect` (viewport pixels) into its
+ * free area. Only a tall scroller (an editor's body) keeps room for the
+ * floating bar at its foot; a short one (a timeline, a cell) keeps none.
+ */
 function bringIntoView(scroller: Element, rect: DOMRect, instant: boolean): void {
   const box = scroller.getBoundingClientRect();
-  const bottom = box.bottom - VIEW_FOOT;
-  const top = box.top + VIEW_HEAD;
+  const roomy = box.height > 3 * (VIEW_FOOT + VIEW_HEAD);
+  const bottom = box.bottom - (roomy ? VIEW_FOOT : 0);
+  const top = box.top + (roomy ? VIEW_HEAD : 0);
   let delta = 0;
   if (rect.height > bottom - top || rect.top < top) delta = rect.top - top;
   else if (rect.bottom > bottom) delta = rect.bottom - bottom;
@@ -342,9 +348,19 @@ export function unitsFor(steps: readonly RevealStep[], root: Element, changed: r
 export interface PresenceElements {
   cursor: HTMLElement;
   frame: HTMLElement;
+  /** The name tag, carried by the cursor; the player only turns it to the side with room. */
   tag: HTMLElement;
-  pill: HTMLElement;
+  /** The arrow's own box inside the cursor: it leans as the cursor travels. */
+  arrow?: HTMLElement;
+  /** Wraps the arrow: it shakes once when the agent starts to think. */
+  art?: HTMLElement;
+  /** Opens where the cursor lands after a longer move. */
+  ring?: HTMLElement;
+  /** The chip at the layer's edge that points to the agent when its work is out of view. */
+  edge?: HTMLElement;
 }
+
+type Side = "up" | "down" | "left" | "right";
 
 interface Box {
   x: number;
@@ -353,11 +369,45 @@ interface Box {
   h: number;
 }
 
+interface Point {
+  x: number;
+  y: number;
+}
+
 const FRAME_PAD = 6;
-/** Where the cursor waits before anything was written: the content's top left. */
-const HOME = { x: 28, y: 28 };
 const PENDING_KEYFRAMES: Keyframe[] = [{ opacity: 0 }, { opacity: 0 }];
 const HOLD_MS = 600_000;
+/** How long the cursor takes to cover most of the way to the caret (ms; ease-out time constant). */
+const CARET_EASE_MS = 35;
+/** The same for a move from one written block to the next. */
+const HOP_EASE_MS = 110;
+/** The frame's ease toward what has been written. */
+const FRAME_EASE_MS = 90;
+/** Quiet this long after a batch before the tag says the agent is working: no flash between quick batches. */
+export const THINKING_AFTER_MS = 600;
+/** Room the tag keeps from the layer's edges before it turns to the other side. */
+const TAG_EDGE = 6;
+/** The most the arrow leans as it travels (degrees). */
+const LEAN_MAX_DEG = 10;
+/** The speed (px per ms) at which the arrow leans about three quarters of the most. */
+const LEAN_AT_PX_PER_MS = 1.6;
+/** How quickly the lean follows the speed (ms; ease-out time constant). */
+const LEAN_EASE_MS = 80;
+/** A move at least this long ends with a ring where the cursor lands. */
+const RING_AFTER_PX = 48;
+const RING_KEYFRAMES: Keyframe[] = [
+  { opacity: 0.95, transform: "scale(0.25)" },
+  { opacity: 0, transform: "scale(1)" },
+];
+/** The small shake when the agent starts to think: a few swings about the tip, dying down. */
+const SHAKE_KEYFRAMES: Keyframe[] = [
+  { transform: "rotate(0deg)" },
+  { transform: "rotate(9deg)", offset: 0.18 },
+  { transform: "rotate(-7deg)", offset: 0.4 },
+  { transform: "rotate(4deg)", offset: 0.62 },
+  { transform: "rotate(-2deg)", offset: 0.82 },
+  { transform: "rotate(0deg)" },
+];
 
 function canAnimate(el: Element): el is Element & { animate: Element["animate"] } {
   return typeof (el as { animate?: unknown }).animate === "function";
@@ -365,6 +415,48 @@ function canAnimate(el: Element): el is Element & { animate: Element["animate"] 
 
 export function prefersReducedMotion(): boolean {
   return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+function overlaps(a: Box, b: Box): boolean {
+  return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+/** Text that is not the content itself: an editor's own controls, a chart's axis labels. */
+const NOT_CONTENT = "button, [role='button'], select, svg, [aria-hidden='true']";
+
+/**
+ * The end of the last line of written text in `el`, in viewport pixels; null
+ * when it holds no laid-out text of its own (a picture, a chart, an input, a
+ * marker). An editor's controls inside it ("Add row") are not its text.
+ */
+export function textEnd(el: Element): { x: number; y: number; h: number } | null {
+  if (typeof document.createRange !== "function" || typeof document.createTreeWalker !== "function") return null;
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const texts: Text[] = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if ((node as Text).data.trim() === "") continue;
+    const control = node.parentElement?.closest(NOT_CONTENT) ?? null;
+    if (control && control !== el && el.contains(control)) continue;
+    texts.push(node as Text);
+  }
+  // From the last one back: a hidden label (a screen-reader text) has no box to rest on.
+  for (let i = texts.length - 1; i >= 0 && i >= texts.length - 12; i -= 1) {
+    const text = texts[i];
+    let end = text.data.length;
+    while (end > 0 && /\s/.test(text.data[end - 1] ?? "")) end -= 1;
+    const range = document.createRange();
+    try {
+      range.setStart(text, Math.max(0, end - 1));
+      range.setEnd(text, end);
+    } catch {
+      continue;
+    }
+    if (typeof range.getClientRects !== "function") return null;
+    const rects = range.getClientRects();
+    const rect = rects.length > 0 ? rects[rects.length - 1] : null;
+    if (rect && (rect.width > 0 || rect.height > 0)) return { x: rect.right, y: rect.top, h: rect.height };
+  }
+  return null;
 }
 
 /**
@@ -382,17 +474,33 @@ export class LivePlayer {
   private hidden = new Map<Element, Animation>();
   /** Units with their own motion that are prepared and not yet over. */
   private moving = new Set<UnitMotion>();
-  private tagAt: { x: number; y: number } | null = null;
   private frameBox: Box | null = null;
-  private motion: CursorMotion | null = null;
+  /** Where the cursor's tip is, and where it heads, inside the layer. */
+  private at: Point | null = null;
+  private goal: Point | null = null;
+  /** The element the cursor was last sent to, to tell a scroll (it rides along) from a new aim. */
   private aimed: Element | null = null;
+  /** The arrow's lean now, and as last written (degrees). */
+  private lean = 0;
+  private leanShown = 0;
+  /** A longer move is under way: a ring opens where it lands. */
+  private ringDue = false;
+  /** The scroller the cursor's work sits in, and its offsets at the last frame: a scroll moves frame and cursor rigidly. */
+  private scrollRef: { el: Element; left: number; top: number } | null = null;
+  /** The frame's target at the last frame: a target that only moved (a pan, a reflow) takes the frame along at once. */
+  private lastTarget: Box | null = null;
+  /** Where the work is when it is out of view ("" when in view). */
+  private offscreen: Side | "" = "";
+  /** The element the cursor last worked on, for a jump back to it. */
+  private workEl: Element | null = null;
+  /** The person asked to see the work again (the edge chip): bring the work into view this way instead of scrolling the body. */
+  onJump: ((el: Element) => void) | null = null;
+  private thinkTimer = 0;
   private loop = 0;
   private last = 0;
   private alive = true;
   /** The view scrolls to what is written; off once the person scrolled or worked. */
   following = true;
-  /** Which corner of the frame the name tag sits on; a type's adapter chooses. */
-  tagCorner: "top" | "bottom" = "top";
 
   constructor(
     private readonly host: HTMLElement,
@@ -400,12 +508,13 @@ export class LivePlayer {
     private readonly reduced: () => boolean = prefersReducedMotion,
     private readonly timing = LIVE_TIMING,
   ) {
+    this.host.dataset.placed = "false";
     this.loop = window.requestAnimationFrame((now) => this.tick(now));
   }
 
-  /** A batch is playing. */
+  /** A batch is playing: units still to reveal, or text still being written. */
   get playing(): boolean {
-    return this.revealed < this.units.length;
+    return this.revealed < this.units.length || this.moving.size > 0;
   }
 
   /** Play `units`, finishing the batch before at once. */
@@ -414,6 +523,7 @@ export class LivePlayer {
     this.units = [];
     this.revealed = 0;
     this.frameBox = null;
+    this.lastTarget = null;
     // The last batch's frame goes at once, not one tick later.
     this.view.frame.dataset.shown = "false";
     this.add(units);
@@ -428,6 +538,7 @@ export class LivePlayer {
     if (fresh.length === 0) return;
     const start = this.units.length;
     this.units = [...this.units, ...grouped(fresh, Math.max(1, this.timing.maxUnits - start))];
+    this.writing();
     if (this.reduced()) {
       this.revealUpTo(this.units.length);
       return;
@@ -453,7 +564,6 @@ export class LivePlayer {
       }
     });
     this.slotAt = now + base + (starts[starts.length - 1] ?? 0);
-    this.host.dataset.phase = "writing";
   }
 
   /** One sub-step of a unit's own motion; its last one ends the unit. */
@@ -465,6 +575,7 @@ export class LivePlayer {
       this.moving.delete(motion);
     }
     this.followCaret(motion);
+    this.settle();
   }
 
   /** The view keeps the writing in sight (until the person scrolled or worked). */
@@ -482,6 +593,7 @@ export class LivePlayer {
     this.revealUpTo(this.units.length, true);
     for (const motion of this.moving) motion.finish();
     this.moving.clear();
+    this.settle();
   }
 
   /** The person acted in the node: the batch shows at once and the view stays where they put it. */
@@ -490,12 +602,54 @@ export class LivePlayer {
     this.finish();
   }
 
+  /** The person asked to see the agent again (the edge chip): the view goes to its work and follows it again. */
+  resume(): void {
+    this.following = true;
+    const el = this.workEl;
+    if (!el || !el.isConnected) return;
+    if (this.onJump) {
+      this.onJump(el);
+      return;
+    }
+    const scroller = scrollParent(el);
+    if (scroller) bringIntoView(scroller, el.getBoundingClientRect(), this.reduced());
+    else if (el instanceof HTMLElement) el.scrollIntoView({ block: "nearest", behavior: this.reduced() ? "auto" : "smooth" });
+  }
+
   destroy(): void {
     this.alive = false;
     this.finish();
+    window.clearTimeout(this.thinkTimer);
     for (const animation of this.hidden.values()) animation.cancel();
     this.hidden.clear();
     window.cancelAnimationFrame(this.loop);
+    this.host.dataset.placed = "false";
+  }
+
+  /** The agent is writing: the tag shows its name. */
+  private writing(): void {
+    window.clearTimeout(this.thinkTimer);
+    this.thinkTimer = 0;
+    this.host.dataset.phase = "writing";
+  }
+
+  /** The batch is over: after a quiet moment the tag says the agent is working on. */
+  private settle(): void {
+    if (this.playing || this.host.dataset.phase === "thinking" || this.thinkTimer !== 0) return;
+    this.thinkTimer = window.setTimeout(() => {
+      this.thinkTimer = 0;
+      if (this.playing) return;
+      this.host.dataset.phase = "thinking";
+      this.shake();
+    }, this.reduced() ? 0 : THINKING_AFTER_MS);
+  }
+
+  /** The arrow's small shake as the agent starts to think (not with reduced motion, not once the agent is done). */
+  private shake(): void {
+    const art = this.view.art;
+    if (!art || this.reduced() || !canAnimate(art)) return;
+    if (this.host.dataset.placed !== "true" || this.host.dataset.building === "false") return;
+    art.animate(SHAKE_KEYFRAMES, { duration: 1_100, easing: "ease-in-out" });
   }
 
   private hide(el: Element): void {
@@ -547,7 +701,7 @@ export class LivePlayer {
         else lead.scrollIntoView({ block: "nearest", inline: "nearest", behavior: reduced ? "auto" : "smooth" });
       }
     }
-    if (!this.playing) this.host.dataset.phase = "thinking";
+    this.settle();
   }
 
   /** The nearest scrolling ancestor of an element inside the host's parent: what clips the written part. */
@@ -566,6 +720,25 @@ export class LivePlayer {
       }
     }
     this.clipper.set(el, found);
+    return found;
+  }
+
+  /** The nearest ancestor of `el` inside the host's parent that scrolls (or can): its offsets move the work. */
+  private scrollers = new WeakMap<Element, Element | null>();
+
+  private scrollerOf(el: Element): Element | null {
+    if (this.scrollers.has(el)) return this.scrollers.get(el) ?? null;
+    let found: Element | null = null;
+    const stop = this.host.parentElement;
+    for (let at = el.parentElement; at && at !== stop; at = at.parentElement) {
+      if (typeof window.getComputedStyle !== "function") break;
+      const style = window.getComputedStyle(at);
+      if (/(auto|scroll)/.test(style.overflowY) || /(auto|scroll)/.test(style.overflowX)) {
+        found = at;
+        break;
+      }
+    }
+    this.scrollers.set(el, found);
     return found;
   }
 
@@ -621,26 +794,85 @@ export class LivePlayer {
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }
 
-  /** Where the arrow points for a caret given in viewport pixels: just under its line's end. */
-  private caretPoint(caret: { x: number; y: number; h: number }): { x: number; y: number } {
+  /** Where the arrow's tip goes for a text point in viewport pixels: just after it, low on its line (a gesture's point, h 0, exactly). */
+  private textPoint(point: { x: number; y: number; h: number }): Point {
     const outer = this.host.getBoundingClientRect();
-    return {
-      x: Math.min(Math.max(caret.x - outer.left + 2, 8), Math.max(8, this.host.clientWidth - 24)),
-      y: Math.min(Math.max(caret.y - outer.top + caret.h * 0.85, 8), Math.max(8, this.host.clientHeight - 24)),
-    };
+    return { x: point.x - outer.left + (point.h > 0 ? 2 : 0), y: point.y - outer.top + point.h * 0.8 };
   }
 
-  /** Where the arrow points for `el`: the end of what was written, inside the layer. */
-  private anchor(el: Element | null): { x: number; y: number } {
-    if (!el || !el.isConnected) return HOME;
+  /** The part of the layer where `el` can be seen: its scrolling area cut to the layer, inside the layer. */
+  private visibleArea(el: Element | null): Box {
+    const width = this.host.clientWidth;
+    const height = this.host.clientHeight;
+    let box: Box = { x: 0, y: 0, w: width, h: height };
+    const clip = el ? this.clipOf(el) : null;
+    if (clip) {
+      const outer = this.host.getBoundingClientRect();
+      const view = clip.getBoundingClientRect();
+      const x0 = Math.max(0, view.left - outer.left);
+      const y0 = Math.max(0, view.top - outer.top);
+      const x1 = Math.min(width, view.right - outer.left);
+      const y1 = Math.min(height, view.bottom - outer.top);
+      if (x1 > x0 && y1 > y0) box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    }
+    return box;
+  }
+
+  /**
+   * Where the arrow points for a written element: the end of its last line of
+   * text, where a writer's hand would rest; for a picture, a chart or a
+   * shape, its lower right corner, or the corner of the part of it in view.
+   */
+  private anchor(el: Element, view: Box): { point: Point; box: Box | null } | null {
+    if (!el.isConnected) return null;
+    const end = textEnd(el);
+    if (end) return { point: this.textPoint(end), box: null };
     const b = this.local(el, false);
-    const tall = b.h > this.host.clientHeight * 0.6;
-    const x = tall ? b.x + 24 : b.x + Math.max(8, b.w - 10);
-    const y = tall ? b.y + 24 : b.y + Math.max(8, b.h - 6);
-    return {
-      x: Math.min(Math.max(x, 8), Math.max(8, this.host.clientWidth - 24)),
-      y: Math.min(Math.max(y, 8), Math.max(8, this.host.clientHeight - 24)),
-    };
+    if (b.w === 0 && b.h === 0) return null;
+    const x0 = Math.max(b.x, view.x);
+    const y0 = Math.max(b.y, view.y);
+    const x1 = Math.min(b.x + b.w, view.x + view.w);
+    const y1 = Math.min(b.y + b.h, view.y + view.h);
+    // Partly in view (a tall chart, a wide table): the corner of what can be seen.
+    if (x1 > x0 && y1 > y0) return { point: { x: x0 + Math.max(4, x1 - x0 - 12), y: y0 + Math.max(4, y1 - y0 - 8) }, box: b };
+    return { point: { x: b.x + Math.max(8, b.w - 12), y: b.y + Math.max(8, b.h - 8) }, box: b };
+  }
+
+  /** Which way the point lies when it is out of the visible area, or "" when it can be seen. */
+  private sideOf(point: Point, view: Box): Side | "" {
+    const pad = 2;
+    if (point.y < view.y - pad) return "up";
+    if (point.y > view.y + view.h + pad) return "down";
+    if (point.x < view.x - pad) return "left";
+    if (point.x > view.x + view.w + pad) return "right";
+    return "";
+  }
+
+  /** The chip at the edge toward the work, beside where it is; hidden when the work can be seen. */
+  private placeEdge(side: Side | "", point: Point | null, view: Box): void {
+    const edge = this.view.edge;
+    if (this.offscreen !== side) {
+      this.offscreen = side;
+      this.host.dataset.offscreen = side;
+      if (edge) edge.dataset.side = side;
+    }
+    if (!edge || !side || !point) return;
+    const w = edge.offsetWidth || 120;
+    const h = edge.offsetHeight || 24;
+    const clampX = (x: number) => Math.min(Math.max(x, view.x + 8), view.x + view.w - w - 8);
+    const clampY = (y: number) => Math.min(Math.max(y, view.y + 8), view.y + view.h - h - 8);
+    // Clear of the floating bar at the body's foot.
+    const foot = view.h > 3 * (VIEW_FOOT + VIEW_HEAD) ? VIEW_FOOT - 24 : 8;
+    // The middle of the edge: a chip that follows every line the agent writes would wander.
+    const middleX = clampX(view.x + (view.w - w) / 2);
+    const middleY = clampY(view.y + (view.h - h) / 2);
+    let x = middleX;
+    let y = middleY;
+    if (side === "up") y = view.y + 10;
+    else if (side === "down") y = view.y + view.h - h - foot;
+    else if (side === "left") x = view.x + 10;
+    else x = view.x + view.w - w - 10;
+    edge.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
   }
 
   private tick(now: number): void {
@@ -649,14 +881,49 @@ export class LivePlayer {
     this.last = now;
     const reduced = this.reduced();
 
-    /* The frame grows toward what has been written, and follows it when the body scrolls. */
+    /* The person scrolled (or the view followed the writing): what is drawn over the work moves
+       with it at once, rigidly. Only the presence's own moves are eased, never a scroll. */
+    const lastShown = this.revealed > 0 ? this.units[this.revealed - 1] : null;
+    const workEl = lastShown ? lastShown.elements[lastShown.elements.length - 1] : null;
+    const scroller = workEl && workEl.isConnected ? this.scrollerOf(workEl) : null;
+    if (scroller) {
+      const left = scroller.scrollLeft;
+      const top = scroller.scrollTop;
+      const ref = this.scrollRef;
+      if (ref && ref.el === scroller && (ref.left !== left || ref.top !== top)) {
+        const dx = left - ref.left;
+        const dy = top - ref.top;
+        if (this.frameBox) this.frameBox = { ...this.frameBox, x: this.frameBox.x - dx, y: this.frameBox.y - dy };
+        if (this.lastTarget) this.lastTarget = { ...this.lastTarget, x: this.lastTarget.x - dx, y: this.lastTarget.y - dy };
+        if (this.at) this.at = { x: this.at.x - dx, y: this.at.y - dy };
+        if (this.goal) this.goal = { x: this.goal.x - dx, y: this.goal.y - dy };
+      }
+      this.scrollRef = { el: scroller, left, top };
+    }
+
+    /* The frame grows toward what has been written, and follows it when the body scrolls.
+       A jump to a place apart from it (the next slide, a new column) is not a flight across
+       the editor: the frame lands there and fades in. */
     const target = this.frameTarget();
+    const frame = this.view.frame;
+    // The same box, only moved (the board panned, the window resized, an inner area scrolled):
+    // the frame goes with it at once; only its growth is eased.
+    const moved = this.lastTarget;
+    if (target && moved && this.frameBox && Math.abs(target.w - moved.w) < 0.5 && Math.abs(target.h - moved.h) < 0.5) {
+      const dx = target.x - moved.x;
+      const dy = target.y - moved.y;
+      if (dx !== 0 || dy !== 0) this.frameBox = { ...this.frameBox, x: this.frameBox.x + dx, y: this.frameBox.y + dy };
+    }
+    this.lastTarget = target;
     if (target === null) {
       this.frameBox = null;
     } else if (this.frameBox === null || reduced) {
       this.frameBox = target;
+    } else if (!overlaps(this.frameBox, target)) {
+      this.frameBox = target;
+      if (canAnimate(frame)) frame.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: "ease-out" });
     } else {
-      const k = 1 - Math.exp(-dt / 90);
+      const k = 1 - Math.exp(-dt / FRAME_EASE_MS);
       const f = this.frameBox;
       this.frameBox = {
         x: f.x + (target.x - f.x) * k,
@@ -665,7 +932,6 @@ export class LivePlayer {
         h: f.h + (target.h - f.h) * k,
       };
     }
-    const frame = this.view.frame;
     if (this.frameBox === null) {
       frame.dataset.shown = "false";
     } else {
@@ -676,80 +942,90 @@ export class LivePlayer {
       frame.style.height = `${f.h.toFixed(1)}px`;
     }
 
-    /* The cursor glides to the last unit written; it rides along when the body scrolls. */
-    const lastUnit = this.revealed > 0 ? this.units[this.revealed - 1] : null;
-    const el = lastUnit ? lastUnit.elements[lastUnit.elements.length - 1] : null;
-    /* A unit with its own motion may know a finer point (the caret of the text being written). */
+    /* The cursor: at the caret while text is being written, else at the end of the last unit written. */
     if (this.moving.size > 0) {
       const outer = this.host.getBoundingClientRect();
       for (const own of this.moving) own.update?.(outer);
     }
-    const writing = lastUnit?.motion && this.moving.has(lastUnit.motion) ? (lastUnit.motion.caret?.() ?? null) : null;
-    const point = writing
-      ? this.caretPoint(writing)
-      : this.anchor(el);
-    if (this.motion === null) this.motion = beginCursor(point.x, point.y, now);
-    if (writing) {
-      // The caret moves a little at a time: each move is a short glide of its own.
-      if (Math.abs(point.x - this.motion.toX) > 2 || Math.abs(point.y - this.motion.toY) > 2) {
-        this.aimed = el;
-        const distance = Math.hypot(point.x - this.motion.x, point.y - this.motion.y);
-        this.motion = aimCursor(this.motion, { x: point.x, y: point.y, clickId: 0, clickX: 0, clickY: 0 }, distance, now, reduced).motion;
+    const lastUnit = this.revealed > 0 ? this.units[this.revealed - 1] : null;
+    const el = lastUnit ? lastUnit.elements[lastUnit.elements.length - 1] : null;
+    const caret = lastUnit?.motion && this.moving.has(lastUnit.motion) ? (lastUnit.motion.caret?.() ?? null) : null;
+    const view = this.visibleArea(caret ? caret.within : el);
+    let point: Point | null = null;
+    let side: Side | "" = "";
+    if (caret) {
+      point = this.textPoint(caret);
+      side = this.sideOf(point, view);
+    } else if (el) {
+      const anchored = this.anchor(el, view);
+      if (anchored) {
+        point = anchored.point;
+        side = anchored.box
+          ? (anchored.box.y + anchored.box.h < view.y ? "up" : anchored.box.y > view.y + view.h ? "down"
+            : anchored.box.x + anchored.box.w < view.x ? "left" : anchored.box.x > view.x + view.w ? "right" : "")
+          : this.sideOf(point, view);
       }
-    } else if (el !== this.aimed) {
-      this.aimed = el;
-      const distance = Math.hypot(point.x - this.motion.x, point.y - this.motion.y);
-      this.motion = aimCursor(this.motion, { x: point.x, y: point.y, clickId: 0, clickX: 0, clickY: 0 }, distance, now, reduced).motion;
-    } else if (Math.abs(point.x - this.motion.toX) > 0.5 || Math.abs(point.y - this.motion.toY) > 0.5) {
-      // The same unit moved (a scroll, a reflow): the whole glide moves with it.
-      const dx = point.x - this.motion.toX;
-      const dy = point.y - this.motion.toY;
-      const m = this.motion;
-      this.motion = { ...m, x: m.x + dx, y: m.y + dy, fromX: m.fromX + dx, fromY: m.fromY + dy, ctrlX: m.ctrlX + dx, ctrlY: m.ctrlY + dy, toX: point.x, toY: point.y };
     }
-    this.motion = stepCursor(this.motion, now).motion;
-    const { x, y } = this.motion;
-    this.view.cursor.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
-    /* Beside the cursor, on whichever side has room: never cut off at the layer's edge. */
-    const width = this.host.clientWidth;
-    const beside = (el: HTMLElement, left: number) => {
-      const w = el.offsetWidth;
-      if (left + w <= width - 6) return left;
-      return Math.max(6, Math.min(x - w - 10, width - w - 6));
-    };
-    const pill = this.view.pill;
-    pill.style.transform = `translate3d(${beside(pill, x + 18).toFixed(1)}px, ${(y + 22).toFixed(1)}px, 0)`;
+    if (el) this.workEl = caret ? caret.within : el;
+    /* Out of view (the person scrolled away, or the view stopped following): no cursor stuck at
+       the edge, but a chip there that points to the work and brings it back. */
+    this.placeEdge(point ? side : "", point, view);
+    if (point && side) {
+      // It reappears where the work is, not after a flight from where it was hidden.
+      this.at = null;
+      this.goal = null;
+      point = null;
+    }
+    if (point) {
+      const before = this.at ? { ...this.at } : null;
+      let ride = { x: 0, y: 0 };
+      if (this.at === null || this.goal === null || reduced) {
+        this.at = { ...point };
+      } else if (!caret && el === this.aimed) {
+        // The same element moved (a scroll, a reflow): the cursor rides along instead of trailing it.
+        ride = { x: point.x - this.goal.x, y: point.y - this.goal.y };
+        this.at = { x: this.at.x + ride.x, y: this.at.y + ride.y };
+      } else if (!caret && el !== this.aimed && Math.hypot(point.x - this.at.x, point.y - this.at.y) >= RING_AFTER_PX) {
+        this.ringDue = true;
+      }
+      if (caret) this.ringDue = false;
+      this.goal = point;
+      this.aimed = caret ? null : el;
+      const k = 1 - Math.exp(-dt / (caret ? CARET_EASE_MS : HOP_EASE_MS));
+      this.at = { x: this.at.x + (point.x - this.at.x) * k, y: this.at.y + (point.y - this.at.y) * k };
 
-    /* The name tag sits on the frame's top-left corner, or beside the cursor before there is one. */
-    const tag = this.view.tag;
-    let goal: { x: number; y: number };
-    if (this.frameBox !== null && !writing) {
-      const f = this.frameBox;
-      const left = Math.max(0, Math.min(f.x, width - tag.offsetWidth - 2));
-      let top: number;
-      if (this.tagCorner === "bottom") {
-        // On the lower-left corner, below the frame; inside it when there is no room below.
-        const below = f.y + f.h + 2;
-        top = below + tag.offsetHeight <= this.host.clientHeight ? below : f.y + f.h - tag.offsetHeight - 4;
-      } else {
-        const above = f.y - tag.offsetHeight - 2;
-        top = above >= 0 ? above : f.y + 4;
+      /* The arrow leans with its speed, as a hand tilts a mouse it moves; riding along a scroll is no move. */
+      const arrow = this.view.arrow;
+      if (arrow) {
+        let target = 0;
+        if (before && !reduced) {
+          const vx = (this.at.x - before.x - ride.x) / dt;
+          const vy = (this.at.y - before.y - ride.y) / dt;
+          target = LEAN_MAX_DEG * Math.tanh(((vx - vy) * Math.SQRT1_2) / LEAN_AT_PX_PER_MS);
+        }
+        this.lean = reduced ? 0 : this.lean + (target - this.lean) * (1 - Math.exp(-dt / LEAN_EASE_MS));
+        if (Math.abs(this.lean - this.leanShown) > 0.05) {
+          this.leanShown = this.lean;
+          arrow.style.transform = Math.abs(this.lean) < 0.05 ? "" : `rotate(${this.lean.toFixed(2)}deg)`;
+        }
       }
-      goal = { x: left, y: top };
-      tag.dataset.on = "frame";
-    } else {
-      // Before there is a frame, and while text is written at the caret, the tag rides beside the cursor.
-      goal = { x: beside(tag, x + 18), y: y + 2 };
-      tag.dataset.on = "cursor";
+
+      /* Landed after a longer move: a ring opens where it stands. */
+      if (this.ringDue && Math.hypot(point.x - this.at.x, point.y - this.at.y) < 2) {
+        this.ringDue = false;
+        const ring = this.view.ring;
+        if (ring && !reduced && canAnimate(ring)) ring.animate(RING_KEYFRAMES, { duration: 600, easing: "ease-out" });
+      }
+      this.view.cursor.style.transform = `translate3d(${this.at.x.toFixed(1)}px, ${this.at.y.toFixed(1)}px, 0)`;
+      if (this.host.dataset.placed !== "true") this.host.dataset.placed = "true";
+
+      /* The tag rides beside the arrow, on whichever side has room. */
+      const tag = this.view.tag;
+      const side = this.at.x + 12 + tag.offsetWidth > this.host.clientWidth - TAG_EDGE ? "left" : "right";
+      const vside = this.at.y + 14 + tag.offsetHeight > this.host.clientHeight - TAG_EDGE ? "up" : "down";
+      if (tag.dataset.side !== side) tag.dataset.side = side;
+      if (tag.dataset.vside !== vside) tag.dataset.vside = vside;
     }
-    /* The tag eases to its place, so moving from the frame to the caret never jumps. */
-    const at = this.tagAt;
-    if (at === null || reduced) this.tagAt = goal;
-    else {
-      const k = 1 - Math.exp(-dt / 70);
-      this.tagAt = { x: at.x + (goal.x - at.x) * k, y: at.y + (goal.y - at.y) * k };
-    }
-    tag.style.transform = `translate3d(${this.tagAt.x.toFixed(1)}px, ${this.tagAt.y.toFixed(1)}px, 0)`;
     this.loop = window.requestAnimationFrame((time) => this.tick(time));
   }
 }
