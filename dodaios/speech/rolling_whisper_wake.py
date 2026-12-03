@@ -496,9 +496,12 @@ class RollingWhisperWake:
         # Injected scorer, or the bundled-Silero default (constructed lazily —
         # it only loads its ONNX session on first measurement).
         if speech_likelihood is None:
-            from dodaios.audio.vad import SpeechLikelihood
+            try:
+                from dodaios.audio.vad import SpeechLikelihood
 
-            speech_likelihood = SpeechLikelihood()
+                speech_likelihood = SpeechLikelihood()
+            except (ImportError, AttributeError):
+                speech_likelihood = None
         self._speech = speech_likelihood
         self._candidates = candidates if candidates is not None else candidate_log()
         # Strict mode (Phase 4, opt-in). The window is clamped for the same
@@ -1072,15 +1075,16 @@ class RollingWhisperWake:
                     )
                     if fresh >= int(self._sample_rate * _STRICT_MIN_FRESH_S):
                         follow_speech = None
-                        try:
-                            follow_speech = self._speech.measure(audio_np[-fresh:])
-                        except Exception as exc:  # noqa: BLE001 — never brick
-                            log.debug(
-                                "rolling-whisper: follow-up speech-likeness "
-                                "failed: %s",
-                                exc,
-                            )
-                            follow_speech = None
+                        if self._speech is not None:
+                            try:
+                                follow_speech = self._speech.measure(audio_np[-fresh:])
+                            except Exception as exc:  # noqa: BLE001 — never brick
+                                log.debug(
+                                    "rolling-whisper: follow-up speech-likeness "
+                                    "failed: %s",
+                                    exc,
+                                )
+                                follow_speech = None
                         sustained = getattr(
                             follow_speech, "has_sustained_speech", None
                         )

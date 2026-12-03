@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from dodaios.speech.wake_constants import normalize_phrase_for_match
+from dodaios.core.wake_constants import normalize_phrase_for_match
 
 #: Stable codes the Settings UI translates (``settings_view.wake_word.quality.<code>``).
 QUALITY_MEDIA_QUOTE = "media_quote"

@@ -6,8 +6,11 @@ waiting for the input prompt to return, and handles session-limited model waitin
 """
 from __future__ import annotations
 
+import queue
 import re
+import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
 
@@ -72,6 +75,77 @@ def _detect_waiting_room(raw: str) -> bool:
     return bool(_FREEBUFF_WAITING_ROOM_RE.search(raw))
 
 
+class _PtyReader:
+    """Non-blocking queue-backed reader over a blocking ``PtyHandle``."""
+
+    def __init__(self, handle) -> None:
+        self.handle = handle
+        self.queue: queue.Queue[Optional[str]] = queue.Queue()
+        self.eof = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data = self.handle.read(8192)
+            except EOFError:
+                break
+            except Exception:
+                break
+            if data:
+                self.queue.put(data)
+            elif not self.handle.isalive():
+                break
+            else:
+                time.sleep(0.02)
+        self.queue.put(None)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def read_chunk(self, timeout_s: float) -> tuple[Optional[str], bool]:
+        """Wait up to ``timeout_s`` for one chunk. Returns ``(data, eof)``."""
+        if self.eof and self.queue.empty():
+            return None, True
+        try:
+            item = self.queue.get(timeout=max(0.0, timeout_s))
+        except queue.Empty:
+            return "", False
+        if item is None:
+            self.eof = True
+            return None, True
+        return item, False
+
+    def drain_nowait(self) -> str:
+        chunks: list[str] = []
+        while True:
+            try:
+                item = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                self.eof = True
+                break
+            chunks.append(item)
+        return "".join(chunks)
+
+    def drain(self, duration_s: float, _now: Callable[[], float] = time.monotonic) -> str:
+        chunks: list[str] = []
+        deadline = _now() + duration_s
+        while True:
+            remaining = deadline - _now()
+            if remaining <= 0:
+                break
+            data, eof = self.read_chunk(min(0.05, remaining))
+            if data:
+                chunks.append(data)
+            if eof:
+                break
+        return "".join(chunks)
+
+
 def _wait_for_turn_completion(
     handle,
     *,
@@ -79,59 +153,60 @@ def _wait_for_turn_completion(
     session_start_timeout_s: float,
     _now: Callable[[], float] = time.monotonic,
     _sleep: Callable[[float], None] = time.sleep,
+    reader: Optional[_PtyReader] = None,
 ) -> tuple[str, bool, bool]:
     """
     Read PTY output until turn completes or times out.
     
     Returns: (raw_output, timed_out, waiting_room_detected)
     """
+    owns_reader = reader is None
+    active_reader = reader or _PtyReader(handle)
     chunks: list[str] = []
     deadline = _now() + timeout_s
     session_start_deadline = _now() + session_start_timeout_s
     session_started = False
     waiting_room_detected = False
     
-    while True:
-        if _now() >= deadline:
-            return "".join(chunks), True, waiting_room_detected
-        
-        try:
-            data = handle.read(8192)
-        except EOFError:
-            break
-        
-        if data:
-            chunks.append(data)
-            raw_so_far = "".join(chunks)
-            
-            # Check for waiting room modal (can appear at any time)
-            if _detect_waiting_room(raw_so_far):
-                waiting_room_detected = True
-                # Don't break immediately; let it capture the full modal
-            
-            # Detect session start
-            if not session_started and _FREEBUFF_MODEL_SESSION_START_RE.search(raw_so_far):
-                session_started = True
-                # Extend deadline for the actual model response
-                deadline = _now() + timeout_s
-            
-            # Check for turn completion: return to input prompt
-            if session_started and _FREEBUFF_INPUT_PROMPT_RE.search(raw_so_far):
-                # Give a brief moment for any trailing output
-                _sleep(0.3)
-                try:
-                    extra = handle.read(8192)
+    try:
+        while True:
+            now = _now()
+            if now >= deadline:
+                return "".join(chunks), True, waiting_room_detected
+
+            remaining = max(0.01, min(_POLL_INTERVAL_S, deadline - now))
+            data, eof = active_reader.read_chunk(remaining)
+
+            if data:
+                chunks.append(data)
+                raw_so_far = "".join(chunks)
+
+                # Check for waiting room modal (can appear at any time)
+                if _detect_waiting_room(raw_so_far):
+                    waiting_room_detected = True
+
+                # Detect session start
+                if not session_started and _FREEBUFF_MODEL_SESSION_START_RE.search(raw_so_far):
+                    session_started = True
+                    # Extend deadline for the actual model response
+                    deadline = _now() + timeout_s
+
+                # Check for turn completion: return to input prompt
+                if session_started and _FREEBUFF_INPUT_PROMPT_RE.search(raw_so_far):
+                    _sleep(0.3)
+                    extra = active_reader.drain_nowait()
                     if extra:
                         chunks.append(extra)
-                except EOFError:
-                    pass
+                    break
+            elif eof or not handle.isalive():
+                extra = active_reader.drain_nowait()
+                if extra:
+                    chunks.append(extra)
                 break
-                
-        elif not handle.isalive():
-            break
-        else:
-            _sleep(_POLL_INTERVAL_S)
-    
+    finally:
+        if owns_reader:
+            active_reader.stop()
+
     return "".join(chunks), False, waiting_room_detected
 
 
@@ -230,6 +305,7 @@ class FreebuffPtySession:
         self.backend = backend
         self.on_spawn = on_spawn
         self.handle = None
+        self._reader: Optional[_PtyReader] = None
         self.conversation_id: Optional[str] = None
         self._model_selected = False
         self._current_model: Optional[str] = None
@@ -251,6 +327,7 @@ class FreebuffPtySession:
             rows=50,
             env=dict(self.env) if self.env else None,
         )
+        self._reader = _PtyReader(self.handle)
         
         if self.on_spawn:
             with suppress(Exception):
@@ -268,20 +345,7 @@ class FreebuffPtySession:
     
     def _drain_initial_output(self) -> str:
         """Read and discard initial TUI render output."""
-        chunks = []
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                data = self.handle.read(8192)
-                if data:
-                    chunks.append(data)
-                elif not self.handle.isalive():
-                    break
-                else:
-                    time.sleep(0.05)
-            except EOFError:
-                break
-        return "".join(chunks)
+        return self._drain_output(5.0)
     
     def select_model(self, model_id: str) -> None:
         """Send /model command and navigate to select model_id.
@@ -334,20 +398,13 @@ class FreebuffPtySession:
     
     def _drain_output(self, duration_s: float) -> str:
         """Read all available output for a duration."""
-        chunks = []
-        deadline = time.monotonic() + duration_s
-        while time.monotonic() < deadline:
-            try:
-                data = self.handle.read(8192)
-                if data:
-                    chunks.append(data)
-                elif not self.handle.isalive():
-                    break
-                else:
-                    time.sleep(0.05)
-            except EOFError:
-                break
-        return "".join(chunks)
+        if self._reader is not None:
+            return self._reader.drain(duration_s)
+        reader = _PtyReader(self.handle)
+        try:
+            return reader.drain(duration_s)
+        finally:
+            reader.stop()
     
     def send_prompt(
         self,
@@ -367,6 +424,7 @@ class FreebuffPtySession:
             self.handle,
             timeout_s=timeout_s,
             session_start_timeout_s=_DEFAULT_SESSION_START_TIMEOUT_S,
+            reader=self._reader,
         )
         
         # Extract conversation ID if present
@@ -397,6 +455,8 @@ class FreebuffPtySession:
                 self.conversation_id = conv_id
             with suppress(Exception):
                 self.handle.terminate(force=True)
+        if self._reader is not None:
+            self._reader.stop()
         return self.conversation_id
     
     def __enter__(self):
@@ -406,8 +466,6 @@ class FreebuffPtySession:
         self.close()
         return False
 
-
-from contextlib import suppress
 
 __all__ = [
     "FreebuffRunResult",
