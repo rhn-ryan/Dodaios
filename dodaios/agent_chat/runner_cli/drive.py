@@ -189,6 +189,8 @@ class _Outcome:
     #: ``error`` is a tool's output or the CLI's stderr, not the CLI's own
     #: words: a 429 a tool hit is not the model's limit.
     tool_error: bool = False
+    #: The assistant's answer text (for PTY-driven CLIs like Freebuff).
+    text: str = ""
 
 
 def _note_lead_input(
@@ -327,6 +329,40 @@ async def _run_cli_once(
     if not await _await_lingering(session.session_id, getattr(handle, "cancel", None)):
         return _Outcome("cancelled", None, {}, None, None)
     cwd = _resolved_cwd(session.cwd or Path.home())
+    if runner == "freebuff-cli":
+        # Freebuff uses the PTY runner directly - no subprocess spawn.
+        from dodaios.freebuff.pty_runner import FreebuffPtySession
+
+        from dodaios.agent_chat.runner_cli.base import _account_env, _registry_env
+
+        env = _registry_env("freebuff", _account_env("freebuff"))
+        pty_session = FreebuffPtySession(cwd=str(cwd), env=env)
+        if resume:
+            pty_session.conversation_id = resume
+        try:
+            pty_session.spawn(model=session.model)
+            result = pty_session.send_prompt(user_text, timeout_s=120.0)
+            vendor_session = result.conversation_id or resume
+            if result.waiting_room:
+                from dodaios.agent_chat.model_fallback import LimitSignal
+
+                return _Outcome(
+                    "error",
+                    f"Freebuff session limit exhausted for model '{session.model}'",
+                    {},
+                    None,
+                    vendor_session,
+                    limit=LimitSignal(f"Freebuff session limit exhausted for model '{session.model}'"),
+                )
+            if result.timed_out:
+                return _Outcome("timeout", "Freebuff turn timed out", {}, None, vendor_session)
+            if result.error:
+                return _Outcome("error", result.error, {}, None, vendor_session)
+            return _Outcome("done", None, {}, None, vendor_session, text=result.text or "")
+        finally:
+            final_conv_id = pty_session.close()
+            if final_conv_id and not vendor_session:
+                vendor_session = final_conv_id
     effort = normalize_effort(session.provider, session.effort)
     # The picked model's own levels when the catalog knows them (``None`` =
     # the provider ladder applies); see ``effort_for_model``.

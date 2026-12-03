@@ -54,6 +54,7 @@ CLI_BINARIES: Final[dict[str, tuple[str, ...]]] = {
         "agent.exe",
         "agent.cmd",
     ),
+    "freebuff-cli": ("freebuff", "freebuff.cmd", "freebuff.exe"),
 }
 
 

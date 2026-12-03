@@ -256,6 +256,10 @@ from dodaios.agent_chat.runner_cli.devin import (
     devin_argv_prefix,
     plan_devin,
 )
+from dodaios.agent_chat.runner_cli.freebuff import (
+    freebuff_argv_prefix,
+    plan_freebuff,
+)
 from dodaios.agent_chat.runner_cli.custom import (
     dsh_argv_prefix,
     plan_custom_cli,
