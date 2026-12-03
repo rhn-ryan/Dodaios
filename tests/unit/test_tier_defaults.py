@@ -29,7 +29,7 @@ class TestTierDefaultsCatalog:
         for provider, model in TIER_DEFAULTS_BY_PROVIDER["router"].items():
             if provider in LOCAL_PROVIDERS:
                 continue  # empty by design: plugin-side model discovery
-            if provider == "litellm":
+            if provider in ("litellm", "freellmapi"):
                 continue  # proxy aliases are the user's; the plugin lists them
             if provider == "openrouter":
                 continue  # deliberate free-model default; not a fast-tier slug
@@ -56,7 +56,7 @@ class TestTierDefaultsCatalog:
         for provider, model in TIER_DEFAULTS_BY_PROVIDER["deep"].items():
             if provider in LOCAL_PROVIDERS:
                 continue  # empty by design: plugin-side model discovery
-            if provider == "litellm":
+            if provider in ("litellm", "freellmapi"):
                 continue  # proxy aliases are the user's; the plugin lists them
             if provider == "openrouter":
                 continue  # deliberate free-model default; not a frontier slug
@@ -85,7 +85,7 @@ class TestTierDefaultsCatalog:
 
         for tier, providers in TIER_DEFAULTS_BY_PROVIDER.items():
             for provider, model in providers.items():
-                if provider in LOCAL_PROVIDERS or provider == "litellm":
+                if provider in LOCAL_PROVIDERS or provider in ("litellm", "freellmapi"):
                     # Empty by design: the plugin discovers a model (a local
                     # server's first download, or the LiteLLM proxy's first alias).
                     continue
