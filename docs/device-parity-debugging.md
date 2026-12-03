@@ -31,7 +31,7 @@ The device may simply run older code.
   `git log --oneline public/main..main` (unpublished commits) and
   `git status --short` (uncommitted work — exists on the dev box ONLY).
 - **Delivery pipeline facts:** a fresh install clones the newest published
-  release tag (`install/install.sh` / `install.ps1`; `JARVIS_INSTALL_REF`
+  release tag (`install/install.sh` / `install.ps1`; `DODAIOS_INSTALL_REF`
   picks another ref, `main` is the fallback when no release can be looked
   up); the in-app updater (`dodaios/ui/web/update_routes.py`) moves a
   managed install only between **published GitHub Releases** — pushing a tag
@@ -61,8 +61,8 @@ user this reads as "the feature is broken on this device".
   construction — key **presence** booleans only, never values — and its
   `summary` lines are ordered for line-by-line diffing between two devices;
   `degradations` names every tier that quietly fell back or lacks a key.
-- Manual cross-check: Settings → Providers on both devices; mode (realtime
-  vs. classic pipeline), wake word set, skills activated;
+- Manual cross-check: Settings → Providers on both devices; the realtime
+  voice provider under API Keys > Live calls, wake word set, skills activated;
   `python -m dodaios --check` on both, and diff the output.
 
 If the setups differ, align them (in-app — §3 requires every credential path

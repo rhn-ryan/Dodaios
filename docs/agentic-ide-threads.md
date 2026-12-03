@@ -1,19 +1,25 @@
 # Agentic IDE: thread layout
 
-The Agentic IDE has two layouts, switched with the rounded switch in the
-middle of the window caption:
+Coding work shows in the main area in one of two layouts:
 
-- **Terminal grid** — workspaces of terminal panes, each running a coding CLI.
 - **Threads** — one conversation with a coding agent at a time.
+- **Terminal grid** — workspaces of terminal panes, each running a coding CLI.
 
-Switching never stops anything: the grid stays mounted behind the thread view,
-so its terminals keep running and come back exactly as they were.
+There is no switch between them, and none between the assistant and the
+coding agents. The app has one sidebar, the same on every page, and what is
+clicked in it decides what the main area shows: the assistant's row opens its
+conversation, a thread row opens that thread, a workspace row in the
+**Terminals** group opens the grid. Nothing stops when the main area changes:
+the grid stays mounted behind the thread view, both stay mounted behind the
+assistant's conversation, so terminals, running turns and a call go on and
+come back exactly as they were. What was typed and not sent is kept per
+conversation.
 
 ## What a thread is
 
 A thread is an agent-chat session on the IDE's own surface (`agent`). The
 coding CLI — Claude Code, Codex, OpenCode, Grok Build, Antigravity, … — is
-driven through its own binary (`dodaios/agent_chat/runner_cli.py`), so its
+driven through its own binary (`dodaios/agent_chat/runner_cli/`), so its
 tools, skills, MCP servers, permissions and subscription login are the CLI's,
 and the conversation is the CLI's own session (resumed with its own id). No
 second harness sits in between.
@@ -23,10 +29,49 @@ connected project folder that holds the thread's folder.
 
 ## Sidebar
 
-On top, three start rows: New thread, New team thread (both in the project in
-view, else the first one) and Dodaios Live. Below, "Pinned" and "Projects"
-(its folder icon connects another folder), each project with its threads,
-newest first. A thread is named by the title its
+The sidebar has two columns on two grounds. The rail on the left shares the
+window frame's darkest ground with the caption: the house (back to the chat
+that was open; from a chat, to the assistant's), the pages reached most
+(Extensions, Voice, Nodes, Folio, Appshots), what needs the person, and at its
+foot the marketplace, the update button and the person's own button. It is
+52 px wide with 36 px tiles. The list beside it is a panel one step lighter,
+with a line along its left and top edge; the top line runs straight on over
+the main area, whose corner is square. The first caption button folds the list
+away and brings it back, and the list can be dragged wider or shut; shut, the
+rail stands alone with the assistant under the house.
+
+Every row of the list is 30 px high. Groups are set apart by space and a
+quiet heading, with no lines between them. Top to bottom:
+
+- **The head**, which does not scroll: a title whose menu holds what one starts
+  now and then (New team thread, Dodaios Live, Connect project, the quick
+  switcher), search over the coding chats as a small icon at its right end,
+  and two rows: New chat (in the project in view, else the pinned or first
+  one) and the assistant.
+- **The assistant's row** shows its face, the name the person gave it, a dot
+  for the voice path (green ready, amber starting, red broken) and a mark for
+  the conversation (a spinner while a turn runs, a blue dot for what arrived
+  while another page was on screen).
+- **Pinned:** above the projects, and only while something is pinned. A thread
+  gets in with the pin on its row (shown on hover), from its row menu ("Pin
+  chat"), or by being dragged onto the group. A pinned thread leaves its
+  project's list and returns there when it is unpinned.
+- **Projects:** every connected folder (the folder icon connects another). A
+  folder with threads is open until the person shuts it; it lists twenty of
+  its threads, newest first, with day lines, then "Show more", and its
+  archive. The chats' names stand flush under the folder's name. A shut
+  project with a working thread shows a spinner. The folder's menu also starts a terminal workspace in it.
+- **Terminals:** the terminal grid's workspaces, under the projects that have
+  one, folded until opened (the heading then says how many are open). Its `⋯`
+  opens the options of the workspace on screen.
+
+There is no "Recent" group: one was tried for half a day (2026-12-01) and
+listed every thread a second time.
+
+Pins and the archive are kept in this browser profile (`localStorage`), like
+the flags.
+
+A thread is named by the title its
 CLI gave the conversation (Claude Code's session title, Codex's thread name —
 `cli_title` on `GET /api/agent-chat/sessions?surface=agent`), until the person
 renames it; before the CLI names it, the first message is the name. The row
@@ -40,8 +85,8 @@ news since it was last opened.
   to build in the project; the project name is a picker.
 - **Title bar:** an open thread has the same controls as a grid pane's
   header: review the changes in the thread's folder, show them in the Git
-  tab, more actions (rename, new thread, archive), fold the app sidebar to
-  its rail for more room, a new thread in the project, and close — which
+  tab, more actions (rename, new thread, archive), fold the sidebar's list
+  away for more room, a new thread in the project, and close — which
   moves the thread to the archive (not while it works or waits for an
   approval). After the title stands the thread's code (`#3f9a2c`); a click
   copies it for Dodaios (see "Pointing Dodaios at a coding agent").
@@ -57,6 +102,28 @@ news since it was last opened.
   sub-agent, a `monitor`); when it waits on work none of them named, the
   wait shows one task called "background work". While tasks are open the turn
   waits as long as they run; there is no clock.
+- **Files an answer names:** a path in inline code (`core/config.py:3134`,
+  `docs/`) or a link worded as its file (`[app.ts:42](src/app.ts#L42)`) is
+  drawn as a file reference: the explorer's file-type glyph (a folder glyph
+  for a folder), then the name and the line in the accent colour
+  (`config.py · L3134`). Two named files with the same name get the parent
+  folder that tells them apart (`memory.py · society`). The path as written
+  shows on hover. A click opens a file in the side panel's File tab at that
+  line, marked and in view, and a folder of the project in the Files tab.
+  A relative path that is not in the thread's folder as written is looked
+  for in the project: the one file or folder whose path ends in it (agents
+  often name a file from inside a package, `core/config.py` for
+  `dodaios/core/config.py`), with the project folder's own name in front
+  removed, or the one file of that bare name. Several that fit open
+  nothing, so no guess opens the wrong file. After that the home folder is
+  tried. The candidates come from the composer's file search (`@`) in the
+  thread's own folder, so it works whichever workspace is open; the match
+  lives in `components/agentic/threads/projectPathMatch.ts`.
+- **Visuals:** an answer can show a picture instead of describing it. A
+  fenced `mermaid`, `svg` or `html` block is drawn as a figure, and a picture
+  or a self-contained HTML page the agent saved is shown where it is linked
+  with image syntax. Every coding agent is told so
+  ([`thread-visuals.md`](thread-visuals.md)).
 - **To-do list:** a coding agent may keep a to-do list for a longer job and
   tick its entries off as it goes. The conversation shows the list as one
   checklist card: a check on what is done, a turning ring on the entry in
@@ -98,7 +165,8 @@ news since it was last opened.
   takes after its name. A thread that has not run a turn asks the CLI for the
   list (about a second, no model call, no session kept, no hook run); a turn
   refreshes it as it runs. The message goes to the CLI as typed, so the
-  command runs there and its answer is the turn's answer. Nothing is put in
+  command runs there and its answer is the turn's answer (`/btw` and `/clear`
+  are the two Dodaios carries out itself, below). Nothing is put in
   front of a message that opens with a command (not even the effort note),
   because the CLI runs a command only as the message's first word. The list is plain,
   like the CLI's own: one line per entry, no icons, files by their whole path.
@@ -121,17 +189,44 @@ news since it was last opened.
   runs the thread's own command line (model, system prompt, tools, MCP
   servers), so it reads the conversation from the prompt cache the thread
   already warmed; only its permission mode is `default`, and every tool call
-  it tries is refused. The question and its answer are one card in the
-  thread, marked as not part of the conversation, with a Close button; the
-  agent never sees either. A question that needs tools says so and should be
-  sent as a normal message. Other coding agents get `/btw` as plain text.
+  it tries is refused. A background task the thread has open (a shell
+  command, a sub-agent) shows up in the copy as a stopped task; Claude Code
+  answers its notice first with an empty result, which the copy skips, so the
+  answer is always the one to the question. The question and its answer are
+  one card in the thread, marked as not part of the conversation, with a
+  Close button; the agent never sees either. A question that needs tools says
+  so and should be sent as a normal message; a run that fails names its error
+  on the card. Other coding agents get `/btw` as plain text.
+- **Clear (`/clear`):** `/clear` (also `/reset` and `/new`, the names Claude
+  Code lists for it) starts the thread's conversation over, on every coding
+  agent. The thread shows empty with one line, "Conversation cleared", and
+  the agent's next turn opens a new conversation of its CLI with an empty
+  context. Dodaios does this itself (`dodaios/agent_chat/thread_clear.py`):
+  no turn runs and no message is written. Run as a turn, the CLI's own
+  `/clear` answered with a new, empty conversation while the thread went on
+  resuming the old one, so nothing was cleared. A `conversation_cleared`
+  event marks where the conversation starts; the events before it stay in
+  the chat database, and no reader returns them (the timeline, the thread
+  search, a report on the thread, a fork). A name after the command
+  (`/clear login bug`) becomes the thread's title; without one, a title the
+  first message gave makes room for the next first message, and a title the
+  person typed stays. Typed while the agent works, the command waits like any
+  other message and clears once the turn is over; it is never typed into the
+  running turn. In a thread that does not exist yet it does nothing. Only the
+  person's own command clears: a `/clear` another agent writes into the
+  thread, or one sent with a file, is a message. In the `/` list its line
+  says what the thread does with it, not what the CLI's terminal does (the
+  CLI's own line points to `/resume`, which a thread does not have).
 - **Under the composer:** a strip that says where the agent works — the
   current checkout or a fresh git worktree for a new thread — and on which
-  branch (the base of the worktree, or the branch to switch the checkout to).
+  branch (the base of the worktree, or the branch to switch the checkout to),
+  plus the machine picker (`ThreadMachineChip.tsx`) for targeting this
+  computer, a paired SSH computer, or the active runner's subscription cloud.
 - **Caption buttons:** at the right end of the window caption, beside the
   window buttons. In threads there are two: the terminal drawer, then the side
   panel. The grid has only the side panel button, since its panes are
-  terminals already. A shut side panel leaves no rail on the window edge. Its
+  terminals already. Over the assistant's conversation the same place holds
+  the button of the assistant's own panel. A shut side panel leaves no rail on the window edge. Its
   button gets an amber dot while an agent of the active workspace waits for
   the person.
 - **Terminal drawer:** plain shells under the conversation, in the open
@@ -147,31 +242,81 @@ news since it was last opened.
   terminal agent of the project as a card: the coding agent's mark, the goal,
   the branch or the pull requests the work lives in, and a footer with the
   state and the time of the last activity. Nobody moves a card. Its column
-  follows from the work:
+  says what the agent does right now:
 
   | Column | What stands there |
   |--------|-------------------|
-  | Building | no pull request yet, or a draft |
-  | Checks | a pull request whose checks run or fail, or that has a merge conflict |
-  | In review | a pull request with green checks that waits for a review |
-  | Ready | a pull request that can merge, or is in the merge queue |
+  | Building | the agent works |
+  | Waiting | the agent waits for its background tasks or sits out one long command, or it is done and its pull request still runs checks, waits for a review or merges by itself |
+  | Needs you | the agent asks a question, wants an approval, shows a plan, needs a secret or failed, or it is done and its pull request has failed checks, a merge conflict or requested changes |
+  | Ready | the agent is done |
 
-  Work whose pull requests are all merged or closed folds into **Finished**
-  at the foot. A card that works again, or asks the person, comes back to the
+  What the agent does comes first: while it works, its pull requests do not
+  move its card. A command counts as waited for once the agent has done
+  nothing else for 30 seconds, so a card does not jump between two columns
+  during normal work. A waiting card names what it waits for. The thread list
+  carries these readings (`waiting_on`, `needs` and `outcome`, from
+  `dodaios/agent_chat/thread_state.py`). A Claude Code terminal's waits come
+  from its transcript (`dodaios/agentic_ide/claude_waits.py`); a terminal of
+  another CLI shows Building until its turn ends.
+
+  Merged or closed work folds into **Finished** at the foot once it has rested
+  for a day. So does a failed turn. A card that works again comes back to the
   columns. In a column, the agent that asks comes first, then the ones at
-  work, then the newest. A click on a card opens its thread or brings its
-  terminal forward. A click on a pull request opens it. A thread at rest can
+  work, then the newest. Whether a card was looked at does not count, so a
+  click never moves a card. A click on a card opens its thread. A terminal
+  agent opens, live, in the same place (`PaneColumn.tsx`): it lies over the
+  open thread, which keeps its draft and its scroll position underneath. The
+  title bar's close button or a click on any thread leads back, and the agent
+  keeps running. The bar's grid button shows the agent in the grid. With the
+  grid on screen, a click on a terminal agent's card brings its pane forward
+  there. A click on a pull request opens it. A thread at rest can
   be archived from its card. The board starts with the 40 newest threads;
   "Show older" lists the rest. A switch picks the project in view or all
   projects. GitHub is not asked again about a resting thread whose pull
   requests are finished.
+
+### Cloud execution in the machine picker
+
+Coding-agent runners that ship a subscription-backed cloud execution mode can
+be targeted directly from the thread machine picker (`ThreadMachineChip.tsx`).
+When a cloud target is selected, `Session.computer_id` stores `"cloud"`
+(`CLOUD_TARGET`) or `"cloud:<env>"` (`CLOUD_PREFIX`), where `<env>` is an
+environment or project identifier validated against
+`^[A-Za-z0-9._:/@-]{1,160}$`.
+
+Capabilities are declared in one shared table in
+`dodaios/agent_chat/runner_cli/cloud.py` (`RUNNER_CLOUD` and
+`cloud_capability()`) and exposed via `GET /api/agent-chat/catalog`; routes and
+frontend views gate strictly on `cloud_capability()` rather than hardcoding
+runner names:
+
+| Runner | Mode | Environment / project ID | CLI execution (`cloud_runner.py` / `drive.py`) |
+|---|---|---|---|
+| `agy-cli` | `stream` | Optional (`--project <id>`) | `agy --remote-agent --output-format stream-json`, resumed via `--conversation` |
+| `claude-cli` | `session` | Optional | `claude -p --output-format json --cloud [session_id]` (`stream-json` is unsupported with `--cloud`); supports local apply/teleport and portal links |
+| `codex-cli` | `task` | Required (`--env <env_id>`) | Discovers environments via `codex cloud list --json --limit 20`, submits via `codex cloud exec --env <env_id>`, inspects/applies via `codex cloud status\|diff\|apply` |
+
+All other CLI runners and ACP runtimes report `cloud_capability() -> None` and
+omit cloud targets from the picker.
+
+For async cloud threads (`mode` `"session"` or `"task"`), `ThreadCloudBar.tsx`
+renders a compact action bar above the composer to open the session in the
+provider portal, refresh status, inspect a unified diff (where `supports_diff`
+is true), and apply the finished result locally or copy the CLI teleport
+command. The backing routes live in `dodaios/ui/web/agent_chat_routes/cloud.py`:
+
+- `GET /api/agent-chat/cloud/environments?provider=...&surface=...&account_id=...`
+- `GET /api/agent-chat/sessions/{session_id}/cloud/status`
+- `GET /api/agent-chat/sessions/{session_id}/cloud/diff`
+- `POST /api/agent-chat/sessions/{session_id}/cloud/apply`
 
 ## Questions, approvals and plans
 
 Every coding agent gets the same cards at the top of the composer
 (`dodaios/agent_chat/turn_prompts.py`):
 
-| Moment | Claude Code, GLM | Every other CLI (Codex, Antigravity, Grok Build, OpenCode, Kimi, Cursor, DeepSeek Harness) |
+| Moment | Claude Code, GLM | Every other CLI (Codex, Antigravity, Grok Build, OpenCode, Kimi, Cursor, DeepSeek Harness, Devin) |
 |---|---|---|
 | The agent has a question | Its own `AskUserQuestion` opens the question card mid-turn; the answers go back on the control protocol and it keeps working | It ends its reply with a `jarvis-ask` block (the protocol rides in front of every prompt); the card opens when the turn ends and the answers are the next message |
 | The plan is ready | `ExitPlanMode` opens a plan card with the plan itself; **Build it** switches the thread back to the access mode its permission pill names and the same turn starts building | A turn that finished in plan mode opens a plan card; **Build it** switches the thread back to the access mode its permission pill names and sends the go-ahead |
@@ -195,6 +340,36 @@ the button's words are what runs. "Always allow" on the plan card approves
 the plan only: the CLI's own suggestion to switch the session to another
 mode is not kept. No card switches a session to "Bypass permissions"; only
 the pill does.
+
+### Reviewing a plan
+
+**Open plan** on a plan card opens the plan in a large window
+(`PlanReviewDialog.tsx`). There the person reads the plan as a document, types
+into it to change it, and comments on a passage: select the text, then press
+**Comment**. A field at the bottom takes a note on the whole plan. The window
+can be closed and opened again; what the person did stays with the card until
+it is answered, and the card shows it ("Edited · 2 comments"). The draft is
+kept in the browser's storage (`planDraft.ts`), so it also survives a reload
+of the window and a restart of the app, and no automatic reload happens while
+the window is open.
+
+The backend says in its catalog that it takes a review (`plan_review`). A
+window newer than its backend (the app not yet restarted after an update)
+shows the plan read only and says that a restart is needed: an edit sent to
+the older backend would be dropped without a word.
+
+Both answers carry the review (`dodaios/agent_chat/plan_review.py`):
+
+| Answer | Claude Code, GLM | Every other CLI |
+|---|---|---|
+| **Build it** | The edited plan is the approved plan: it goes back as the input of `ExitPlanMode`, the CLI saves it to its plan file and builds it. Comments ride along as a closing "Notes from the person" section | The go-ahead message carries the edited plan and the comments |
+| **Keep planning** | The comments, and the person's version of the plan when they changed its text, are the reason the agent reads for the declined plan | The same text is sent as the next message; the thread stays in Plan Mode and the agent presents a revised plan |
+
+A plan the person did not touch is answered exactly as before. The plan's text
+stays Markdown: a block the person did not change keeps the exact text the
+agent wrote (the document editor's `DocMarkdown`). A comment keeps the words it
+is about, not a position, so it stays with its passage while the text around
+it changes.
 
 The question card is the question and nothing else: no header row. It shows
 the question, the agent's options as lettered rows (its recommendation first)

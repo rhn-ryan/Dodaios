@@ -266,6 +266,17 @@ def _not_the_main_instance(monkeypatch):  # noqa: ANN001
 
 
 @pytest.fixture(autouse=True)
+def _no_saved_cli_model_lists():
+    """A test's fake CLI answer is not the next test's saved model list.
+
+    ``dodaios.agent_chat.model_lists`` keeps each CLI's last answer in the data
+    dir, which the whole session shares. Removed before each test only: after
+    one, its patches (a ``Path.unlink`` that fails) can still be in place.
+    """
+    (_TEST_DATA_DIR / "agent_chat" / "cli_models.json").unlink(missing_ok=True)
+
+
+@pytest.fixture(autouse=True)
 def _society_runtime_isolated():
     """Put the process-wide society runtime back after every test.
 
@@ -328,6 +339,72 @@ def _authenticated_test_clients(request, monkeypatch):  # noqa: ANN001
         yield
     finally:
         revoke_token(token)
+
+
+@pytest.fixture(autouse=True)
+def _brief_pipeline_quiet():
+    """Hand-offs in tests go out as written unless a test turns the brief pipeline on.
+
+    The pipeline (``dodaios.briefs``) checks every brief for a coding agent, may
+    send it back once, reads the target folder and writes ``briefs.db``. A test of
+    something else that hands a one-line prompt to a fake agent wants none of
+    that. The pipeline's own tests switch it on with ``briefs_on``.
+    """
+    from dodaios.briefs import gate, settings
+    from dodaios.briefs import log as brief_log
+
+    settings._CURRENT = settings.BriefSettings(
+        check="off", auto_effort=False, standing_rules=False, record=False
+    )
+    yield
+    settings.reset()
+    gate.forget_pending()
+    brief_log.reset_log()
+
+
+@pytest.fixture(autouse=True)
+def _run_recorder_isolated():
+    """No test hands the process's run recorder, worktree maker or policy store to the next.
+
+    The chat service installs the run recorder on every build (there is no
+    switch), and with it a worktree maker and a policy store. A test that
+    builds the real service would otherwise leave a recorder of its own
+    temporary folder behind, and later tests would bind and judge their runs
+    against it.
+    """
+    yield
+    recorder_module = sys.modules.get("dodaios.orchestrator.verification.recorder")
+    if recorder_module is None:
+        return
+    current = recorder_module.recorder()
+    if current is not None:
+        stop = getattr(current, "stop", None)
+        if callable(stop):
+            stop()
+        recorder_module.set_recorder(None)
+    workdir_module = sys.modules.get("dodaios.orchestrator.verification.workdir")
+    if workdir_module is not None:
+        workdir_module.set_dirs(None)
+    bind_module = sys.modules.get("dodaios.rsi.bind")
+    if bind_module is not None:
+        bind_module.set_store(None)
+
+
+@pytest.fixture
+def briefs_on(tmp_path, monkeypatch):  # noqa: ANN001
+    """The brief pipeline as the app ships it, with its record in a temp data folder."""
+    from dodaios.briefs import gate, settings
+    from dodaios.briefs import log as brief_log
+    from dodaios.core import config as core_config
+
+    monkeypatch.setattr(core_config, "DATA_DIR", tmp_path / "data", raising=False)
+    # A test revises at once; a writer model needs seconds (see the gate).
+    monkeypatch.setattr(gate, "_REVISION_MIN_AGE_S", 0.0)
+    brief_log.reset_log()
+    gate.forget_pending()
+    settings.reset()
+    yield settings.current()
+    brief_log.reset_log()
 
 
 @pytest.fixture(autouse=True)

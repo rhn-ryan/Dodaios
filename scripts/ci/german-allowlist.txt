@@ -243,7 +243,6 @@ tests/unit/runs/test_tools_outcome.py
 tests/unit/speech/test_idle_keeps_session_during_cu.py
 tests/unit/brain/test_ack_brain/test_run_stream.py
 tests/unit/brain/test_cli_capability_routing.py
-dodaios/ui/web/frontend/src/components/runs/__tests__/toolTable.test.tsx
 
 # --- Voice-confirm + scheduled-tasks + runtime-es landing (2026-06-18..19):
 #     German fixtures are the content under test for the bilingual confirm flow,
@@ -278,6 +277,7 @@ tests/unit/safety/test_workspace_send_intent.py
 #     (Whole-file scope mirrors the existing core-file entries; a future pass can
 #     narrow to inline i18n-allow markers when the tree is not contested.) ---
 dodaios/brain/manager.py
+dodaios/brain/manager_parts/*
 dodaios/core/config.py
 
 # --- CU informational/read-goal classifier tests: the German voice utterances
@@ -299,6 +299,9 @@ tests/unit/harness/test_cu_read_informational_goal.py
 #     markers / English rewrites when the tree is not being edited in parallel.
 #     The test files are German voice fixtures (content under test). ---
 dodaios/speech/pipeline.py
+# pipeline_parts/* holds methods moved verbatim out of pipeline.py (same German logs
+# and comments, same rationale).
+dodaios/speech/pipeline_parts/*
 dodaios/speech/completion.py
 dodaios/speech/continuation_buffer.py
 dodaios/brain/provider_test.py
@@ -325,8 +328,7 @@ docs/superpowers/plans/2026-06-17-jarvisctl-control-cli.md
 docs/superpowers/plans/2026-06-17-run-inspector-debug-section.md
 docs/superpowers/plans/2026-06-18-voice-turn-split-and-cu-ack-leak.md
 dodaios/clis/capability_provider.py
-dodaios/missions/kontrollierer/deliverable.py
-dodaios/ui/web/frontend/src/components/sessions/TurnCard.test.tsx
+dodaios/missions/controller/deliverable.py
 tests/unit/clis/test_capability_provider.py
 tests/unit/sessions/test_recorder_posthangup_readback.py
 tests/unit/speech/test_subagent_readback.py
@@ -337,8 +339,6 @@ tests/unit/ui/test_tray.py
 #     kept as a reversible fallback ([computer_use].engine = "june13"). Its German
 #     comments/strings are faithful captured history, not new artifacts — exempt
 #     as a frozen reference, same spirit as the forensic deep-dive docs. ---
-dodaios/harness/screenshot_only_loop_june13.py
-dodaios/harness/screenshot_only_loop_stable.py
 
 # --- German drain (2026-07-01): product-surface files where an inline i18n-allow
 #     marker is impossible (multiline prompt strings / JSON / YAML front-matter /
@@ -439,7 +439,7 @@ tests/unit/brain/test_agentic_ide_clarify_fast_path.py
 #     scripts/ci/gen_commands_reference.py, so an inline i18n-allow is
 #     impossible: the next regeneration would drop it. Nobody hand-writes prose
 #     here, so this is not a "narrow it later" exemption — the SOURCE
-#     (dodaios/commands/registry.py) stays English-checked, which is where a real
+#     (dodaios/commands/registry.py + defs/) stays English-checked, which is where a real
 #     German leak would have to be fixed. ---
 docs/commands-reference.md
 
@@ -486,6 +486,11 @@ tests/unit/sessions/test_chat_titles.py
 
 # --- Lead routing golden set: simulated bilingual user requests are the data under test ---
 tests/fixtures/lead_routing/*
+# ... and the copy the benchmark ships of it (generated from those files, pinned by a test)
+dodaios/rsi/bench/seed/first_move.json
+
+# --- Brief quality golden set: dictated German requests are the data under test ---
+tests/fixtures/brief_quality/*
 
 # --- find_tools ranking (2026-11-11): German/English synonym and stop-word matching data, and the
 #     German requests the ranking is pinned against ---
@@ -497,3 +502,10 @@ tests/unit/brain/test_tool_search_ranking.py
 dodaios/life_admin/extractors.py
 dodaios/life_admin/prepare.py
 tests/unit/life_admin/*
+
+# --- Stargazer map gazetteer: place names and their local spellings (data, not prose) ---
+.github/stargazer-map/gazetteer.json
+
+# --- Model-text snapshots: verbatim copies of tool schemas whose examples are German on purpose ---
+tests/snapshots/model_texts/lead_tool_descriptions.txt
+tests/snapshots/model_texts/lead_tool_schemas.txt

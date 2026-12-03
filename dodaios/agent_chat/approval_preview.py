@@ -43,6 +43,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
+from dodaios.agent_chat.plan_review import is_plan_tool
 from dodaios.core.redact import redact_secrets
 from dodaios.trust.hard_limits import (
     action_of,
@@ -607,7 +608,9 @@ def _one_line(text: str, limit: int) -> str:
 
 def compact_line(preview: dict[str, Any], lang: str = "en") -> str:
     """The essentials of ``preview`` on one short line, for a phone channel."""
-    words = _LABELS.get(lang) or _LABELS["en"]
+    from dodaios.i18n.locales import phrase_locale
+
+    words = _LABELS.get(phrase_locale(lang)) or _LABELS["en"]
     fields = _fields(preview)
     klass = preview.get("class")
     parts: list[str] = []
@@ -675,6 +678,9 @@ def compact_line(preview: dict[str, Any], lang: str = "en") -> str:
 
 def editable_keys(name: str, args: dict[str, Any]) -> dict[str, str]:
     """``{field key: argument name}`` the person may edit on this call (server-side truth)."""
+    if is_plan_tool(name):
+        # A finished plan is the person's to change before it is built (plan_review.py).
+        return {"plan": "plan"} if isinstance(args.get("plan"), str) else {}
     preview = build_preview(name, args, recipients_known=lambda _r: True)
     if preview is None:
         return {}

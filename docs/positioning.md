@@ -1,7 +1,7 @@
 # Positioning: what Dodaios stands for
 
 Decided by the maintainer on 15 November 2026; the promise was last changed on
-19 November 2026. The README, the website and
+2 December 2026. The README, the website and
 every launch text follow this page. What a public text may and may not say is
 in [positioning-claims.md](positioning-claims.md).
 
@@ -17,11 +17,11 @@ three places, and none knows what happened in the others.
 
 ## The promise
 
-> **All your coding agents in one chat.**
+> **One desktop assistant for every model and coding agent you already use.**
 
-Use it word for word, and never alone: a short intro or the definition
-always follows. The README uses the short intro (two paragraphs, about 100
-words); longer texts such as a launch post can use the definition.
+Use it word for word, and never alone: what Dodaios is always follows. In the
+README a one-sentence definition and the demo video follow it immediately;
+longer texts such as a launch post can use the full definition below.
 
 > Dodaios is a locally installed, open-source Python program that runs as a
 > desktop app or as a headless server with a browser UI on Windows, macOS and
@@ -51,11 +51,10 @@ words); longer texts such as a launch post can use the definition.
 > computer.
 
 The maintainer wrote the definition himself and settled on it late in the
-evening of 16 November 2026. On 18 November 2026 he chose the one-liner above
-it: it names the role Dodaios takes. Like a chief of staff, it takes the
-request, writes the brief for each coding agent, keeps watch while they work
-and reports back, so the person decides and does not babysit. The text that
-follows shows how.
+evening of 16 November 2026. On 2 December 2026 he replaced the one-liner
+above it with a plain statement aimed at people who already pay for multiple
+models and coding agents, keeping self-improvement in the paragraph right
+below where it is paired with measurement on the person's own work.
 A few places in the definition were
 adjusted so that each sentence is true in the code on main: phone calls are a
 preview, the coding agents (not the assistant) reach servers over SSH, life
@@ -66,14 +65,14 @@ agents" is a figure of speech for what the app coordinates. Do not use it to
 say that Dodaios is an operating system, and do not name another product as
 the comparison.
 
-The README is built on it and kept short: the one-liner, a two-paragraph
-intro on the reader's problem and the plans it works with, one recording that
-shows the assistant at work, the install commands, and a few
-lines on plans and keys, data, approvals and what is not finished. Everything
-else is in `docs/`.
-
 Earlier promises:
 
+- From 25 November to 2 December 2026: "One self-improving AI agent that
+  manages them all." The maintainer replaced it with a clearer opening line
+  about using the models and coding agents the reader already pays for,
+  leaving self-improvement to the paragraph right below.
+- From 19 to 25 November 2026: "All your coding agents in one chat." The
+  maintainer replaced it in the README with the self-improving line.
 - On 19 November 2026: "Your chief of staff for coding agents."
   The maintainer replaced it the same day with the one-chat line and wrote
   a new first paragraph for the README to go with it.
@@ -115,6 +114,69 @@ maker's own app does not offer:
    and keys you already have.
 3. **One assistant, and you can talk to it.** It can look up what every agent
    did.
+
+## How the README is built
+
+Updated by the maintainer on 1 December 2026 to put the working product first
+while keeping every measured claim and honest limitation intact:
+
+1. **Product and demo above the fold**: Logo, the exact promise, a one-sentence
+   definition of what Dodaios is, badges, a compact language toggle, and the
+   42-second 60 fps demo video right at the top.
+2. **Quick install immediately after the demo**: One-line commands for macOS,
+   Linux and Windows, with desktop installers, `pipx` and headless server flags
+   in a collapsible block.
+3. **Three-second scan ("Why Dodaios")**: The reader's problem first, followed
+   by four concrete rows pairing each capability with measured proof (1,393 PRs
+   from one person directing coding agents, -40 % memory tokens with 20/24
+   learner proposals declined, 11 provider families on existing plans/keys, and
+   the broader desktop app).
+4. **Inside the app**: Real dark-mode screenshots of the Agentic IDE, provider
+   onboarding and plugin catalog, alongside the orchestration diagram and a
+   summary of voice, tools, documents (nodes) and mobile.
+5. **How it works, benchmarks and limitations**: The weekly shipping chart
+   (light and dark mode), the three components + immutable judge diagram, the
+   reproducible offline benchmark table and commands, expandable plots and
+   real-installation numbers, and plain limitations.
+6. **Plans and keys, good to know, docs, contributing and license**: Answering
+   the three reader questions (plans/keys, local data + OAuth token service,
+   Bypass permissions vs. asking modes) directly.
+
+Every sentence about what Dodaios does is in the present tense and names
+something the code on main does. Nobody installs an idea. A number names its
+measure and its count of tasks; a gain whose range includes zero is written
+with its range and called "no loss" or "not proven", never "better". The
+sources are the table "What exists today" in
+[self-improvement.md](self-improvement.md), together with
+[self-change.md](self-change.md), [self-build.md](self-build.md) and
+[coding-run-verification.md](coding-run-verification.md). How each figure is
+made is in [readme-figures.md](readme-figures.md).
+
+## Updating the README
+
+The README is a living document, and it changes only when the maintainer
+asks for an update, for example after new research or an architecture
+decision. A pull request for a feature does not touch it. The one exception
+is the contributors block, which its workflow rewrites.
+
+When an update is asked for:
+
+1. Read the sources named above and what has landed since the last update.
+   A part moves out of "Limitations and future work" only when the code on
+   main does it.
+2. Measure again: run the commands in [readme-figures.md](readme-figures.md),
+   write the new values into `assets/readme/results.json` and draw the plots
+   with `python scripts/readme_figures.py`. The abstract, the tables and the
+   plots must show the same numbers.
+3. Make a figure that explains again when a component changed, from its
+   prompt in [readme-figures.md](readme-figures.md). Never draw one by hand as
+   boxes. Read every label in the result against the prompt.
+4. Bring in the new concepts or decisions the maintainer names, as a part of
+   the method when the code does it, else as a limitation.
+5. Run `python scripts/ci/check_readme_absolute_urls.py`.
+
+The translations in `docs/i18n/` follow only when the maintainer asks for
+them.
 
 ## The five pillars
 

@@ -19,7 +19,7 @@ from .test_session import FakeProvider, _cfg
 
 def desktop_facade(brain: BrainManager) -> Any:
     """Exercise the actual nested desktop facade without starting native UI/audio."""
-    source = Path(__file__).resolve().parents[3] / "dodaios/ui/desktop_app.py"
+    source = Path(__file__).resolve().parents[3] / "dodaios/ui/desktop_boot.py"
     tree = ast.parse(source.read_text(encoding="utf-8-sig"))
     facade = next(
         node
@@ -135,6 +135,36 @@ def test_bound_chat_answers_every_call_without_an_explicit_seed() -> None:
     assert len(brain.take_voice_history_seed()) == 3
     brain.set_voice_history_source(None)
     assert brain.take_voice_history_seed() == ()
+
+
+def test_a_call_before_any_page_bound_a_chat_knows_the_conversation(monkeypatch) -> None:
+    """A wake-word call right after an app start began with an empty history."""
+    from dodaios.agent_chat import app_service
+
+    monkeypatch.setattr(
+        app_service, "current_voice_history", lambda: [("user", "We plan the Lisbon trip.")]
+    )
+    brain = BrainManager(config=JarvisConfig(), bus=EventBus(), tools={})
+    assert [m.content for m in brain.take_voice_history_seed()] == ["We plan the Lisbon trip."]
+    # A bound chat and an explicit seed still come first.
+    brain.set_voice_history_source(lambda: [("user", "bound")])
+    assert [m.content for m in brain.take_voice_history_seed()] == ["bound"]
+    brain.seed_history([])
+    assert brain.take_voice_history_seed() == ()
+
+
+def test_the_apps_conversation_is_empty_without_a_running_app(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from dodaios.agent_chat.app_service import current_voice_history
+    from dodaios.core import runtime_refs
+
+    monkeypatch.setattr(runtime_refs, "get_web_app", lambda: None)
+    assert current_voice_history() == []
+    service = SimpleNamespace(voice_chat_history=lambda: [("user", "hello")])
+    app = SimpleNamespace(state=SimpleNamespace(agent_chat=service))
+    monkeypatch.setattr(runtime_refs, "get_web_app", lambda: app)
+    assert current_voice_history() == [("user", "hello")]
 
 
 def test_failing_history_source_starts_the_call_fresh() -> None:

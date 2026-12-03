@@ -42,7 +42,7 @@ import importlib.util
 import logging
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -226,8 +226,8 @@ def accelerator_status(runtime: str, *, requested_device: str) -> AcceleratorSta
         detail=(
             f"Runs on the GPU ({requested}) — verified with a real test run."
             if verified
-            else f"Runs on the GPU ({requested}); the libraries are installed and "
-            "the first load will confirm it."
+            else f"The GPU ({requested}) is requested and its libraries are present. "
+            "The first decode will check whether it works."
         ),
     )
 
@@ -463,8 +463,8 @@ def whisper_status(model: str) -> LocalModelStatus:
         )
     elif cache_issue == _WHISPER_NOT_DOWNLOADED:
         detail = (
-            f"The engine is installed, but the {model} model still has to be "
-            "downloaded (about 3 GB, once)."
+            f"The engine is installed, but the {model} model still has to be downloaded"
+            + (" (about 3 GB, once)." if model == WHISPER_VOICE_MODEL else ".")
         )
     elif cache_issue is not None:
         detail = f"The engine is installed, but the {model} model is not ready: {cache_issue}."
@@ -563,6 +563,13 @@ class SherpaBundle:
     archive_url: str | None = None
     #: A HuggingFace repo whose ``required_files`` are fetched individually.
     hf_repo: str | None = None
+    #: SHA-256 of the archive behind ``archive_url``; the download is refused
+    #: when it differs. Empty means not pinned. Only an archive whose digest a
+    #: second source confirms is pinned (see ``_PIPER_ARCHIVE_SHA256``): the
+    #: upstream project replaces these release files in place now and then, so
+    #: a pin holds until the next upload and then stops that download until it
+    #: is renewed.
+    sha256: str = ""
     #: Voice bundles only: the language it speaks and the voice's gender, so the
     #: per-turn voice pick can stay consistent across a language switch (a voice
     #: that changes sex mid-conversation is BUG-086's shape).
@@ -642,6 +649,20 @@ _PARAKEET_ARCHIVE = (
 #: Where the sherpa-onnx project publishes its converted TTS voices.
 _PIPER_RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
 
+#: SHA-256 of the voice archives that are pinned. These two are the archives
+#: the voice engine's model store pins as well (``dodaios/voice_engine/models.py``;
+#: a test keeps the digests equal), and the upstream release reports the same
+#: digest for them (checked 2026-11-23). A voice missing here is downloaded
+#: unpinned.
+_PIPER_ARCHIVE_SHA256: dict[str, str] = {
+    "vits-piper-de_DE-thorsten-medium": (
+        "50487d9c95fdf2191f31d2588569381063ba1591dcd4c7d4bdd30f12b2191714"
+    ),
+    "vits-piper-en_US-ryan-medium": (
+        "c546af78b6395b4e7c4ce1ed899438b64426a362f5d4ec5fecd090ded9ad7505"
+    ),
+}
+
 
 def _piper_bundle(name: str, *, label: str, language: str, gender: str) -> SherpaBundle:
     """One Piper voice, named the way the upstream release names it.
@@ -658,6 +679,7 @@ def _piper_bundle(name: str, *, label: str, language: str, gender: str) -> Sherp
         archive_url=f"{_PIPER_RELEASE}{name}.tar.bz2",
         language=language,
         gender=gender,
+        sha256=_PIPER_ARCHIVE_SHA256.get(name, ""),
     )
 
 
@@ -805,7 +827,25 @@ LOCAL_PROVIDERS: tuple[LocalProvider, ...] = (
 )
 
 
-def get_local_provider(provider_id: str) -> LocalProvider | None:
+def whisper_card_model(cfg: Any, *, dictation: Any = None) -> str:
+    """Respect a pinned worker checkpoint, then the active STT checkpoint."""
+    stt = getattr(cfg, "stt", None)
+    if dictation is None:
+        dictation = getattr(cfg, "dictation", None)
+    if getattr(dictation, "local_engine", True) and "local_model" in getattr(
+        dictation, "model_fields_set", ()
+    ):
+        pinned = str(getattr(dictation, "local_model", "") or "").strip()
+        if pinned:
+            return pinned
+    if getattr(stt, "provider", None) == "faster-whisper":
+        return str(getattr(stt, "model", "") or "").strip() or WHISPER_VOICE_MODEL
+    return WHISPER_VOICE_MODEL
+
+
+def get_local_provider(
+    provider_id: str, *, model_override: str | None = None
+) -> LocalProvider | None:
     """The catalog entry for *provider_id*, or None when it is not a local one.
 
     Callers branch on the RESULT (does this provider need a local runtime?),
@@ -814,6 +854,15 @@ def get_local_provider(provider_id: str) -> LocalProvider | None:
     """
     for entry in LOCAL_PROVIDERS:
         if entry.provider_id == provider_id:
+            if (
+                entry.runtime == "faster-whisper"
+                and model_override
+                and model_override != entry.model_id
+            ):
+                return replace(
+                    entry, model_id=model_override, model_label=f"Whisper {model_override}",
+                    download_size="",
+                )
             return entry
     return None
 

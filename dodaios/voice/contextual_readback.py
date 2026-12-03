@@ -54,7 +54,7 @@ from dodaios.brain.output_filter import scrub_for_voice
 
 if TYPE_CHECKING:
     from dodaios.brain.ack_brain.circuit_breaker import CircuitBreaker
-    from dodaios.brain.ack_brain.config import AckBrainConfig
+    from dodaios.core.ack_brain_config import AckBrainConfig
     from dodaios.brain.ack_brain.providers.base import AbstractAckProvider
 
 log = logging.getLogger(__name__)
@@ -105,11 +105,6 @@ _DIGITS_RE = re.compile(r"\d+")
 # defense-in-depth check). Lowercased before comparison.
 _CONTENT_WORD_RE = re.compile(r"[^\W\d_]{4,}", re.UNICODE)
 
-_LANGUAGE_NAMES = {
-    "de": "German", "en": "English", "es": "Spanish", "pt": "European Portuguese",
-}
-
-
 def build_readback_persona(language: str, *, instruction: str, facts_block: str) -> str:
     """Build the flash-LLM system prompt for one context-aware readback.
 
@@ -119,7 +114,9 @@ def build_readback_persona(language: str, *, instruction: str, facts_block: str)
     situation supplied by the call site; ``facts_block`` is the rendered,
     deterministic ground truth the model may use and nothing else.
     """
-    language_name = _LANGUAGE_NAMES.get(language, "English")
+    from dodaios.i18n.locales import language_name as _locale_language_name  # noqa: PLC0415
+
+    language_name = _locale_language_name(language)
     return f"""You are the user's personal assistant, speaking one short \
 status sentence out loud.
 

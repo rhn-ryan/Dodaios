@@ -6,11 +6,15 @@ import type { AgentChatSession } from "@/lib/agentChatApi";
 import type { TimelineItem } from "@/components/agentchat/reduce";
 import { useEventStore } from "@/store/events";
 import { fill, translate, useT } from "@/i18n";
+import { useIdeChatStore } from "@/store/ideChat";
 import { useIdeProjectsStore } from "@/store/ideProjects";
+import { threadPanelWorkspace } from "@/store/panelWorkspace";
+import { isCloudTarget } from "@/lib/agentCloudApi";
 import { useIdeThreadsStore, type SplitThread, type ThreadSelection } from "@/store/ideThreads";
 import { useThreadTerminalsStore } from "@/store/threadTerminals";
 import { openSubagentOf, useThreadSubagentsStore, type SubagentRow } from "@/store/threadSubagents";
 import { ThreadBranchBar, type ThreadCheckout } from "./ThreadBranchBar";
+import { ThreadCloudBar } from "./ThreadCloudBar";
 import { ThreadComposer } from "./ThreadComposer";
 import { ThreadHeader } from "./ThreadHeader";
 import { ThreadMenuItem, ThreadPopover } from "./ThreadPopover";
@@ -23,6 +27,8 @@ import { projectIdFor, rememberedSeat, useThreadChat, useThreadChatStore } from 
 import { TeamThreadView } from "./team/TeamThreadView";
 
 const NO_ITEMS: TimelineItem[] = [];
+/** Fallback when an older catalog omits `subagent_discovery` on provider rows. */
+const DISCOVERY_FALLBACK_RUNNERS = new Set(["codex-cli", "agy-cli", "opencode-cli", "grok-cli"]);
 
 /**
  * The IDE's thread layout: one conversation with a coding agent at a time.
@@ -49,6 +55,8 @@ export function ThreadView({ onScreen, column }: {
     () => (column ? { projectId: column.projectId, sessionId: column.sessionId } : picked),
     [column?.projectId, column?.sessionId, picked],
   );
+  // A terminal agent in front of this thread: the side panel and the drawer are on its folder.
+  const covered = useIdeThreadsStore((state) => state.pane !== null);
   const projectOf = useIdeThreadsStore((state) => state.projectOf);
   const sidebarFocus = useIdeThreadsStore((state) => state.focusNonce);
   // A side column never takes the focus a sidebar click asks for.
@@ -103,7 +111,16 @@ export function ThreadView({ onScreen, column }: {
   }, [originatingProject]);
 
   // The terminal drawer and its caption toggle open shells in this folder.
-  useEffect(() => { if (!column) useThreadTerminalsStore.getState().setFolder(folder); }, [column, folder]);
+  useEffect(() => { if (!column && !covered) useThreadTerminalsStore.getState().setFolder(folder); }, [column, covered, folder]);
+  // The side panel (Folder, Changes, Search, Git, editor) shows this thread's
+  // folder, not whatever workspace the grid has in front.
+  const openWorkspaces = useIdeChatStore((state) => state.workspaces);
+  const projectName = project?.name ?? "";
+  useEffect(() => {
+    if (column || covered) return;
+    useIdeChatStore.getState().setThreadWorkspace(threadPanelWorkspace(folder, projectName, openWorkspaces));
+  }, [column, covered, folder, projectName, openWorkspaces]);
+  useEffect(() => (column ? undefined : () => useIdeChatStore.getState().setThreadWorkspace(null)), [column]);
 
   // Keep the store on what the sidebar picked. A draft's first message
   // creates its session: that is this project's thread now — unless the
@@ -195,7 +212,7 @@ export function ThreadView({ onScreen, column }: {
       return null;
     }
     startingIn.current = project.id;
-    if (checkout !== "worktree") return project.path;
+    if (checkout !== "worktree" || isCloudTarget(draft.computerId)) return project.path;
     try {
       const prepared = await prepareGit(project.path, { mode: "new_worktree", branch: "", base });
       if (prepared.message) pushToast("success", prepared.message);
@@ -204,7 +221,7 @@ export function ThreadView({ onScreen, column }: {
       startingIn.current = null;
       throw error;
     }
-  }, [project, checkout, base, pushToast]);
+  }, [project, checkout, base, draft.computerId, pushToast]);
 
   // A failed first send leaves the draft a draft.
   useEffect(() => {
@@ -212,11 +229,17 @@ export function ThreadView({ onScreen, column }: {
   }, [isDraft, activeSessionId, lastError]);
 
   const running = timeline.items.some((item) => item.type === "turn" && item.status === "running");
-  // Codex streams the main agent only; its sub-agents' steps come from its own files.
-  const codexThread = Boolean(session && catalog?.providers.find((row) => row.id === session.provider)?.runner === "codex-cli");
+  // CLIs whose sub-agent steps live in disk transcripts rather than the main stream
+  // (Codex, Antigravity, OpenCode, Grok Build) are polled via `/sessions/{id}/subagents`.
+  const discoversSubagents = Boolean(
+    session && (sessionRow?.subagent_discovery ?? DISCOVERY_FALLBACK_RUNNERS.has(sessionRunner)),
+  );
   useEffect(() => {
     const id = selection.sessionId;
-    if (!codexThread || !id || !onScreen) return;
+    if (!discoversSubagents || !id || !onScreen) {
+      setDiscovered((prev) => (prev && prev.sessionId !== id ? null : prev));
+      return;
+    }
     let stopped = false;
     const load = () => {
       fetchDiscoveredAgents(id)
@@ -230,7 +253,7 @@ export function ThreadView({ onScreen, column }: {
       stopped = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [codexThread, selection.sessionId, running, onScreen]);
+  }, [discoversSubagents, selection.sessionId, running, onScreen]);
   // The store still holds the thread left behind until it opens the picked one: never show that.
   const timelineItems = selection.sessionId && activeSessionId !== selection.sessionId ? NO_ITEMS : timeline.items;
   const items = useMemo(() => {
@@ -251,7 +274,7 @@ export function ThreadView({ onScreen, column }: {
     if (column) return;
     const rows: SubagentRow[] = agents.map((entry) => ({
       id: entry.id, parentId: entry.parentId, depth: entry.depth, title: entry.title,
-      agentType: entry.agentType, status: entry.status, waiting: entry.waiting,
+      agentType: entry.agentType, model: entry.model, status: entry.status, waiting: entry.waiting,
     }));
     useThreadSubagentsStore.getState().publish(selection.team ? null : selection.sessionId, rows);
   }, [agents, selection.sessionId, selection.team, column]);
@@ -302,10 +325,14 @@ export function ThreadView({ onScreen, column }: {
   const empty = isDraft && timeline.items.length === 0;
 
   // The CLI the thread runs, whose plan usage the bar shows. A thread placed on
-  // another computer spends that machine's login, which this one cannot read.
+  // another SSH computer spends that machine's login, which this one cannot read;
+  // a provider-cloud thread still uses this computer's subscription.
   const computerId = session?.computer_id ?? draft.computerId ?? "";
+  const isCloud = isCloudTarget(computerId);
+  const isRemoteComputer = Boolean(computerId) && !isCloud;
   const providerId = session?.provider ?? draft.provider;
-  const platform = computerId ? "" : catalog?.providers.find((row) => row.id === providerId)?.agent ?? "";
+  const activeProvider = catalog?.providers.find((row) => row.id === providerId) ?? null;
+  const platform = isRemoteComputer ? "" : activeProvider?.agent ?? "";
   // The context ring: a Claude Code thread on this computer, whose CLI names its window.
   const contextSessionId = session && !computerId && activeSessionId === session.session_id
     && catalog?.providers.find((row) => row.id === session.provider)?.runner === "claude-cli" ? session.session_id : "";
@@ -313,7 +340,7 @@ export function ThreadView({ onScreen, column }: {
   // The bar tucks under the composer card, so it must come right after it.
   const strip = <ThreadBranchBar folder={folder} project={project} projects={visible}
     onProject={(id) => useIdeThreadsStore.getState().newThread(id)} onConnect={connectProject}
-    computerId={computerId} platform={platform} contextSessionId={contextSessionId} context={timeline.context}
+    computerId={computerId} provider={activeProvider} platform={platform} contextSessionId={contextSessionId} context={timeline.context}
     onComputer={(computerId) => void chatStore.getState().setDraft({ computerId })}
     draft={isDraft} checkout={checkout} onCheckout={setCheckout} base={base} onBase={setBase} locked={running} />;
 
@@ -352,7 +379,11 @@ export function ThreadView({ onScreen, column }: {
             sub-agent dock) has a solid ground, and no line shows through it. */}
         <div ref={composerBox} className="selection-text-only pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-background from-[length:calc(100%-1.5rem)] to-transparent px-5 pb-4 pt-6">
           <div className="selection-text-only pointer-events-auto">
+            {session && isCloud && activeProvider?.cloud && (
+              <ThreadCloudBar session={session} cloud={activeProvider.cloud} />
+            )}
             <ThreadComposer threadKey={threadKey} prepareDraft={prepareDraft} onSessionCreated={rememberCreated} autoFocusNonce={focusNonce} strip={strip} onScreen={onScreen}
+              subagentModel={agent?.model ?? ""}
               tray={<SubagentDock entries={agents} openId={agent ? agent.id : null} onOpen={setOpenAgent} />} />
           </div>
         </div>

@@ -21,7 +21,7 @@ import pytest
 from dodaios.core import branding
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SPEC_PATH = REPO_ROOT / "dodaios.spec"
+SPEC_PATH = REPO_ROOT / "packaging" / "dodaios.spec"
 
 
 def _exec_spec(
@@ -70,11 +70,12 @@ def _exec_spec(
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(sys, "platform", platform)
 
-    namespace: dict[str, object] = {"SPECPATH": str(root), "__file__": str(root / "dodaios.spec")}
+    spec_file = root / "packaging" / "dodaios.spec"
+    namespace: dict[str, object] = {"SPECPATH": str(spec_file.parent), "__file__": str(spec_file)}
     for builtin in ("Analysis", "PYZ", "EXE", "COLLECT", "BUNDLE"):
         namespace[builtin] = recorder(builtin)
-    source = (root / "dodaios.spec").read_text(encoding="utf-8")
-    exec(compile(source, str(root / "dodaios.spec"), "exec"), namespace)  # noqa: S102
+    source = (root / "packaging" / "dodaios.spec").read_text(encoding="utf-8")
+    exec(compile(source, str(root / "packaging" / "dodaios.spec"), "exec"), namespace)  # noqa: S102
     return calls
 
 
@@ -88,7 +89,8 @@ def spec_root(tmp_path: Path) -> Path:
         REPO_ROOT / "dodaios" / "core" / "macos_privacy_strings.py",
         root / "dodaios" / "core" / "macos_privacy_strings.py",
     )
-    shutil.copy2(SPEC_PATH, root / "dodaios.spec")
+    (root / "packaging").mkdir()
+    shutil.copy2(SPEC_PATH, root / "packaging" / "dodaios.spec")
     # The notice collector walks every installed distribution, which has
     # nothing to do with the executables under test: a stand-in with the same
     # entry point keeps this file about the build targets (and fast).
@@ -144,3 +146,52 @@ def test_the_macos_bundle_still_launches_the_windowed_executable(
     # The last collected executable is a console one; the bundle must say it
     # is a windowed app all the same.
     assert bundle["info_plist"]["LSBackgroundOnly"] is False
+
+
+def test_frozen_cache_probe_can_read_the_whisper_alias_table(monkeypatch, spec_root):
+    calls = _exec_spec(monkeypatch, spec_root, "win32")
+    analysis = next(kwargs for name, _args, kwargs in calls if name == "Analysis")
+    assert analysis["module_collection_mode"]["faster_whisper.utils"] == "pyz+py"
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+def test_the_paths_the_analysis_names_are_absolute_and_exist(
+    monkeypatch: pytest.MonkeyPatch, spec_root: Path, platform: str
+) -> None:
+    """The spec moved to packaging/ and its entry script did not follow (#2034).
+
+    PyInstaller resolves a relative script or data file against the folder of
+    the spec, but a relative hook or import path against the working directory.
+    Absolute paths read the same in both, so the spec uses nothing else. The
+    installers are built once a day, not on a pull request; this is the check a
+    pull request gets.
+
+    It covers what the spec names one by one. The folders it sweeps for files
+    (assets, profiles, conductor) are empty in the minimal checkout.
+    """
+    calls = _exec_spec(monkeypatch, spec_root, platform)
+    args, kwargs = next((a, k) for name, a, k in calls if name == "Analysis")
+    scripts = args[0]
+    assert isinstance(scripts, list)
+
+    sources = [
+        Path(str(source))
+        for source in (
+            *scripts,
+            *kwargs["pathex"],
+            *kwargs["hookspath"],
+            *kwargs["runtime_hooks"],
+            *(source for source, _target in kwargs["datas"]),
+        )
+    ]
+    assert [source.as_posix() for source in sources if not source.is_absolute()] == []
+
+    named = [source.relative_to(spec_root) for source in sources]
+    assert named[: len(scripts)] == [Path("dodaios/__main__.py")]
+
+    # The build scripts seed jarvis.toml from this example right before the freeze.
+    seeded = {Path("jarvis.toml"): Path("docs/examples/dodaios.toml.example")}
+    missing = [
+        path.as_posix() for path in named if not (REPO_ROOT / seeded.get(path, path)).exists()
+    ]
+    assert missing == []

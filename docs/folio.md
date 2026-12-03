@@ -1,0 +1,325 @@
+# Folio
+
+Folio is where Dodaios looks after the person's coding projects on its own. It
+reads the projects the person actively works on, proposes work, starts a
+coding agent in the project, looks after that agent until the work is done,
+checks the result and ends with a pull request or a merge. The person decides
+per project how far it goes.
+
+Code: `dodaios/folio/`. Routes: `dodaios/ui/web/folio_routes.py`
+(`/api/folio`). The page is the sidebar section `folio`.
+
+```
+ read the project ──> propose ──> (seal) ──> worktree ──> coding agent ──> judge ──> critic ──> review ──> merged / closed
+ (git, GitHub)        (scouts,    mode 1     (branch)     (looked after)   (checks)  (1 call)   (PR or     (learned)
+                       1 call)                                 │                                local)
+                                                               └──> declined: changed nothing and said why (learned)
+```
+
+Folio also learns from its own work, by counting: it keeps a record of how
+its runs ended, rests a source of proposals that keeps being turned down,
+sets itself goals that can be measured, and starts next the kind of work it
+knows least about. See "What Folio learns from its own work" below.
+
+## Nothing runs before the first visit
+
+Until the person opened the Folio page once and confirmed which projects it
+looks after, Folio makes no git call, no GitHub read and no model call. Opening
+the page reads the IDE's project library and shows every project with a switch.
+
+## Which projects
+
+By default Folio looks after a project only when the person uses it
+(`activity.py`). The reading is counting over the last 14 days: the person's
+own commits, the coding threads that ran there (also in a worktree of the
+repository; threads Folio started itself do not count), and whether they
+opened it in the last week. A project counts as active when its score reaches 6 and a
+quarter of the busiest project's score, so a library of twenty connected
+folders and one real project yields one. Worktrees count for the repository
+they belong to.
+
+The person's switch per project always wins: `auto` (Dodaios decides), `on` or
+`off`. A folder that is not a git repository is listed with the reason and
+cannot run.
+
+## The three modes
+
+Set per project. Every project starts in mode 1.
+
+| Mode | What starts a run | Where a run ends |
+| --- | --- | --- |
+| 1 | the person seals a proposal | a pull request held as a draft, or a local branch, for review |
+| 2 | Folio, by itself | the same: nothing is merged unseen |
+| 3 | Folio, by itself | merged on the default branch once the checks pass |
+
+In modes 2 and 3 a proposal still waits for the person's seal when it is above
+the project's level (below), estimated as large, typed in by the person (so
+they see the objection first), taken from team talk, from a source that is
+rested (below), or when the project has no test command yet and
+the proposal is not the one that sets one up. Folio starts at most four runs a
+day per project by itself, and one run at a time. Which of the free proposals
+starts is described under "Which run starts next".
+
+### Nothing merges unseen (modes 1 and 2)
+
+A draft pull request cannot be merged by anyone or anything on GitHub,
+including a repository's auto-merge rule and its merge queue. So Folio opens
+its pull request as a draft, and on every pass converts it back to a draft
+and switches auto-merge off if something changed that. This also holds for a
+pull request the coding agent opened by itself because the repository's own
+instructions told it to land its work: Folio finds it by its branch, also while
+the agent is still working, adopts it and holds it. The person's approval on
+the page releases it: marked ready, merged when its checks pass.
+
+### Mode 3 never bypasses a rule
+
+A merge is asked for only when the checks on the pull request passed (or the
+repository has none and fifteen minutes showed that). When a branch protection
+rule refuses it (a required review, for example), the refusal is written on
+the page and the pull request waits. Folio never uses an administrator bypass.
+
+### Projects that are not on GitHub
+
+A project without a GitHub remote, or one the person's account cannot push to,
+gets the same review without a host: the change stays on a local branch
+`dodaios/<topic>-<id>` in its own worktree, the page shows the file list and
+the unified diff (`GET /api/folio/runs/{id}/diff`), and an approval merges the
+branch into the default branch with a merge commit. The checkout that holds
+the default branch must have no uncommitted changes; otherwise the merge is
+refused with that reason and nothing is touched.
+
+## Where proposals come from
+
+- **Scouts** (`scouts.py`), plain Python: open issues that pass the code
+  loop's triage (the person wrote them or labelled them for agents, clear
+  scope, nobody works on them); source files the person changed in the last 30
+  days that no test names; the file with the most open `TODO` / `FIXME` notes;
+  and for a project without a test command, the proposal to set one up. A note
+  is a marker word in a comment: after `#`, `//`, `/*`, `--`, `<!--`, or `*`
+  at the start of a line. The same word inside a string or a search pattern is
+  not a note, and neither is one a comment only quotes in backticks. Python
+  files are counted with Python's own tokenizer, so a docstring never counts.
+- **Ideas** (`explore.py`): once a day per project one model call reads the
+  project's brief, what the person asked coding agents there lately, what
+  earlier runs taught and what is already proposed, and proposes up to three
+  pieces of work the scouts cannot see. A trial carries a hypothesis and what
+  is measured; every idea carries the strongest objection against itself.
+- **Team talk** (`signals.py`): when the Slack plugin is connected, the idea
+  step also reads the newest messages that name the project (one search call a
+  day per project, with the person's own permissions). They are other people's
+  words: an idea the model says came from them has the source `signal` and
+  always waits for the person's seal, in every mode. The messages are not
+  stored.
+- **The person**: an idea typed into the page. The same model call writes the
+  objection before the person seals it.
+
+A finding is proposed once (`dedupe`); at most eight proposals wait per
+project. Text from outside (an issue's body) is data: it reaches the coding
+agent in a fenced block, and a stranger's issue alone never starts anything.
+A prompt states the goal and how success is recognised, not the steps.
+
+## Looking after the coding agent
+
+A run is an ordinary coding thread in the Agentic IDE, in a worktree of its
+own, so the person can read every step. Nobody is there to answer it, so the
+supervisor (`supervisor.py`) does:
+
+- a question card is answered: decide yourself, take the option you
+  recommend, carry on;
+- a plan card is accepted: build all of it;
+- a turn that ended is assessed. Open steps on the agent's own to-do list
+  settle it without a model; otherwise one small model call reads the closing
+  message. "Shall I continue?", a list of next steps or a part that is left
+  mean it is not finished, and the agent gets a follow-up order that names
+  what is open;
+- work that looks finished goes to the judge and once to the critic; what
+  they object to is the next order.
+
+Limits fixed in code: at most 8 follow-up orders and 12 answered questions per
+run, 60 minutes per turn, and an end when two orders in a row changed nothing
+in the worktree. A standstill in which every turn ended in an error of the
+coding CLI itself (a process that died, a dropped connection) also ends the run
+as held: the agent never got to work, so it counts neither against the level
+nor as a lesson. A usage limit ends the run as held: the proposal is offered
+again after half an hour. How the agent works (its tools, its own sub-agents)
+is its harness' business.
+
+### Declined: the agent changed nothing and said why
+
+A proposal can be wrong. The coding agent is told to change nothing when the
+task cannot or should not be done, and to say why. When the supervisor takes
+such a turn as finished and the worktree holds no change, the run ends as
+`declined` (the proposal too). That is a result of its own, not a failure:
+
+- the agent's closing explanation is the run's note, a journal line and a
+  lesson;
+- the worktree and the branch are removed, as for a failed run;
+- it does not count for the project's level, in either direction;
+- it counts against the source of the proposal (the record, below).
+
+The page shows it in the chronicle as "declined by the agent", with the
+explanation, and does not strike it through. A pull request the agent opened
+from a branch of its own is still adopted, as before; a follow-up order on a
+change that is already in review and changes nothing more leaves that review
+as it was.
+
+## Judge and critic
+
+The judge (`checks.py`) is Python and the agent cannot talk past it: nothing
+protected was touched (CI config, deployment, secrets, instruction files); the
+stored checks of the area pass; the repository's own test command, read before
+the run, passes; the commands the agent names as `CHECK:` lines pass when run
+again. Where CI runs the test suite on the pull request and one of those
+scoped checks covered the change, the full suite is not run on the person's
+computer as well: CI runs it, and mode 3 merges only when CI is green. A suite
+that does not finish in twenty minutes is remembered as too slow for a local
+run and left to CI from then on.
+
+The critic (`critic.py`) is one model call that sees the goal and the diff,
+not the agent's account of it, and looks for real defects: a goal not met, a
+test that cannot fail, wrong logic, an experiment whose numbers do not support
+its conclusion. An objection goes back to the agent once. Without a model free
+for it the change is marked "not reviewed", on the page and in the pull
+request.
+
+A failing check on the pull request goes back to the agent too, at most twice.
+
+## What Folio keeps (`folio.db`)
+
+One SQLite file in the data directory; no embeddings, no vector index.
+
+| Table | Holds |
+| --- | --- |
+| `projects` | the person's choice, the mode, the activity reading |
+| `proposals` | the proposed work with its prompt, hypothesis, measure and objection |
+| `runs` | branch, thread, checks, critic verdict, pull request |
+| `journal` | one dated line per step of a run |
+| `checks` | reusable checks |
+| `lessons` | what failed, declined, closed, rejected and corrected runs taught, and what a missed goal says |
+| `rests` | a source Folio starts nothing from for a while: since when, until when, the counts behind it |
+| `goals` | the goals Folio set itself, open and settled, with baseline and result |
+
+**Reusable checks.** A `CHECK:` command that passed is stored as a candidate
+with the folder its change lived in. When that change is merged, the check
+becomes active: every later change in that folder is judged with it first. A
+stored command runs without a shell, only when it starts with a known test or
+lint runner and holds no shell syntax. A check that keeps failing is archived.
+
+**Lessons** are found by words (SQLite FTS5 where the build has it) and put in
+front of the next agent that works on something similar in that project.
+
+## The level
+
+A project's level, 1 to 4, is counted from its record (`capability.py`), not
+claimed: 1 an isolated fix, test or clean-up; 2 a small feature; 3 a prototype
+or a change across modules; 4 an architecture change. A project rises past a
+level once 3 of its last 5 settled runs at that level were merged as built and
+at most 1 of them failed or was closed. A run the person changed before
+merging is not "as built". A declined run is not counted at all. The page
+shows the counts, never a bare percentage.
+
+## What Folio learns from its own work
+
+All of it is counting over settled runs and decided proposals in `folio.db`.
+No model is asked, and nothing is estimated. A run that was stopped or held
+is not an end (its proposal is offered again) and is never counted.
+
+### The record (`record.py`)
+
+A **cell** is one kind of work in one project: the source, the kind and the
+level of a proposal. Per cell the record counts the runs that came to an end:
+merged unchanged ("clean"), merged after the person changed it, closed or
+rejected, failed, declined, and the median number of follow-up orders.
+
+**Learning progress** of a cell compares how many of its last 4 settled runs
+were merged unchanged with the 4 before. With fewer than 8 settled runs the
+answer is "too few runs to say", with the number of runs. Every number on the
+page is "x of n".
+
+A cell is **mastered** once 4 of its last 5 settled runs were merged
+unchanged (and it has 5).
+
+Per **source** of proposals (issue, scout, idea, team talk, the person) the
+record counts what was started, declined by the agent, discarded by the
+person and merged. `GET /api/folio` carries all of it as `record`, per
+project that is switched on.
+
+### A source rests
+
+A source whose last 3 decided proposals were all declined or discarded is
+**rested**: for 14 days Folio starts none of its proposals by itself. They
+still show, with that sentence, and the person can seal them. "Decided" means
+the proposal reached an end: merged, closed, rejected, failed, declined or
+discarded. A merge of one of the source's proposals ends the rest at once;
+otherwise it runs out after the 14 days, and the same three proposals never
+begin a second one. The page says since when, until when and why, with the
+counts. The person's own ideas are never rested.
+
+### Goals Folio sets itself (`goals.py`)
+
+Folio writes its own goals from the record, by fixed rules, at most 2 open
+per project:
+
+| Goal | Opened when | What it asks |
+| --- | --- | --- |
+| Reach level N+1 | the project is below level 4 and has no such goal open | 3 of the next 5 level-N runs merged unchanged |
+| Propose better work | 2 of a source's last 4 decided proposals were declined or discarded | at most 1 of the next 4 proposals of that source declined or discarded |
+| Need fewer follow-up orders | the median over the last 5 settled runs is above 2 | a median of at most 1 over the next 5 runs |
+
+A goal holds its metric, its target, the numbers it started from and a
+window counted in runs or proposals. Only what ends after the goal was opened
+counts. When the window is full the goal is settled as `met` or `missed`,
+with the numbers, and stays in the history. A goal's target is never changed
+after it was opened; the store has no call that could. A missed goal leaves a
+lesson. When more goals are asked for than two, the level goal comes first,
+then the sources, then the follow-up orders.
+
+A goal changes nothing by itself. It is a measurement Folio commits to before
+the runs happen.
+
+### Which run starts next (`choice.py`)
+
+What the person sealed always starts first. Among the proposals Folio may
+start by itself, it prefers the kind of work it knows least about:
+
+1. nothing from a rested source;
+2. a mastered cell is skipped while any other choice exists;
+3. the cell with the fewest settled runs first;
+4. among equals, the cell whose outcome is the least certain: the share of
+   clean merges nearest to one half;
+5. then the order it always had: the project, the source, the oldest first.
+
+The first line of every run's journal says why it was started ("Chosen
+because no run of this kind of work has finished here yet.").
+
+## Who may do what
+
+The choice of projects, the mode, a seal, an approval and switching the loop
+back on need the person at the app's window. An agent with the control key can
+read the page, add an idea, ask for changes and pause the loop; it cannot
+approve its own work.
+
+## Not built yet
+
+- Work across several repositories in one run (level 4 work is proposed, and
+  always waits for the person).
+- A second critic on another model than the one that wrote the change.
+- Folio does not change its own rules. The thresholds above (3 in a row, 14
+  days, 4 of 5, the goal targets) are fixed in code; a missed goal leaves a
+  lesson and nothing else.
+- A goal does not steer anything by itself. What acts on the record is the
+  choice of the next run, the rest of a source, and the lessons a later
+  coding agent and the idea step read. The scouts are plain Python and do not
+  read lessons: a scout that proposes badly is rested, not improved.
+- No proof of improvement beyond the counts shown. "Getting better" compares
+  4 runs with the 4 before, in one cell; that is too few to rule out chance,
+  and nothing is controlled for (harder proposals, another coding agent, a
+  changed project).
+- The choice of the next run is a fixed order, not a measured learning
+  progress: it prefers what has few runs and an uncertain outcome. It does not
+  yet prefer the cell where the record is improving fastest.
+
+## Tests
+
+`tests/unit/folio/`: a scripted coding agent and a fake GitHub on real git
+repositories. No model is asked and nothing reaches the network.

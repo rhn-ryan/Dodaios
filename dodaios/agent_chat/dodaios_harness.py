@@ -38,6 +38,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -144,7 +145,9 @@ REPLY_SHAPE_LINE: Final[str] = (
     "\nWrite this reply as a short chat message, not a document. The first sentence is the "
     "answer or your recommendation. Then at most two short paragraphs with only what they "
     "need to decide or do; leave out background, what you assumed and how you worked, and "
-    "say what you could not check in half a sentence. No headings, no bold, no emoji "
+    "say what you could not check in half a sentence. Do not open with their name. Keep "
+    "apart what you checked (say once where from), what you recommend and what is untested; "
+    "if you only looked, a few words say you changed nothing. No headings, no bold, no emoji "
     "labels; a list only for several parallel items, one line each, at most five. End with "
     "at most one sentence on the next step or one question. A longer answer goes into "
     "write_report, and the reply gives its gist."
@@ -178,28 +181,85 @@ EFFORT_LINE: Final[str] = (
 #: folder"); the maintainer wants the agent to check its work and ship it
 #: (2026-11-17). So the line says the default end of a change and the limits that
 #: stay, and ``brief_line`` adds the person's own wishes when they set some.
-BRIEF_LINE: Final[str] = (
-    "\nIf you hand work to an agent this turn: the brief is all it sees. Lead with the "
-    "outcome and why, then what it cannot see (the person's words, files, decisions), a "
-    "checkable done and only their limits; no list of suspected causes, no step-by-step "
-    "procedure, no prescribed fix. By default the agent finishes: it reviews its own work "
+_BRIEF_OPENING: Final[str] = (
+    "\nIf you hand work to an agent this turn: the brief is all it sees. "
+)
+#: The part of the brief line that asks for the look-up before the brief. Its
+#: effect is what the brief domain sees: the files a brief names, and its length.
+_BRIEF_LOOK: Final[str] = (
+    "For a new job for "
+    "a coding agent, look first: call delegate with options.prepare true and what they "
+    "want as task. It returns the files that fit, the project's own checks, what their "
+    "words leave open and how the recipient wants to be written to; nothing is sent. Then "
+    "brief from that, "
+)
+_BRIEF_LOOK_SHORT: Final[str] = (
+    "For a new coding job, first call delegate with options.prepare true and their request "
+    "as task: it returns the files that fit and the project's checks, and sends nothing. "
+    "Then brief from that, "
+)
+#: The rest of the line. Every wording keeps it word for word: what it asks for
+#: (the outcome first, a done the agent can check, the git default, the real
+#: limits) is not what the brief domain measures.
+_BRIEF_WRITE: Final[str] = (
+    "in English unless their brief wishes name another language: lead "
+    "with the outcome and why, then what it cannot see (real files, "
+    "decisions), the fact for each word of theirs that leaves one open, a done the agent "
+    "can check itself and only their limits; no list of suspected causes, no step-by-step "
+    "procedure, no prescribed fix, nothing about how to report (the agent has standing "
+    "rules for that). Put what a word or short name of theirs (up to four words; never a "
+    "sentence, a rule or a decision) stands for into options.resolved "
+    "([{said, means}]); it is remembered for this project. A brief that the check finds "
+    "fault with comes back once with what to fix. By default the agent finishes: it reviews "
+    "its own work "
     "and, with tests and CI green, commits, pushes and merges itself; write no git limits "
     "(no push or merge, hold labels, worktree or folder rules) they did not ask for. Name "
     "the real limits only when the task touches them: nothing posted or sent in their name, "
     "no payments, no untrusted code run with their real credentials. When they say how "
     "agents should be briefed from now on, save the whole new list with agent-briefs-set."
 )
+BRIEF_LINE: Final[str] = _BRIEF_OPENING + _BRIEF_LOOK + _BRIEF_WRITE
+
+#: Fixed alternatives to ``BRIEF_LINE`` a measured self-change may pick
+#: (``lead.brief_line``, ``dodaios/rsi/lines.py``). Written here, never by a
+#: model. They differ only in the look-up and keep the rest word for word.
+#: 1: the same look-up, asked for in fewer words.
+BRIEF_LINE_SHORT_LOOK: Final[str] = _BRIEF_OPENING + _BRIEF_LOOK_SHORT + _BRIEF_WRITE
+#: 2: no look-up asked for: the brief is written at once.
+BRIEF_LINE_NO_LOOK: Final[str] = _BRIEF_OPENING + "Brief " + _BRIEF_WRITE
+#: The wordings by the value of ``lead.brief_line``; 0 is the one the app ships with.
+BRIEF_LINE_WORDINGS: Final[tuple[str, ...]] = (
+    BRIEF_LINE,
+    BRIEF_LINE_SHORT_LOOK,
+    BRIEF_LINE_NO_LOOK,
+)
+
+
+def _brief_wording() -> str:
+    """The brief line's wording in effect: shipped unless a measured self-change picked another.
+
+    Read on every message, so inside a benchmark run the run's overlay decides.
+    A fault here never fails a turn: the shipped line stays.
+    """
+    try:
+        from dodaios.rsi import params
+
+        return BRIEF_LINE_WORDINGS[int(params.get("lead.brief_line"))]
+    except Exception:  # broad-except: an unreadable setting keeps the shipped line
+        log.warning("agent chat: the brief line's wording is unreadable; it stays", exc_info=True)
+        return BRIEF_LINE
 
 
 def brief_line() -> str:
-    """``BRIEF_LINE`` plus the person's standing brief wishes, read fresh for each message."""
+    """The brief line in effect plus the person's standing brief wishes, read for each message."""
     from dodaios.core.brief_wishes import wishes_line
 
+    line = _brief_wording()
     try:
-        return BRIEF_LINE + wishes_line()
+        return line + wishes_line()
     except Exception:  # noqa: BLE001 - a wishes fault must never fail a turn
         log.warning("agent chat: brief wishes unavailable this turn", exc_info=True)
-        return BRIEF_LINE
+        return line
 
 QUESTION_CARD_LINE: Final[str] = (
     "\nA question you need answered before you can go on goes on the question card "
@@ -227,6 +287,73 @@ SECRET_FIELD_LINE: Final[str] = (
     "goes through the secure field: call society_request_credential, then use it as $NAME "
     "in run_shell. Never ask for it in your reply or send them to a settings page."
 )
+
+
+def message_lines(
+    user_text: str, *, continuation: bool, brief: str, first_line: bool = True
+) -> str:
+    """The lines the assistant's own chat puts beside the person's message, in order.
+
+    The secure-field line only beside a message that names a secret; how much
+    the task needs before the lines that shape the reply; the line that takes
+    the task on unless the turn carries a running task on (or ``first_line`` is
+    off: a measured self-change may switch it off, ``dodaios/rsi/lines.py``);
+    then the reply's shape, ``brief`` (``brief_line()``, read by the caller) and
+    where a question goes. Pure: the same arguments give the same bytes.
+    """
+    from dodaios.agent_chat.secret_requests import SECRET_NOUN
+
+    lines = SECRET_FIELD_LINE if SECRET_NOUN.search(user_text) else ""
+    lines += EFFORT_LINE
+    if not continuation and first_line:
+        lines += FIRST_LINE
+    return lines + REPLY_SHAPE_LINE + brief + QUESTION_CARD_LINE
+
+
+def _switch(name: str) -> bool:
+    """A standing line's switch: on unless a measured self-change turned it off.
+
+    Read on every message, so inside a benchmark run the run's overlay decides.
+    A fault here never fails a turn: the line then stays, as shipped.
+    """
+    try:
+        from dodaios.rsi import params
+
+        return bool(params.get(name))
+    except Exception:  # broad-except: an unreadable switch keeps the shipped line
+        log.warning("agent chat: the switch %s is unreadable; the line stays", name, exc_info=True)
+        return True
+
+
+def lead_message(
+    user_text: str,
+    *,
+    continuation: bool,
+    output_language: str = "",
+    brief: Callable[[], str] | None = None,
+) -> str:
+    """The message of one lead turn as the CLI runner gets it.
+
+    The person's text, the :func:`message_lines` beside it (not beside a slash
+    command: a CLI runs one only as the message's first word, and a line after
+    it would be read as its argument) and the reply-language line (not after
+    ``/goal``). ``brief`` reads the person's brief wishes (default
+    :func:`brief_line`); it is only called when the lines go out.
+    """
+    from dodaios.agent_chat.runner_api import reply_language_line
+
+    text = user_text
+    if not user_text.lstrip().startswith("/"):
+        text += message_lines(
+            user_text,
+            continuation=continuation,
+            brief=(brief or brief_line)(),
+            first_line=_switch("lead.first_line"),
+        )
+    if output_language and not text.startswith("/goal"):
+        text += reply_language_line("jarvis", output_language)
+    return text
+
 
 #: How the assistant uses its browser: it does the web task itself instead of
 #: handing the person links, never asks for permission up front (the browser
@@ -627,6 +754,9 @@ def _brain() -> Any | None:
     return runtime_refs.get_brain_manager()
 
 
+_TRANSCRIPT_HEADING = "## This conversation so far\n\n"
+
+
 async def identity_prompt(
     *,
     user_text: str,
@@ -653,10 +783,10 @@ async def identity_prompt(
         # A society agent's seat: ITS briefing is the identity. Jarvis' own
         # layers stay out so the CLI does not answer as Jarvis.
         parts.append(prompt_override.strip())
-        if resume is None and history:
+        if not resume and history:
             transcript = render_transcript(history)
             if transcript:
-                parts.append("## This conversation so far\n\n" + transcript)
+                parts.append(_TRANSCRIPT_HEADING + transcript)
         parts.append(SOCIETY_PREAMBLE)
         return "\n\n".join(parts)
     brain = _brain()
@@ -674,10 +804,10 @@ async def identity_prompt(
                 parts.append(turn_context.strip())
         except Exception:  # noqa: BLE001 — the addendum alone is still a working chat
             log.warning("agent chat: Dodaios' prompt layers unavailable this turn", exc_info=True)
-    if resume is None and history:
+    if not resume and history:
         transcript = _fresh_history_block(session_id, history)
         if transcript:
-            parts.append("## This conversation so far\n\n" + transcript)
+            parts.append(_TRANSCRIPT_HEADING + transcript)
     parts.append(SYSTEM_PREAMBLE)
     return "\n\n".join(parts)
 
@@ -855,9 +985,19 @@ def compact_identity(text: str, *, max_chars: int = COMPACT_MAX_CHARS) -> str:
     preamble = _preamble_of(text)
     head_room = max(0, max_chars - len(preamble) - 8)
     body = text[: -len(preamble)] if text.endswith(preamble) else text
-    body = body[:head_room].rstrip()
+    layers, heading, history = body.partition(_TRANSCRIPT_HEADING)
+    # Leave space for the latest exchange even when the briefing alone fills argv.
+    tail = ""
+    available = head_room - len(heading) - 2
+    if heading and available >= 4:
+        budget = available - min(len(layers), available // 2)
+        history = history.rstrip()
+        if len(history) > budget:
+            history = "…" + history[-(budget - 1):]
+        tail = "\n\n" + heading + history
+    body = layers[: head_room - len(tail)].rstrip()
     body = re.sub(r"\n[^\n]*$", "", body)  # do not cut a line in half
-    return f"{body}\n\n…\n\n{preamble}"
+    return f"{body}\n\n…{tail}\n\n{preamble}"
 
 
 #: A created agent's chat never ends (MASTERPLAN §2.10), but a vendor CLI's own
@@ -1012,12 +1152,17 @@ __all__ = [
     "ACTING_PREAMBLE",
     "CHAT_MESSAGES",
     "BRIEF_LINE",
+    "BRIEF_LINE_NO_LOOK",
+    "BRIEF_LINE_SHORT_LOOK",
+    "BRIEF_LINE_WORDINGS",
     "brief_line",
     "EFFORT_LINE",
     "FIRST_LINE",
     "QUESTION_CARD_LINE",
     "REPLY_SHAPE_LINE",
     "SECRET_FIELD_LINE",
+    "message_lines",
+    "lead_message",
     "COMPACT_MAX_CHARS",
     "HEADER_NAME",
     "SPAN_HEADER_NAME",

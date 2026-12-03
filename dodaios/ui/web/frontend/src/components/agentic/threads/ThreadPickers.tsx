@@ -6,7 +6,9 @@ import { AgentMark } from "@/components/agentic/AgentMark";
 import { ProviderLogo } from "@/components/providers/ProviderLogo";
 import { Combobox, type ComboboxGroup, type ComboboxOption } from "@/components/ui/combobox";
 import { useT } from "@/i18n";
+import { ConnectAgentRow, canConnect } from "./ConnectAgentRow";
 import { isApiRunner, type CuratedModel, type ModelSpeed } from "@/lib/agentChatApi";
+import { isCloudTarget } from "@/lib/agentCloudApi";
 import { offeredModels, useSavedHiddenModels } from "@/lib/agentProviderPrefs";
 import { effortLadder } from "@/lib/effortLadder";
 import { rankModels } from "@/lib/modelRanking";
@@ -60,19 +62,36 @@ export function modelsOf(provider: ProviderOption, liveModels: Record<string, Cu
   return provider.models_source === "live" && live && live.length ? live : provider.curated_models ?? [];
 }
 
+/** What a model the list does not hold is called: "claude-x[1m]" by the name of "claude-x". */
+function modelName(id: string, models: CuratedModel[]): string {
+  const base = id.replace(/\[1m\]$/i, "");
+  return models.find((model) => model.id === base)?.label || id;
+}
+
+/** A retired CLI stays listed for whoever has it installed or a thread on it. */
+function isOffered(provider: ProviderOption, pick: string): boolean {
+  return !provider.successor || provider.cli_installed !== false || provider.id === pick;
+}
+
 export function AgentModelPicker({
-  providers,
+  providers: listed,
   liveModels,
   draft,
   lockedProvider,
+  subagentModel = "",
   onPick,
+  onOpen,
 }: {
   providers: ProviderOption[];
   liveModels: Record<string, CuratedModel[]>;
   draft: ComposerDraft;
   /** A thread that has started keeps its coding agent; only the model can change. */
   lockedProvider: string | null;
+  /** The model of the sub-agent open on screen; it stands in for the pick, which cannot change it. */
+  subagentModel?: string;
   onPick: (provider: string, model: string) => void;
+  /** The list was opened: the moment to ask the CLIs for newer models. */
+  onOpen?: () => void;
 }) {
   const t = useT();
   const olderLabel = t("agent_chat.older_models");
@@ -80,6 +99,7 @@ export function AgentModelPicker({
   const notInstalledHint = t("agent_chat.provider_not_installed");
   const connectFirstHint = t("ide_threads.hint_connect_first");
   const saved = useSavedHiddenModels((state) => state.hidden);
+  const providers = useMemo(() => listed.filter((provider) => isOffered(provider, draft.provider)), [listed, draft.provider]);
   const groups = useMemo<ComboboxGroup[]>(() => providers.map((provider) => {
     const locked = lockedProvider !== null && provider.id !== lockedProvider;
     const disabled = !provider.connected || locked;
@@ -96,6 +116,7 @@ export function AgentModelPicker({
     const toOption = (model: CuratedModel): ComboboxOption => ({
       value: brainValue(provider.id, model.id),
       label: model.label || model.id,
+      triggerLabel: `${agentName(provider)} · ${model.label || model.id}`,
       description: owner(model.note),
       hint,
       searchText: `${model.id} ${agentName(provider)}`,
@@ -122,13 +143,33 @@ export function AgentModelPicker({
     label: agentName(provider),
     icon: <ProviderMark provider={provider} />,
     muted: !provider.connected || (lockedProvider !== null && provider.id !== lockedProvider),
-  })), [providers, lockedProvider]);
-  const pickedIcon = providers.find((provider) => provider.id === draft.provider);
-  return <ComposerBrainPicker testId="thread-model-picker" ariaLabel={t("ide_threads.agent_model_aria")}
-    value={brainValue(draft.provider, draft.model)} groups={groups} sections={sections} currentSection={draft.provider}
+    installed: provider.cli_installed,
+    // A thread on another SSH computer runs on that computer's login, not on this one's.
+    // A provider-cloud thread still uses this computer's subscription login.
+    connect: (!draft.computerId || isCloudTarget(draft.computerId)) && canConnect(provider)
+      ? <ConnectAgentRow provider={provider} name={agentName(provider)} /> : undefined,
+  })), [providers, lockedProvider, draft.computerId]);
+  const picked = providers.find((provider) => provider.id === draft.provider);
+  if (subagentModel) {
+    return <span data-testid="thread-model-picker-subagent" role="status" aria-label={t("ide_threads.agent_model_aria")}
+      className="inline-flex h-8 min-w-0 max-w-[240px] items-center gap-1.5 px-2 text-sm font-medium text-foreground/80">
+      {picked && <ProviderMark provider={picked} />}
+      <span className="truncate">{subagentModel}</span>
+    </span>;
+  }
+  // A model off the list keeps a readable name. A thread whose agent has not
+  // said yet which model it runs shows the agent: one is chosen already.
+  const runnerLabel = picked ? agentName(picked) : draft.provider;
+  const modelLabel = modelName(draft.model, picked ? modelsOf(picked, liveModels) : []);
+  const fallbackLabel = modelLabel
+    ? [runnerLabel, modelLabel].filter(Boolean).join(" · ")
+    : lockedProvider !== null && runnerLabel ? runnerLabel
+    : t(providers.length ? "ide_threads.choose_agent" : "ide_threads.loading_agents");
+  return <ComposerBrainPicker agentRail testId="thread-model-picker" ariaLabel={t("ide_threads.agent_model_aria")}
+    value={brainValue(draft.provider, draft.model)} groups={groups} sections={sections} currentSection={draft.provider} onOpen={onOpen}
     onChange={(value) => { const [provider, model] = splitBrainValue(value); onPick(provider, model); }}
-    fallbackLabel={draft.model || (providers.length ? t("ide_threads.choose_agent") : t("ide_threads.loading_agents"))} searchPlaceholder={t("ide_threads.search_agents_models")}
-    triggerPrefix={pickedIcon ? <ProviderMark provider={pickedIcon} /> : undefined} />;
+    fallbackLabel={fallbackLabel} title={fallbackLabel} searchPlaceholder={t("ide_threads.search_agents_models")}
+    triggerPrefix={picked ? <ProviderMark provider={picked} /> : undefined} />;
 }
 
 /** The speed tiers the picked model offers ([] = no fast mode for it). */

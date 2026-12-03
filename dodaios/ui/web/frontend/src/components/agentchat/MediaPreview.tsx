@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, lazy, Suspense, useContext, useEffect, useRef, useState } from "react";
 import { AlertCircle, Download, Maximize2, X } from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
 
@@ -6,7 +6,14 @@ import { useT } from "@/i18n";
 import { openExternalUrl } from "@/lib/openExternal";
 import { cn } from "@/lib/utils";
 
-export type MediaKind = "image" | "video" | "audio";
+/** `page` is a self-contained HTML file an answer shows: drawn in the visual frame, never loaded as a page of the app. */
+export type MediaKind = "image" | "video" | "audio" | "page";
+
+// The visual frame loads with the first page an answer shows.
+const PagePreview = lazy(() => import("@/components/outputs/PagePreview").then(module => ({ default: module.PagePreview })));
+
+/** Where the chat keeps the files an answer showed (`dodaios/agent_chat/media.py`). */
+const CHAT_MEDIA_PREFIX = "/api/outputs/chat-media-";
 
 /**
  * How a transcript draws its pictures: the picture itself, or only its name
@@ -37,6 +44,25 @@ export function safeMediaUrl(raw: string): string | null {
   } catch { return null; }
 }
 
+/**
+ * Whether an address lies outside the app. Drawing a picture, a video or a
+ * sound from there makes this window ask a host the text chose, and the
+ * address itself can carry what the text wants to tell that host. So such an
+ * address is never loaded by drawing a message: it stays a link the reader
+ * opens. What the app serves itself and `data:` pictures are not remote.
+ *
+ * Decided on the address as the browser resolves it: `//host/x` and `/\host/x`
+ * begin like a path of the app and still lead to another host.
+ */
+export function isRemoteMedia(url: string): boolean {
+  if (/^data:/i.test(url)) return false;
+  try {
+    return new URL(url, window.location.href).origin !== window.location.origin;
+  } catch {
+    return true; // An address nobody can read is not one of the app's.
+  }
+}
+
 export function mediaKind(raw: string): MediaKind | null {
   if (!safeMediaUrl(raw)) return null;
   if (raw.startsWith("data:image/")) return "image";
@@ -46,7 +72,10 @@ export function mediaKind(raw: string): MediaKind | null {
   let path: string;
   try { path = decodeURIComponent(url.pathname); } catch { return null; }
   path = path.replace(/\/(download|raw|view)$/, "");
-  return EXTENSIONS[path.split(".").pop()?.toLowerCase() ?? ""] ?? null;
+  const extension = path.split(".").pop()?.toLowerCase() ?? "";
+  // Only a page the chat stored itself is drawn; a web address ending in .html stays a link.
+  if ((extension === "html" || extension === "htm") && raw.startsWith(CHAT_MEDIA_PREFIX)) return "page";
+  return EXTENSIONS[extension] ?? null;
 }
 
 /**
@@ -75,6 +104,10 @@ export function MediaViewerContent({ src, label, kind = "image" }: { src: string
  * as files, an image is its download link alone. `thumb` draws the picture
  * as a small fixed tile, cropped to fill it, the way a sent picture stands
  * above the person's message; a click opens it in full.
+ *
+ * Only what the app serves itself (and a `data:` picture) is drawn. A remote
+ * address is the same link in every transcript, whatever its kind, and opens
+ * in the browser on a click (`isRemoteMedia`).
  */
 export function MediaPreview({ src, label, kind, bare = false, thumb = false }: { src: string; label: string; kind: MediaKind; bare?: boolean; thumb?: boolean }) {
   const t = useT();
@@ -97,8 +130,13 @@ export function MediaPreview({ src, label, kind, bare = false, thumb = false }: 
       }
     };
   }, [safe, kind, failed, revision]);
-  if (kind === "image" && display === "files" && safe) return <span className="block min-w-0 max-w-full" data-testid="chat-media" data-kind="image" data-display="files">
+  const remote = safe !== null && isRemoteMedia(safe);
+  if (safe && (remote || ((kind === "image" || kind === "page") && display === "files"))) return <span className="block min-w-0 max-w-full" data-testid="chat-media" data-kind={kind} data-display="files" data-remote={remote || undefined}>
     <MediaDownloadLink href={safe} label={label} />
+  </span>;
+  // The page's figure brings its own margins, caption and download.
+  if (kind === "page" && safe) return <span className="block min-w-0 max-w-full" data-testid="chat-media" data-kind="page">
+    <Suspense fallback={null}><PagePreview src={safe} label={label} /></Suspense>
   </span>;
   return <Dialog.Root open={expanded} onOpenChange={setExpanded}><span className={cn("block min-w-0 max-w-full", !bare && "my-3")} data-testid="chat-media" data-kind={kind}>
     {failed ? thumb ? <span role="status" title={`${label}: ${unavailable}`}
@@ -128,14 +166,40 @@ export function MediaPreview({ src, label, kind, bare = false, thumb = false }: 
   </span></Dialog.Root>;
 }
 
-/** A picture's or file's link under it: a file the chat stored downloads, any other address opens outside the app. */
+/**
+ * A picture in a Markdown text, drawn by the rule of a chat message
+ * (`MediaPreview`): what the app serves itself is shown, a remote address
+ * stays a link. For every Markdown renderer besides the chat's own that draws
+ * text the person did not write (a trace, the profile, a memory, a document
+ * an agent made): the plain `<img>` it would draw otherwise loads whatever
+ * address the text names.
+ */
+export function MarkdownPicture({ src, alt }: { src?: string; alt?: string }) {
+  const t = useT();
+  const address = src ?? "";
+  return <MediaPreview src={address} label={alt || t("chat_media.image_fallback")} kind={mediaKind(address) ?? "image"} />;
+}
+
+/** The `components` of a Markdown renderer that draws its pictures by that rule. */
+export const MARKDOWN_PICTURES = { img: MarkdownPicture };
+
+/** The address as the browser resolves it; as written when it cannot be read. */
+function absoluteAddress(href: string): string {
+  try { return new URL(href, window.location.href).href; } catch { return href; }
+}
+
+/**
+ * A picture's or file's link under it: a file the chat stored downloads, any other address opens outside the app.
+ * A remote address shows where it leads when the pointer rests on it: the link's words are the answer's own.
+ */
 function MediaDownloadLink({ href, label }: { href: string; label: string }) {
   const t = useT();
   return <a href={href} download={href.startsWith("/api/outputs/") ? true : undefined}
+    title={isRemoteMedia(href) ? absoluteAddress(href) : undefined}
     onClick={event => {
       if (!href.startsWith("/api/outputs/")) {
         event.preventDefault();
-        void openExternalUrl(new URL(href, window.location.href).href);
+        void openExternalUrl(absoluteAddress(href));
       }
     }} className="mt-1 inline-flex items-center gap-1.5 text-xs text-muted-foreground underline underline-offset-2">
     <Download aria-hidden className="h-3 w-3" />{t(href.startsWith("/api/outputs/") ? "chat_media.download" : "chat_media.open_file")} · {label}

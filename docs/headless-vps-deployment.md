@@ -152,7 +152,7 @@ control key — deliberately, because on a VPS the key is the only boundary
 there is:
 
 ```bash
-export JARVIS_BIND_HOST=0.0.0.0
+export DODAIOS_BIND_HOST=0.0.0.0
 ```
 
 Without a key that raises `Refusing to bind the Dodaios Control API to a
@@ -166,28 +166,13 @@ port. The tunnel is simpler and is what most people should use.
 
 The server has no microphone. The browser voice bridge is how you talk to it:
 your browser captures the audio, streams it to `/ws/audio` over the WebSocket,
-and the server answers according to your voice mode:
+and the realtime voice connection you set up under API Keys > Live calls
+answers. Without one the call does not start, and the page says what is
+missing.
 
-- **Realtime mode** (the default): a realtime provider answers when one is set
-  up. Without one, the same speech-to-text → brain → text-to-speech chain as
-  pipeline mode does.
-- **Pipeline mode** (`[voice] mode = "pipeline"`): the server runs your
-  configured speech-to-text, the brain and text-to-speech.
-
-It is on by default. Open the UI, switch the front page to voice mode, press
-**Start**, allow the microphone when the browser asks, and talk. **Stop** ends
-the call. The browser that pressed Start holds the call, so close that tab and
-the call ends with it.
-
-To switch the pipeline-mode bridge off, add this to `jarvis.toml`:
-
-```toml
-[browser_voice]
-enabled = false
-```
-
-Realtime mode keeps the socket open either way, because the realtime call runs
-over it.
+Open the UI, switch the front page to voice mode, press **Start**, allow the
+microphone when the browser asks, and talk. **Stop** ends the call. The browser
+that pressed Start holds the call, so close that tab and the call ends with it.
 
 **The one thing that will trip you up:** browsers only hand out a microphone in
 a *secure context* — HTTPS, or `localhost`. Over `http://your-vps-ip:47821`
@@ -261,7 +246,7 @@ headless box is normal for the voice-related entries.
 | Symptom | Cause |
 |---|---|
 | The page loads, the microphone button does nothing | Not a secure context — see step 4. Use the SSH tunnel. |
-| `Refusing to bind … without a control key` | You set a public `JARVIS_BIND_HOST`. Generate a control key, or use the tunnel. |
+| `Refusing to bind … without a control key` | You set a public `DODAIOS_BIND_HOST`. Generate a control key, or use the tunnel. |
 | Voice answers in the wrong language | The reply language is decided once per turn from your configured pin; set it in Settings rather than per provider. |
 | `dodaios` exits immediately | You ran bare `dodaios`, which wants a display. Use `dodaios serve`. |
 | The brain says no provider is configured | No key reached the process. A key in your shell is not a key in the systemd unit — put it in the unit file. |

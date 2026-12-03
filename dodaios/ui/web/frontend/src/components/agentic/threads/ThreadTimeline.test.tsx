@@ -73,7 +73,7 @@ describe("thread work log", () => {
     const sentences = screen.getAllByTestId("thread-thought-sentence").map((row) => row.textContent);
     expect(sentences).toEqual(["Checking the workflow.", "The gate never ran.", "Nobody is on it."]);
     // The work between them stays closed lines.
-    expect(screen.getAllByRole("button", { name: /^Ran a command/ })[0].getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getAllByRole("button", { name: /gh run list/ })[0].getAttribute("aria-expanded")).toBe("false");
     // A longer thought opens to its whole text.
     expect(screen.queryByText("I will look at main.")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Nobody is on it." }));
@@ -91,6 +91,23 @@ describe("thread work log", () => {
     expect(screen.queryByText("Now the router.")).toBeNull();
     fireEvent.click(line);
     expect(screen.getByText("Now the router.")).toBeTruthy();
+  });
+
+  it("shows the finding and the test target in a live thread", () => {
+    show(turn([
+      thought("r", "**Checking gate results**\n\nThe storage test failed in the full suite."),
+      tool("cmd", '"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Set-Location project\npython -m pytest -q tests/unit/folio"', { name: "RunCommand" }),
+    ], "running"));
+    expect(screen.getByRole("button", { name: "The storage test failed in the full suite." })).toBeTruthy();
+    expect(screen.getByText("Ran tests in tests/unit/folio")).toBeTruthy();
+  });
+
+  it("keeps descriptive step titles visible in a group of calls", () => {
+    show(turn([
+      tool("shell", "Get-Content -LiteralPath criteria.txt"),
+      tool("js", "", { name: "js", input: { code: "read()", title: "Read acceptance criteria" } }),
+    ], "running"));
+    expect(screen.getByRole("button", { name: /Read criteria.txt.*Read acceptance criteria/ })).toBeTruthy();
   });
 
   it("names a command by the agent's own words for it", () => {
@@ -173,6 +190,44 @@ describe("thread work log", () => {
     ]));
     expect(screen.getByText("PR #1652 is merged.")).toBeTruthy();
     expect(screen.queryByText("The PR waits in the merge queue.")).toBeNull();
+  });
+
+  it("keeps the answer in view when post-answer cleanup kills leftover tasks and sub-agents", () => {
+    show(turn([
+      { kind: "text", id: "pre", text: "Running CI gates now." },
+      tool("c1", "python scripts/agent_land.py"),
+      tool("c2", "", { name: "update_steps", input: { steps: [{ title: "Land PR", status: "done" }] } }),
+      { kind: "text", id: "main", text: "Done! PR #2145 is open with all 31 gates green." },
+      tool("c3", "", { name: "manage_task", input: { Action: "kill", TaskId: "t1" } }),
+      tool("c4", "", { name: "manage_subagents", input: { Action: "kill_all" } }),
+      { kind: "text", id: "cleanup", text: "Leftover background tasks were cleaned up." },
+    ]));
+    expect(screen.getByText("Done! PR #2145 is open with all 31 gates green.")).toBeTruthy();
+    expect(screen.getByText("Leftover background tasks were cleaned up.")).toBeTruthy();
+    expect(screen.queryByText("Running CI gates now.")).toBeNull();
+  });
+
+  it("keeps a substantial answer when a brief addendum follows a small read-only check", () => {
+    const detailed = "Detailed root-cause analysis and summary of all five findings across the codebase. ".repeat(8).trim();
+    show(turn([
+      tool("c1", "git status"),
+      { kind: "text", id: "main", text: detailed },
+      tool("c2", "", { name: "mcp__dodaios__job_status", input: { job: "scan" } }),
+      { kind: "text", id: "note", text: "Addendum: PR #1765 is already merged." },
+    ]));
+    expect(screen.getByText(detailed)).toBeTruthy();
+    expect(screen.getByText("Addendum: PR #1765 is already merged.")).toBeTruthy();
+  });
+
+  it("still folds an earlier long analysis when file edits happen before the final summary", () => {
+    const plan = "Long intermediate analysis of the files we are about to refactor in detail. ".repeat(8).trim();
+    show(turn([
+      { kind: "text", id: "plan", text: plan },
+      tool("e1", "", { name: "Edit", input: { file_path: "src/app.ts", old_string: "a", new_string: "b\nc" } }),
+      { kind: "text", id: "done", text: "Done, src/app.ts is updated." },
+    ]));
+    expect(screen.getByText("Done, src/app.ts is updated.")).toBeTruthy();
+    expect(screen.queryByText(plan)).toBeNull();
   });
 
   it("shows wordless live thinking as one Thinking step", () => {
@@ -269,8 +324,29 @@ describe("line indicators", () => {
   const media = (id: string, url: string): TurnBlock => ({ kind: "text", id: `media-${id}`, text: `![image](<${url}>)` });
 
   it("reads picture addresses and leaves badges and logos out", () => {
-    expect(pictureUrls(["![image](</api/media/a.png>)", "![image](https://x.test/b.jpg)"])).toEqual(["/api/media/a.png", "https://x.test/b.jpg"]);
+    expect(pictureUrls(["![image](</api/media/a.png>)", "![image](/api/media/b.jpg)"])).toEqual(["/api/media/a.png", "/api/media/b.jpg"]);
     expect(pictureUrls(["![image](<https://github.com/o/r/actions/workflows/ci.yml/badge.svg>)", "![logo](/brand/logo.svg)"])).toEqual([]);
+  });
+
+  it("draws only pictures the app holds on a line, never a remote address", () => {
+    expect(pictureUrls(["![image](</api/media/a.png>)", "![image](https://x.test/b.jpg)", "![image](<//x.test/c.png>)"])).toEqual(["/api/media/a.png"]);
+    const remote = "https://x.test/2.png?d=c2VjcmV0";
+    show(turn([
+      tool("c1", "shot 1"), media("m1", "/api/media/1.png"),
+      tool("c2", "shot 2"), media("m2", remote),
+      tool("c3", "shot 3"), media("m3", "https://x.test/3.png"),
+      { kind: "text", id: "n1", text: "Looks right." },
+    ], "running"));
+    // The newest picture the app holds stands under the line; the remote ones are not drawn at all.
+    expect(screen.getByTestId("thread-line-picture").querySelector("img")?.getAttribute("src")).toBe("/api/media/1.png");
+    expect(screen.queryByTestId("thread-line-pictures")).toBeNull();
+    expect(Array.from(document.querySelectorAll("img")).map((image) => image.getAttribute("src"))).toEqual(["/api/media/1.png"]);
+    // Opened, the call that brought a remote address back lists it as a link.
+    fireEvent.click(screen.getByRole("button", { name: /steps so far/ }));
+    expect(screen.getByTestId("thread-steps").querySelector(`a[href="${remote}"]`)).toBeNull();
+    for (const step of Array.from(screen.getByTestId("thread-steps").querySelectorAll<HTMLElement>("button[aria-expanded='false']"))) fireEvent.click(step);
+    expect(document.querySelector(`a[href="${remote}"]`)).not.toBeNull();
+    expect(document.querySelector('img[src^="https://"]')).toBeNull();
   });
 
   it("shows the newest picture large under the line and the others small at its end", () => {

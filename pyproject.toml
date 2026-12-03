@@ -12,16 +12,16 @@ build-backend = "setuptools.build_meta"
 # that depends on this one at the same version and re-declares its extras and
 # [project.scripts] (scripts/ci/build_distributions.py).
 name = "dodaios"
-version = "5.6.0"
+version = "5.7.0"
 description = "All your coding agents in one chat. Open source, installed on your own machine."
 requires-python = ">=3.11,<3.15"
 readme = "README.md"
-# Apache-2.0 from 2.0.0 on. Releases up to 1.6.0 shipped MIT and stay MIT —
-# docs/licensing.md has the reasoning and what is still owed at the release.
+# See docs/licensing.md for release history and retained notices.
 license = "Apache-2.0"
 license-files = [
     "LICENSE",
     "NOTICE",
+    "docs/legal/LICENSE-MIT-5.7.0.txt",
     "third_party/*/LICENSE",
     "third_party/*/NOTICE*",
     "third_party/*/ThirdPartyNotices.txt",
@@ -43,7 +43,7 @@ keywords = [
 # No "License :: OSI Approved ::" classifier: PEP 639 forbids pairing one with
 # the SPDX `license` expression above, and setuptools rejects the combination.
 # The OS list is exhaustive on purpose — every feature ships on all three
-# (CLAUDE.md §3), including a headless Linux server with no screen or audio.
+# (docs/os-parity.md), including a headless Linux server with no screen or audio.
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -71,10 +71,6 @@ dependencies = [
     "google-genai>=1.0",
     # Async client and web-stack security fixes from AnyIO 4.14.2 onward.
     "anyio>=4.14.2",
-    # Lazy-imported by dodaios/brain/structured_output_parser.py to recover
-    # malformed vision JSON; without it the repair path silently degrades on
-    # every fresh install (found 2026-07-18, was never declared).
-    "json-repair>=0.30",
     # The code editor detects the encoding of non-UTF-8 text files with it
     # (lazy import); already installed through requests, declared because
     # Jarvis imports it directly.
@@ -107,16 +103,12 @@ dependencies = [
     # 2.7.0 carries CVE-2026-97687..97689, fixed in 2.8.0.
     "urllib3>=2.8.0",
     "sounddevice>=0.5",  # PortAudio binding; needs system libportaudio2 on Linux
-    # ChatGPT-Live (Codex subscription voice) carries audio ONLY on a WebRTC
-    # media track — its protocol has no audio event at all. Jarvis owns that
-    # peer in-process so the existing pipeline (wake word, echo guard,
-    # barge-in, Orb) keeps working. Upstream has no compiler-free Windows ARM64
-    # dependency chain, so that cell uses the existing honest unavailable state
-    # while every other voice path remains available.
-    "aiortc>=1.13; sys_platform != 'win32' or platform_machine != 'ARM64'",
-    # aiortc's broad PyAV range otherwise resolves a release without Apple-
-    # Silicon wheels. 15.1 is inside its supported range and carries the full
-    # CPython 3.11-3.14 macOS ARM64 wheel matrix.
+    # PyAV decodes and encodes recording, clip and media-library video (lazy
+    # imports in appshot/, nodes/clip/ and dodaiosx/). It used to arrive
+    # through aiortc; declared directly so every install keeps it.
+    "av>=14; sys_platform != 'win32' or platform_machine != 'ARM64'",
+    # 15.1 carries the full CPython 3.11-3.14 macOS ARM64 wheel matrix, so
+    # Apple Silicon never falls back to a source build.
     "av==15.1.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
     # NumPy 2.1 is the conservative runtime branch everywhere it ships. Its
     # Windows ARM64 wheel gap is permanent, though, so that architecture uses
@@ -172,7 +164,7 @@ dependencies = [
     "vosk>=0.3.44,<0.3.45; sys_platform != 'win32' or platform_machine != 'ARM64'",
     # The default VAD runs the bundled Silero ONNX model through base CPU
     # onnxruntime. WebRTC VAD and the local Whisper path (faster-whisper) stay
-    # in the [local-voice] extra per the cloud-first doctrine (CLAUDE.md). All
+    # in the [local-voice] extra per the cloud-first doctrine (docs/os-parity.md). All
     # optional engines are lazy-imported, so the base `import dodaios` stays
     # clean without them.
     # Local STT removed 2026-05-18 — Groq Whisper API is the new default.
@@ -187,7 +179,7 @@ dependencies = [
     # tree. It is gone from [local-voice] too, not relocated.
     # Desktop-only packages (global-hotkeys, pywinauto, pywin32, pystray,
     # pywebview, pywinpty, win10toast-click, pyautogui, mss) live in the [desktop]
-    # extras group per the cloud-first doctrine (CLAUDE.md). The base install must
+    # extras group per the cloud-first doctrine (docs/os-parity.md). The base install must
     # boot on a headless Linux VPS without them.
     "psutil>=6.1",
     # Floor 13.0.0: the October 2026 Pillow decoder advisory batch (41 OSV /
@@ -310,7 +302,7 @@ telephony = [
     # stable since 8.x; verified green against the installed 8.11.0.
     "twilio>=8.0",
 ]
-# Chat-channel bot libraries. Cloud-first doctrine (CLAUDE.md, RULE #1): the
+# Chat-channel bot libraries. Cloud-first doctrine (docs/os-parity.md): the
 # base install must boot on a headless Linux VPS without these, so discord.py is
 # an OPTIONAL extra. `dodaios.channels.discord` lazy-imports it and degrades to a
 # clear English ChannelStartError when absent. (python-telegram-bot is a
@@ -319,7 +311,7 @@ telephony = [
 channels = [
     "discord.py>=2,<3",
 ]
-# Desktop / tray / overlay extras. Cloud-first doctrine (CLAUDE.md): the base
+# Desktop / tray / overlay extras. Cloud-first doctrine (docs/os-parity.md): the base
 # install must boot on a headless Linux VPS without these. Windows-only
 # packages carry an explicit ``sys_platform`` marker so a ``pip install
 # .[desktop]`` on Linux quietly skips them (pystray + pywebview still
@@ -440,7 +432,7 @@ desktop-macos = [
     "pyobjc-framework-ScreenCaptureKit>=10,<13; sys_platform == 'darwin'",
 ]
 # Local (offline) voice engines. Optional per the cloud-first doctrine
-# (CLAUDE.md §3): this extra ships with the advertised [full] profile (design
+# (docs/os-parity.md): this extra ships with the advertised [full] profile (design
 # 2026-07-07) and remains individually opt-in for base installs. Every package
 # here is lazy-imported in its provider, so the base `import dodaios` and the
 # headless server boot without them.
@@ -680,8 +672,7 @@ whatsapp = "dodaios.channels.whatsapp:WhatsAppChannel"
 # The former codex-subscription-realtime adapter was removed 2026-08-10: the
 # Codex app-server realtime surface is experimental, has no turn-boundary or
 # tool events, and never held a dependable call. The ChatGPT plan keeps voice
-# through the stable classic-pipeline composition (voice.profile =
-# "codex-subscription-voice"), which uses the audited app-server TEXT protocol.
+# through GPT-Live on the ChatGPT subscription (openai-live-subscription).
 openai-realtime = "dodaios.plugins.realtime.openai_realtime:OpenAIRealtimeProvider"
 openai-live = "dodaios.plugins.realtime.openai_live:OpenAILiveProvider"
 openai-live-subscription = "dodaios.plugins.realtime.openai_subscription_live:OpenAISubscriptionLiveProvider"
@@ -690,6 +681,9 @@ gemini-live = "dodaios.plugins.realtime.gemini_live:GeminiLiveProvider"
 # a Cloud project and an AI Studio account fail independently, so crossing
 # between them on a terminal auth/billing error is a real fallback (AP-22).
 vertex-live = "dodaios.plugins.realtime.gemini_live:VertexLiveProvider"
+# xAI Grok realtime voice. Server-owned turns under the native live session;
+# the July 2026 manual-response adapter (BUG-064) is not what runs here.
+grok-realtime = "dodaios.plugins.realtime.grok_realtime:GrokRealtimeProvider"
 # Self-hosted endpoint speaking the same realtime protocol — the local option
 # this tier lacked entirely. Keyless; only ever used when explicitly selected
 # with a server URL configured.
@@ -998,7 +992,6 @@ dodaios = [
     "brain/DODAIOS_PERSONA.md",
     "skills/safe_imports.txt",
     "core/review/verdict_schema.json",
-    "society/mars/definition.json",
     # The New-agent dialog's starter gallery (society/starters.py).
     "society/starters/*.json",
     # The Hermes / OpenClaw releases setup installs and accepts
@@ -1009,6 +1002,8 @@ dodaios = [
     # The researched settings of every game in Settings -> Game settings
     # (dodaios/games/catalog.py reads it via Path(__file__)).
     "games/catalog.json",
+    # The seed suite of the assistant's own benchmark (dodaios/rsi/bench/seedsuite.py).
+    "rsi/bench/seed/*.json",
     # Seed catalogs (CLI tools / skills / marketplace plugins) — named
     # explicitly rather than a repo-wide "**/*.json" glob, which would also
     # sweep in dodaios/ui/web/frontend's SOURCE config (package.json,
@@ -1065,6 +1060,9 @@ select = ["E", "F", "I", "UP", "B", "ASYNC", "S", "A"]
 ignore = ["S101", "S603", "S607"]
 
 [tool.ruff.lint.per-file-ignores]
+# The mixins in agent_chat/service_parts read these names through this module
+# at call time (so tests can patch them here); the imports look unused to ruff.
+"dodaios/agent_chat/service.py" = ["F401"]
 # Telephony tests parse our OWN generated TwiML (trusted input, not untrusted
 # network data) and use the literal word "secret" / fake fixture tokens that
 # bandit flags as hardcoded passwords. Both are false positives in a test
@@ -1074,6 +1072,9 @@ ignore = ["S101", "S603", "S607"]
 # "tok_real_secret") that bandit flags as hardcoded passwords — a false
 # positive in a test context, same carve-out as the telephony tests above.
 "tests/unit/plugins/tool/test_call_contact.py" = ["S105", "S106"]
+# pipeline.py owns and re-exports every name the pipeline_parts mixins read through
+# `_pl` at call time (and that tests patch); some imports look unused there.
+"dodaios/speech/pipeline.py" = ["F401"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -1087,6 +1088,7 @@ markers = [
     "eval: Phase 8.6 evaluation harness and golden-query suite (run manually with `pytest -m eval`).",
     "slow: Long-running evaluation and E2E tests excluded by `pytest -m 'not slow'`.",
     "integration: Integration tests that spawn real subprocesses or hit live external services (e.g. Codex CLI ChatGPT OAuth). Self-skip when prerequisites are missing; run explicitly via `pytest -m integration`.",
+    "timeout: per-test time limit in seconds (enforced when the pytest-timeout plugin is installed; a no-op otherwise).",
     "real_tcc_gate: opts a Computer-Use test back into the real macOS Screen-Recording gate that tests/unit/cu/conftest.py neutralizes by default.",
 ]
 
@@ -1109,3 +1111,10 @@ cryptography = { index = "native-crypto" }
 name = "sherpa-onnx"
 version = "1.13.4"
 requires-dist = ["sherpa-onnx-core==1.13.4"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+platform = "win32"
+disable_error_code = ["import-untyped"]

@@ -3,7 +3,7 @@
 Welle-4-Migration: vorher ``SpawnSubJarvisTool`` mit eigenem
 ``SubJarvisManager``. Sub-Jarvis-Tier wurde durch Jarvis-Agent-Bridge ersetzt
 (siehe docs/jarvis-agents-bridge.md §11). Das Tool dispatched jetzt eine Mission
-an den ``MissionManager`` aus ``dodaios.missions.manager``; der Kontrollierer
+an den ``MissionManager`` aus ``dodaios.missions.manager``; der Controller
 + Worker uebernehmen Worktree-Setup, Subprocess-Spawn (Jarvis-Agent-Bridge in
 ``dodaios/missions/worker_runtime/``) und Voice-Readback.
 
@@ -14,7 +14,7 @@ Ablauf (Fire-and-Forget):
     1. ``JarvisAgentAnnouncement`` auf den Bus publishen fuer UI/Telemetry.
     2. ``MissionManager.dispatch(prompt=<utterance>, ...)`` Background-
        Task anstossen — Mission-Manager erzeugt PENDING-Mission, der
-       Kontrollierer pickt sie auf und scheduled einen Worker.
+       Controller pickt sie auf und scheduled einen Worker.
     3. Tool-Call kehrt SOFORT mit leerem Output zurueck. Der Router-Brain
        ist sofort wieder frei fuer neue User-Utterances.
     4. Wenn die Mission im Hintergrund fertig ist, publisht der Voice-
@@ -74,11 +74,11 @@ def _readback_lang(turn_language: str | None) -> str:
 # docs/jarvis-agents-bridge.md and the regression in
 # tests/integration/test_worker_lazy_bootstrap.py.
 MissionManagerResolver = Callable[[], "MissionManager | None"]
-# Same lazy-resolver pattern for the Kontrollierer (mission orchestrator).
-# The Kontrollierer is what actually executes a mission after dispatch.
+# Same lazy-resolver pattern for the Controller (mission orchestrator).
+# The Controller is what actually executes a mission after dispatch.
 # Without it the voice path persists a PENDING mission but never triggers
 # run_mission, so the user hears nothing (BUG-016).
-KontrollierersResolver = Callable[[], "Any | None"]
+ControllersResolver = Callable[[], "Any | None"]
 
 
 # Per-tool spawn cooldown. After a dispatched spawn, subsequent ``execute``
@@ -327,25 +327,16 @@ class SpawnWorkerTool:
     # round trip on a doomed spawn. Keep it in sync with router.py
     # SPAWN-CRITERIA and tests/unit/plugins/tool/test_spawn_worker_description.py.
     description: str = (
-        "Delegates a GENUINELY HEAVY task to a background frontier worker "
-        "(mission-manager orchestrated; runs for several minutes). Call it "
-        "ONLY when the user EXPLICITLY asked for delegation in their current "
-        "turn — they named an agent/subagent/worker/mission, said "
-        "spawn/delegate, asked for work in the background, or just gave a "
-        "clear yes to your offer to delegate — AND the task builds a real "
-        "work product (code, app, script, refactor, file, document, HTML "
-        "report) or clearly needs many steps of multi-minute focused work "
-        "(deep multi-source research WITH a deliverable report). NEVER call "
-        "it on your own initiative during ordinary conversation: questions, "
-        "remarks, news, quick lookups, single web searches, or anything you "
-        "can answer inline in this turn. Without an explicit request, answer "
-        "inline yourself and at most OFFER to start a background agent. "
-        "It runs in its own checkout and NEVER appears in the user's "
-        "workspaces: a new coding agent (Claude Code, Codex, ...) in a "
-        "workspace or project is workspace-orchestrate create (a chat thread "
-        "in the Agentic IDE), not this tool. Pass "
-        "the user utterance verbatim plus optional 3-5 short brainstorm "
-        "notes as ``context_hints``."
+        "Delegates a GENUINELY HEAVY task to a background frontier worker (runs for several "
+        "minutes in its own checkout). Call it ONLY when the user explicitly asked for "
+        "delegation in their current turn (named an agent/worker/mission, said spawn or "
+        "delegate, asked for background work, or said yes to your offer) AND the task builds "
+        "a real work product (code, app, script, file, document, HTML report) or needs "
+        "many multi-minute steps (deep research WITH a deliverable). NEVER on your own "
+        "initiative: not for questions, news, quick lookups, single web searches or "
+        "anything you can answer inline; at most offer it. A new coding agent in a "
+        "workspace or project is workspace-orchestrate create, not this tool. Pass the "
+        "user's utterance verbatim and optionally 3-5 short notes as context_hints."
     )
     risk_tier: str = "monitor"
     suppress_response: bool = True
@@ -354,49 +345,31 @@ class SpawnWorkerTool:
         "properties": {
             "utterance": {
                 "type": "string",
-                "description": (
-                    "Die EXAKTE User-Utterance, verbatim und unveraendert. "
-                    "Nicht umformulieren, nicht zerlegen, nicht zusammenfassen."
-                ),
+                "description": "The user's exact words, verbatim and unchanged.",
             },
             "context_hints": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": (
-                    "3-5 kurze Brainstorm-Gedanken vom Router zur Aufgabe. "
-                    "Die User-Utterance bleibt verbatim; context_hints sind "
-                    "NUR zusaetzliche Notizen (Requirements, Stolperfallen, "
-                    "Erfolgskriterien)."
-                ),
+                "description": "3-5 short notes (requirements, pitfalls, success criteria).",
                 "default": [],
             },
             "action": {
                 "type": "string",
-                "description": (
-                    "Kurzer Infinitiv-Satz was du delegierst, "
-                    "z.B. 'eine Flask-App baut', 'die Datei x analysiert'."
-                ),
+                "description": "Short phrase for what you delegate, e.g. 'builds a Flask app'.",
             },
             "target": {
                 "type": "string",
-                "description": (
-                    "Ort/Ziel falls bekannt, z.B. 'auf Port 8000' oder leer."
-                ),
+                "description": "Place or target if known, e.g. 'on port 8000'; else empty.",
                 "default": "",
             },
             "spoken_ack": {
                 "type": "string",
                 "description": (
-                    "A SHORT spoken confirmation (1-2 sentences, 20 words "
-                    "max) in the user's language, phrased freshly for THIS "
-                    "exact request: name the concrete topic and naturally "
-                    "convey that it runs on the side and may take a moment. "
-                    "It MUST contain the exact public product term "
-                    "'{agent}' exactly once and make clear that one was "
-                    "just started or brought in. Vary how and where that fact "
-                    "is expressed; do not use a fixed sentence template. "
-                    "NEVER a generic stock phrase, never claim the task is "
-                    "already done, and never expose internal component names."
+                    "A short spoken confirmation (1-2 sentences, 20 words max) in the "
+                    "user's language, fresh for this request: name the topic and convey "
+                    "it runs on the side and may take a moment. It MUST contain the "
+                    "exact term '{agent}' exactly once and make clear one was just started. No "
+                    "stock phrase, never claim it is done, never expose internal names."
                 ),
                 "default": "",
             },
@@ -416,8 +389,8 @@ class SpawnWorkerTool:
         bus: EventBus,
         manager: MissionManager | None = None,
         manager_resolver: MissionManagerResolver | None = None,
-        kontrollierer: Any | None = None,
-        kontrollierer_resolver: KontrollierersResolver | None = None,
+        controller: Any | None = None,
+        controller_resolver: ControllersResolver | None = None,
         announcer: Any | None = None,
         agent_brand: str | None = None,
     ) -> None:
@@ -428,9 +401,9 @@ class SpawnWorkerTool:
         and exists because the Mission stack bootstraps after the BrainManager
         is built. ``manager`` is kept for tests that inject a fake directly.
 
-        ``kontrollierer`` / ``kontrollierer_resolver`` are optional. When
+        ``controller`` / ``controller_resolver`` are optional. When
         present, the background dispatch will call ``run_mission`` on the
-        kontrollierer after persisting the mission. Without them the
+        controller after persisting the mission. Without them the
         mission stays in PENDING — the legacy behaviour kept for tests
         that don't care about execution.
 
@@ -451,8 +424,8 @@ class SpawnWorkerTool:
         self._bus = bus
         self._manager = manager
         self._manager_resolver = manager_resolver
-        self._kontrollierer = kontrollierer
-        self._kontrollierer_resolver = kontrollierer_resolver
+        self._controller = controller
+        self._controller_resolver = controller_resolver
         self._announcer = (
             announcer if announcer is not None else SpawnAnnouncementComposer()
         )
@@ -469,7 +442,8 @@ class SpawnWorkerTool:
                 from dodaios.core.config import load_config
 
                 brand = _resolve_brand(load_config())
-            except Exception:  # noqa: BLE001 — schema rendering must not break wiring
+            except Exception:  # broad-except: schema rendering must not break wiring
+                log.debug("__init__: schema rendering must not break wiring", exc_info=True)
                 from dodaios.brain.assistant_name import agent_brand_from_name
 
                 brand = agent_brand_from_name("")
@@ -502,6 +476,19 @@ class SpawnWorkerTool:
         self._last_spawn_turn: str = ""
         self._last_spawn_order: str = ""
 
+    @staticmethod
+    def _resolve_mission_language(turn_language: str | None, utterance: str) -> str:
+        detected: str | None = None
+        if not turn_language and utterance:
+            from dodaios.core.turn_language import detect_text_language
+
+            candidate = detect_text_language(utterance)
+            if candidate != "unknown":
+                detected = candidate
+        return coerce_mission_language(
+            turn_language or detected or resolve_ambient_language()
+        )
+
     def _resolve_manager(self) -> MissionManager | None:
         """Returns the active MissionManager or None if not yet bootstrapped.
 
@@ -516,12 +503,12 @@ class SpawnWorkerTool:
             return self._manager_resolver()
         return None
 
-    def _resolve_kontrollierer(self) -> Any | None:
-        """Returns the active Kontrollierer or None if not yet bootstrapped."""
-        if self._kontrollierer is not None:
-            return self._kontrollierer
-        if self._kontrollierer_resolver is not None:
-            return self._kontrollierer_resolver()
+    def _resolve_controller(self) -> Any | None:
+        """Returns the active Controller or None if not yet bootstrapped."""
+        if self._controller is not None:
+            return self._controller
+        if self._controller_resolver is not None:
+            return self._controller_resolver()
         return None
 
     async def execute(
@@ -574,9 +561,7 @@ class SpawnWorkerTool:
         # supported reply language. Coerce so an unsupported value never
         # reaches the ``MissionLanguage`` dispatch contract; a turn without a
         # language follows the ambient answer language (reply pin → locale).
-        mission_language = coerce_mission_language(
-            turn_language or resolve_ambient_language()
-        )
+        mission_language = self._resolve_mission_language(turn_language, utterance)
 
         # Spawn cooldown — suppress duplicate spawns while a dispatch is in
         # flight AND within _COOLDOWN_SECONDS of the last arm. Live regression
@@ -646,13 +631,12 @@ class SpawnWorkerTool:
                     "spawn_worker invoked but bootstrap was marked failed — "
                     "returning permanent-failure ack"
                 )
+                from dodaios.i18n import catalog as i18n_catalog
+
                 return ToolResult(
                     success=False,
                     output="",
-                    error=(
-                        "Der Hintergrund-Worker konnte nicht initialisiert "
-                        "werden — siehe Log."
-                    ),
+                    error=i18n_catalog.t("tools.spawn_worker.init_failed", mission_language),
                 )
         except ImportError:
             # Older factory without the sentinel — fall through to the
@@ -669,14 +653,12 @@ class SpawnWorkerTool:
                 "spawn_worker invoked but MissionManager not yet available — "
                 "backend bootstrap incomplete"
             )
+            from dodaios.i18n import catalog as i18n_catalog
+
             return ToolResult(
                 success=False,
                 output="",
-                error=(
-                    "Der Hintergrund-Worker ist noch nicht bereit — er "
-                    "wird gerade initialisiert. Bitte einen Moment warten und "
-                    "erneut versuchen."
-                ),
+                error=i18n_catalog.t("tools.spawn_worker.not_ready", mission_language),
             )
 
         # On a context bleed the brain's action/target belong to the wrong turn
@@ -691,7 +673,7 @@ class SpawnWorkerTool:
         mission_prompt = _build_mission_prompt(
             utterance, raw_action, target, context_hints
         )
-        kontrollierer = self._resolve_kontrollierer()
+        controller = self._resolve_controller()
 
         # Arm the liveness gate BEFORE the first await (the announce publish).
         # `bus.publish` suspends when subscribers are active (live UI/telemetry
@@ -731,7 +713,7 @@ class SpawnWorkerTool:
             #    Listener als JarvisAgentBackgroundCompleted.
             asyncio.create_task(
                 self._background_dispatch(
-                    mission_prompt, utterance, manager, kontrollierer,
+                    mission_prompt, utterance, manager, controller,
                     mission_language=mission_language,
                     # Full turn language (not the coerced mission_language):
                     # a failure readback the background task renders itself
@@ -785,7 +767,7 @@ class SpawnWorkerTool:
         prompt: str,
         utterance: str,
         manager: MissionManager,
-        kontrollierer: Any | None,
+        controller: Any | None,
         *,
         mission_language: str = "en",
         readback_language: str | None = None,
@@ -798,7 +780,7 @@ class SpawnWorkerTool:
         ``utterance`` is the raw user words, kept only for the completion
         event's echo field.
 
-        The manager and kontrollierer are captured at execute-time and
+        The manager and controller are captured at execute-time and
         passed in to avoid a TOCTOU window where the resolver could yield
         a different (or None) value between execute() and the background
         task running.
@@ -807,13 +789,13 @@ class SpawnWorkerTool:
         ``dodaios/ui/web/missions_routes.py:249-252``):
         1. ``manager.dispatch()`` persists the mission as PENDING and
            publishes ``MissionDispatched``.
-        2. ``kontrollierer.run_mission()`` plans + executes it and
+        2. ``controller.run_mission()`` plans + executes it and
            publishes ``MissionApproved`` / ``MissionFailed``, which the
            Voice-Listener turns into a ``JarvisAgentBackgroundCompleted``
            event for TTS readback.
 
         Without step 2 the mission stays PENDING forever and the user
-        gets no voice feedback (BUG-016). When no Kontrollierer is
+        gets no voice feedback (BUG-016). When no Controller is
         available the dispatch still happens — the next app start's
         recovery sweep will mark it as crash-recovered, which is at
         least visible in the UI instead of silently lost. That UI trace
@@ -835,10 +817,10 @@ class SpawnWorkerTool:
                 source_actor="hauptjarvis",
             )
             mission_jobs.linked(job_id, mission_id)
-            if kontrollierer is None:
+            if controller is None:
                 mission_jobs.failed(job_id, "No mission runner is available.")
                 log.warning(
-                    "spawn_worker: mission %s dispatched but no Kontrollierer "
+                    "spawn_worker: mission %s dispatched but no Controller "
                     "available — mission stays PENDING until next app start "
                     "(recovery will mark it crash_recovered)",
                     mission_id,
@@ -855,7 +837,7 @@ class SpawnWorkerTool:
                 return
             # Run the mission. This blocks until APPROVED / FAILED;
             # the Voice-Listener will then publish JarvisAgentBackgroundCompleted.
-            await kontrollierer.run_mission(mission_id)
+            await controller.run_mission(mission_id)
         except asyncio.CancelledError:
             log.info("Agent background dispatch cancelled (app shutdown)")
             mission_jobs.interrupted(job_id, "The dispatch was cancelled.")
@@ -868,7 +850,7 @@ class SpawnWorkerTool:
             )
         finally:
             # Release the liveness gate on EVERY terminal state — success,
-            # kontrollierer-None early return, failure, or shutdown cancel.
+            # controller-None early return, failure, or shutdown cancel.
             # A fast failure must re-open the gate so the user's next request
             # is not falsely suppressed as "already running" (#3). Floor at 0
             # defends against any unpaired decrement.
@@ -878,7 +860,7 @@ class SpawnWorkerTool:
         """Tell the user a promised background task will not deliver.
 
         The ONE exit for every dead end in ``_background_dispatch`` — the crash
-        path and the no-Kontrollierer path alike — so neither can regress into a
+        path and the no-Controller path alike — so neither can regress into a
         bare log line again (AU-11). ``error`` rides the completion event the
         Voice-Listener already publishes for a finished mission, so the readback
         goes through the established path instead of a second mechanism.

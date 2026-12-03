@@ -119,9 +119,11 @@ network.
   address, Back, Forward or Reload holds the next input for at most a second;
   a slow page goes on loading by itself. A new picture goes out when the page
   drew it, not on a fixed beat: up to 30 a second while the person holds
-  control, up to 15 while the page is only watched. In the IDE's Browser tab
-  the wheel scrolls the page under the pointer without a click on it first,
-  unless the assistant is working in the browser.
+  control, up to 15 while the page is only watched. The IDE's Browser tab has a separate Chromium
+  profile in `ide-browser/profile` under the data directory. Typing a public
+  address or search opens that browser on demand. History, page selection,
+  typing and scrolling stay inside the panel. Local development previews
+  load on the viewing device. The assistant retains its own browser.
 - **Agent request.** The lead's `request_browser_takeover(reason)` tool posts
   ONE written card in the lead conversation (never spoken), adds a desktop
   notification and a status-light "needs you" row, shows the reason in the
@@ -246,8 +248,8 @@ Run the deterministic suite with:
 ```
 python -m pytest tests/contract/test_browser_contract.py tests/unit/society/test_browser.py
 ```
-Real-browser tests use JARVIS_BROWSER_TEST_PYTHON and
-JARVIS_BROWSER_TEST_EXECUTABLE to select an isolated verified environment.
-Set JARVIS_BROWSER_SOAK_SECONDS=60 for the longer animation measurement.
-Live model tests additionally require JARVIS_BROWSER_MODEL_TEST=1 and an
+Real-browser tests use DODAIOS_BROWSER_TEST_PYTHON and
+DODAIOS_BROWSER_TEST_EXECUTABLE to select an isolated verified environment.
+Set DODAIOS_BROWSER_SOAK_SECONDS=60 for the longer animation measurement.
+Live model tests additionally require DODAIOS_BROWSER_MODEL_TEST=1 and an
 explicit test data root; they never use real third-party forms.

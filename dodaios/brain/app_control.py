@@ -29,7 +29,7 @@ mask leaves 30+ characters hidden on a real API key, so the preview alone is
 unusable for an attacker — the GitHub/Stripe "last 4" pattern.
 
 Layering note: this is a brain-layer service. It imports the pure-data provider
-catalog (``provider_spec``) and the low-layer config writer / mcp state. The UI
+catalog (``dodaios.providers.catalog``) and the low-layer config writer / mcp state. The UI
 layer (``provider_routes``) imports *down* into this module — never the reverse.
 """
 
@@ -43,7 +43,7 @@ from dodaios.core import config as cfg_mod
 from dodaios.core import runtime_refs
 
 if TYPE_CHECKING:  # annotations only — `from __future__ import annotations` keeps these lazy
-    from dodaios.ui.web.provider_spec import ProviderSpec
+    from dodaios.providers.catalog import ProviderSpec
 
 log = logging.getLogger(__name__)
 
@@ -52,9 +52,9 @@ def _catalog() -> Any:
     """Lazy import of the provider catalog (a brain module must not import the
     UI layer at module-load time — keeps the dependency direction clean and
     avoids any import cycle with ``provider_routes``)."""
-    from dodaios.ui.web import provider_spec
+    from dodaios.providers import catalog
 
-    return provider_spec
+    return catalog
 
 
 def get_spec(provider_id: str) -> Any:
@@ -76,7 +76,7 @@ SWITCHABLE_TIERS: frozenset[str] = frozenset({"brain", "tts", "stt", "subagent"}
 # Whisper off this list.) Lives HERE (not in provider_routes) so every
 # switch path shares the one lock.
 def _spec_local_providers() -> frozenset[str]:
-    from dodaios.ui.web.provider_spec import PROVIDERS
+    from dodaios.providers.catalog import PROVIDERS
 
     return frozenset(s.id for s in PROVIDERS if s.auth_mode == "none")
 
@@ -103,6 +103,7 @@ AUTH_PROVIDER_ALIASES: dict[str, str] = {
     "gemini-live": "gemini-live",
     "grok": "grok",
     "grok-voice": "grok",
+    "grok-realtime": "grok-realtime",
     "openai-realtime": "openai-realtime",
     "openai-live": "openai",
     # Codex-as-brain accepts its dedicated slot OR the general OpenAI key
@@ -234,7 +235,7 @@ def masked_secret_preview(provider_id: str) -> dict[str, Any]:
 # ----------------------------------------------------------------------
 
 
-def local_readiness_error(spec: ProviderSpec) -> str | None:
+def local_readiness_error(spec: ProviderSpec, *, model_override: str | None = None) -> str | None:
     """Why an on-device provider cannot run yet — or ``None`` when it can.
 
     Returns ``None`` for every cloud provider too, so a caller can apply it
@@ -251,7 +252,7 @@ def local_readiness_error(spec: ProviderSpec) -> str | None:
     try:
         from dodaios.speech.local_models import local_status
 
-        state = local_status(getattr(spec, "id", "") or "")
+        state = local_status(getattr(spec, "id", "") or "", model_override=model_override)
     except Exception as exc:  # noqa: BLE001 — an unavailable probe blocks nothing
         log.debug("Local readiness probe failed (%s); treating as not local.", exc)
         return None
@@ -587,7 +588,12 @@ async def apply_provider_switch(
     # through here and only fail later, silently, on the first utterance.
     # Enforced at this one lock so the voice gate, the CLI and the brain tool
     # are covered, not just the REST route.
-    not_installed = local_readiness_error(spec)
+    local_model = None
+    if provider == "faster-whisper":
+        from dodaios.speech.local_models import whisper_card_model
+
+        local_model = whisper_card_model(cfg)
+    not_installed = local_readiness_error(spec, model_override=local_model)
     if not_installed:
         return {
             "ok": False,
@@ -601,7 +607,7 @@ async def apply_provider_switch(
         )
     if tier == "tts":
         return _switch_tts(provider, cfg=cfg, persist=persist, old=old_provider)
-    return _switch_stt(provider, cfg=cfg, persist=persist, old=old_provider)
+    return _switch_stt(provider, cfg=cfg, persist=persist, old=old_provider, model=local_model)
 
 
 async def _switch_brain(
@@ -724,9 +730,19 @@ def _switch_tts(provider: str, *, cfg: Any, persist: bool, old: str | None) -> d
     }
 
 
-def _switch_stt(provider: str, *, cfg: Any, persist: bool, old: str | None) -> dict[str, Any]:
-    persisted = _persist(lambda: _import_writer().set_stt_provider(provider)) if persist else False
+def _switch_stt(
+    provider: str, *, cfg: Any, persist: bool, old: str | None, model: str | None = None
+) -> dict[str, Any]:
+    def save() -> None:
+        writer = _import_writer()
+        if model is not None:
+            writer.set_stt_model(model)
+        writer.set_stt_provider(provider)
+
+    persisted = _persist(save) if persist else False
     _set_in_memory(cfg, ["stt", "provider"], provider)
+    if model is not None:
+        _set_in_memory(cfg, ["stt", "model"], model)
     return {
         "ok": True,
         "tier": "stt",
@@ -876,8 +892,8 @@ async def _switch_subagent(
                 "ok": False,
                 "error_kind": "missing_credential",
                 "error": (
-                    "Grok Build is not connected — sign in with SuperGrok or "
-                    f"X Premium+ (install grok and run grok login), then "
+                    "Grok Build is not connected. Sign in with your Grok or "
+                    f"Cursor account on the API Keys page, then "
                     f"switch the {brand}."
                 ),
             }

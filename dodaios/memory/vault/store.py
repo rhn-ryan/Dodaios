@@ -34,6 +34,7 @@ from dodaios.memory.vault.models import (
     WriteResult,
     content_hash,
 )
+from dodaios.rsi import params
 
 log = logging.getLogger(__name__)
 
@@ -122,6 +123,11 @@ _PROFILE_HEADINGS = {
     "reference": "Where things are",
     "pinned": "Pinned",
 }
+
+
+# The class below defines a method called ``list``, which would shadow the builtin
+# inside its annotations; ``_List`` is the builtin for those.
+_List = list
 
 
 def utc_now() -> str:
@@ -417,10 +423,10 @@ class MemoryVault:
         scope: str | None = None,
         include_closed: bool = False,
         limit: int | None = None,
-    ) -> list[Memory]:
+    ) -> _List[Memory]:
         """Memories, newest first. Current ones only unless asked otherwise."""
-        where: list[str] = []
-        args: list[Any] = []
+        where: _List[str] = []
+        args: _List[Any] = []
         if not include_closed:
             where.append(_CURRENT)
             args.append(self.now())
@@ -438,7 +444,7 @@ class MemoryVault:
             sql += f" LIMIT {int(limit)}"
         return [self._row_to_memory(r) for r in self._db.execute(sql, args)]
 
-    def history(self, memory_id: str) -> list[Memory]:
+    def history(self, memory_id: str) -> _List[Memory]:
         """Every version of a memory, oldest first."""
         ids = self._chain_ids(memory_id)
         found = {m.id: m for m in (self.get(i) for i in ids) if m is not None}
@@ -454,7 +460,7 @@ class MemoryVault:
 
         return sorted(found.values(), key=lambda m: (_depth(m.id), m.recorded_at, m.id))
 
-    def about(self, entity: str, *, include_closed: bool = True) -> list[Memory]:
+    def about(self, entity: str, *, include_closed: bool = True) -> _List[Memory]:
         """Every memory that names an entity, oldest first ("where did I live before?")."""
         rows = self._db.execute(
             f"SELECT {_prefixed()} FROM memory m "  # noqa: S608
@@ -469,7 +475,7 @@ class MemoryVault:
         now = self.now()
         return [m for m in memories if m.is_current(now)]
 
-    def entities(self) -> list[dict[str, Any]]:
+    def entities(self) -> _List[dict[str, Any]]:
         rows = self._db.execute(
             "SELECT e.id, e.name, e.created_at, COUNT(me.memory_id) AS uses FROM entity e "
             "LEFT JOIN memory_entity me ON me.entity_id = e.id GROUP BY e.id ORDER BY e.name"
@@ -484,7 +490,7 @@ class MemoryVault:
         kinds: Sequence[str] | None = None,
         scope: str | None = None,
         include_closed: bool = False,
-    ) -> list[SearchHit]:
+    ) -> _List[SearchHit]:
         """Keyword search with entity and recency boosts. Best hit first.
 
         Each word matches as a prefix, any word may match (OR), and BM25
@@ -496,7 +502,7 @@ class MemoryVault:
             return []
         match = " OR ".join(f'"{t}"*' for t in dict.fromkeys(tokens))
         where = ["memory_fts MATCH ?"]
-        args: list[Any] = [match]
+        args: _List[Any] = [match]
         if not include_closed:
             where.append(_CURRENT)
             args.append(self.now())
@@ -512,30 +518,35 @@ class MemoryVault:
             + " AND ".join(where)
             + " ORDER BY rank LIMIT ?"
         )
-        args.append(max(limit * 4, 20))
+        args.append(max(limit * int(params.get("recall.fetch_factor")), 20))
         try:
             rows = self._db.execute(sql, args).fetchall()
         except sqlite3.OperationalError:
             log.warning("memory vault: search failed for %r", query, exc_info=True)
             return []
         query_words = set(tokens)
-        hits: list[SearchHit] = []
+        entity_boost = float(params.get("recall.entity_boost"))
+        pinned_boost = float(params.get("recall.pinned_boost"))
+        floor = float(params.get("recall.recency_floor"))
+        fade_days = float(params.get("recall.recency_days"))
+        now = self.now()
+        hits: _List[SearchHit] = []
         for row in rows:
             memory = self._row_to_memory(row)
             score = -float(row["rank"])  # bm25 is lower-is-better
             entity_words = {w for e in memory.entities for w in _TOKEN.findall(e.casefold())}
             if entity_words & query_words:
-                score *= 1.5
+                score *= entity_boost
             if memory.pinned:
-                score *= 1.2
-            score *= _recency(memory.recorded_at, self.now())
+                score *= pinned_boost
+            score *= _recency(memory.recorded_at, now, floor=floor, fade_days=fade_days)
             hits.append(SearchHit(memory, score))
         hits.sort(key=lambda h: h.score, reverse=True)
         return hits[:limit]
 
     def profile_selection(
         self, *, max_chars: int = 2400, scope: str | None = None
-    ) -> list[tuple[str, list[Memory]]]:
+    ) -> _List[tuple[str, _List[Memory]]]:
         """Which memories the always-on block holds, as ``(section, memories)``.
 
         Pinned memories first, then the stable kinds in a fixed order. Episodes
@@ -547,10 +558,10 @@ class MemoryVault:
             for m in self.list(scope=scope)
             if m.sensitivity == "normal" and (m.pinned or m.kind in _PROFILE_ORDER)
         ]
-        groups: dict[str, list[Memory]] = {}
+        groups: dict[str, _List[Memory]] = {}
         for m in current:
             groups.setdefault("pinned" if m.pinned else m.kind, []).append(m)
-        sections: list[tuple[str, list[Memory]]] = []
+        sections: _List[tuple[str, _List[Memory]]] = []
         budget = max_chars
         for key in ("pinned", *_PROFILE_ORDER):
             items = sorted(
@@ -563,7 +574,7 @@ class MemoryVault:
             heading = f"{_PROFILE_HEADINGS[key]}:"
             if len(heading) + 1 > budget:
                 break
-            chosen: list[Memory] = []
+            chosen: _List[Memory] = []
             used = len(heading) + 1
             for m in items:
                 line = f"- {m.text}"
@@ -578,7 +589,7 @@ class MemoryVault:
 
     def profile_block(self, *, max_chars: int = 2400, scope: str | None = None) -> str:
         """The always-on summary for the system prompt (see :meth:`profile_selection`)."""
-        lines: list[str] = []
+        lines: _List[str] = []
         for key, memories in self.profile_selection(max_chars=max_chars, scope=scope):
             lines.append(f"{_PROFILE_HEADINGS[key]}:")
             lines.extend(f"- {m.text}" for m in memories)
@@ -618,7 +629,7 @@ class MemoryVault:
             return ""
         return str(detail.get("reason") or "") if isinstance(detail, dict) else ""
 
-    def audit_log(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+    def audit_log(self, *, limit: int | None = None) -> _List[dict[str, Any]]:
         sql = "SELECT seq, at, action, memory_id, detail FROM audit ORDER BY seq"
         if limit:
             sql += f" DESC LIMIT {int(limit)}"
@@ -627,7 +638,7 @@ class MemoryVault:
             r["detail"] = json.loads(r["detail"] or "{}")
         return rows
 
-    def tombstones(self) -> list[dict[str, Any]]:
+    def tombstones(self) -> _List[dict[str, Any]]:
         return [
             dict(r)
             for r in self._db.execute(
@@ -636,7 +647,7 @@ class MemoryVault:
             )
         ]
 
-    def upcoming(self, *, days: int = 14) -> list[Memory]:
+    def upcoming(self, *, days: int = 14) -> _List[Memory]:
         """Current memories that fall due within ``days`` (overdue ones first)."""
         now = self.now()
         horizon = (datetime.fromisoformat(now) + timedelta(days=days)).isoformat(timespec="seconds")
@@ -825,7 +836,7 @@ class MemoryVault:
         # Rows that pointed at a forgotten version keep pointing at nothing.
         self._db.execute("UPDATE memory SET supersedes_id=NULL WHERE supersedes_id=?", (memory_id,))
 
-    def _chain_ids(self, memory_id: str) -> list[str]:
+    def _chain_ids(self, memory_id: str) -> _List[str]:
         if not self.has(memory_id):
             return []
         seen = {memory_id}
@@ -914,12 +925,12 @@ def _prefixed() -> str:
     return ", ".join(f"m.{c.strip()}" for c in _COLUMNS.split(","))
 
 
-def _recency(recorded_at: str, now: str) -> float:
-    """1.0 for today, sliding to 0.7 for memories a few years old."""
+def _recency(recorded_at: str, now: str, *, floor: float = 0.7, fade_days: float = 365.0) -> float:
+    """1.0 for today, sliding to ``floor`` for memories a few years old."""
     try:
         age_days = (
             datetime.fromisoformat(now) - datetime.fromisoformat(recorded_at)
         ).total_seconds() / 86400
     except ValueError:  # an unparsable stamp gets no recency penalty, by design
         return 1.0
-    return 0.7 + 0.3 * math.exp(-max(age_days, 0.0) / 365.0)
+    return floor + (1.0 - floor) * math.exp(-max(age_days, 0.0) / fade_days)

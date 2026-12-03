@@ -12,94 +12,26 @@ import time
 from typing import Any, Literal
 from uuid import uuid4
 
+from dodaios.core.live_config import LiveConfig
 from dodaios.core.paths import user_data_dir
 from dodaios.core.protocols import ContinuousVoiceStart, VoiceStartError
 from dodaios.core.runtime_refs import get_supervisor_tool_gateway
-from dodaios.core.turn_language import resolve_output_language
-from dodaios.live.config import LiveConfig
+from dodaios.core.turn_language import resolve_conversation_language
+from dodaios.i18n.locales import language_name, phrase_locale
+from dodaios.live.announcements import report_for_call, settle_call_playback
+from dodaios.live.identity import _identity
+from dodaios.live.media import handle_device_report
+from dodaios.live.playback_marker import PlaybackMarker
 from dodaios.live.state import LiveLedger, TranscriptFragment
 from dodaios.live.tasks import BackgroundTask, report_prompt
 from dodaios.live.timing import StartupTimings
 from dodaios.live.tools import LiveTools, take_images
 from dodaios.realtime.audio import StreamingPcm16Resampler
+from dodaios.realtime.protocol import PHONE_SURFACE
 
 log = logging.getLogger(__name__)
 _STARTUP_CLOSE_SEND_TIMEOUT_S = 2.0
 _STARTUP_CLOSE_TIMEOUT_S = 5.0
-
-
-def _identity(config: Any) -> str:
-    """Who the assistant is (wake-word name + SOUL.md) and what it remembers.
-
-    ``""`` on an identity fault makes the session config fall back to the
-    nameless directive, so an identity fault never blocks a call.
-    """
-    try:
-        from dodaios.brain.identity import identity_block
-
-        # maintain: the live tool set holds update_soul, so the call itself
-        # keeps SOUL.md current (no separate review call for the character).
-        identity = identity_block(config, maintain=True)
-    except Exception:  # noqa: BLE001 — never block a call on the identity block
-        log.warning("live voice: identity block unavailable", exc_info=True)
-        return ""
-    return identity + _instructions(config) + _memory() + _initiative(config)
-
-
-def _initiative(config: Any) -> str:
-    """The initiative rule and the dated plans it may draw on; ``""`` on a fault.
-
-    A call is short-lived, so the dated plans are read once at its start like
-    the notebooks above (``dodaios.brain.proactivity``).
-    """
-    try:
-        from dodaios.brain import proactivity
-
-        level = proactivity.current_level(config)
-        blocks = [proactivity.directive(level), proactivity.upcoming_block(level)]
-    except Exception:  # noqa: BLE001 — never block a call on the initiative rule
-        log.warning("live voice: initiative rule unavailable", exc_info=True)
-        return ""
-    return "".join("\n\n" + block for block in blocks if block)
-
-
-#: Same cap as the realtime engines' preferences block: a pathological file
-#: must never bloat the session instructions.
-_INSTRUCTIONS_MAX_CHARS = 64_000
-
-
-def _instructions(config: Any) -> str:
-    """The user's standing instructions (``<Name>.md``); ``""`` on a fault.
-
-    The typed brain and the realtime engines already honour this file; a
-    GPT-Live call did not, so the model could neither follow it nor say what
-    was in it when asked (2026-10-02).
-    """
-    try:
-        from dodaios.brain.agent_instructions import render_for_prompt
-
-        block = render_for_prompt(config, max_chars=_INSTRUCTIONS_MAX_CHARS)
-    except Exception:  # noqa: BLE001 — never block a call on the instructions file
-        log.warning("live voice: standing instructions unavailable", exc_info=True)
-        return ""
-    return "\n\n" + block if block else ""
-
-
-def _memory() -> str:
-    """The remember directive and Jarvis' notebooks; ``""`` on a fault.
-
-    A GPT-Live call sees what earlier calls and chats saved to MEMORY.md and
-    USER.md, and saves a new "remember this" while the call runs (through
-    the remember tool) instead of only after it ends.
-    """
-    try:
-        from dodaios.memory.learning.notebook import memory_block
-
-        block = memory_block()
-    except Exception:  # noqa: BLE001 — never block a call on the notebooks
-        log.warning("live voice: memory notebooks unavailable", exc_info=True)
-        return ""
-    return "\n\n" + block if block else ""
 
 
 #: Smallest gap between two live snapshots of one streaming reasoning summary.
@@ -161,7 +93,6 @@ class LiveVoiceSession:
     """Browser route facade, with no dependency on the legacy turn planner."""
 
     is_realtime = True
-    allow_classic_fallback = False
     #: Why the provider refused the start, once it has
     #: (``dodaios.speech.provider_refusal.Refusal``); ``None`` otherwise.
     start_refusal: Any = None
@@ -177,16 +108,21 @@ class LiveVoiceSession:
         bus: Any = None,
         brain: Any = None,
         surface: str = "browser",
+        call_brief: str = "",
         **_kwargs: Any,
     ) -> None:
         self.session_id = session_id
         self._send_binary = send_binary
         self._send_json = send_json
+        self._playback_marker = PlaybackMarker(send_json)
         self._provider = providers[0]
         self._config = config
         self._bus = bus
         self._brain = brain
         self._surface = surface
+        # What the model has to know about the phone call it is in (who is on
+        # the line, why it was placed). Joins the instructions; empty elsewhere.
+        self._call_brief = str(call_brief or "").strip()
         self._connection: Any = None
         self._opening_task: asyncio.Task | None = None
         self._pump_task: asyncio.Task | None = None
@@ -276,11 +212,21 @@ class LiveVoiceSession:
         self._report_response_id = ""
         self._report_timeout: asyncio.TimerHandle | None = None
         self._end_reported = False
-        self._language = resolve_output_language(
-            getattr(config.brain, "reply_language", "auto"),
-            "auto",
-            "",
+        self._conversation_language = ""
+        self._update_user_language("")
+
+    def _update_user_language(self, text: str) -> bool:
+        """Track the person's language independently of the fallback for system phrases."""
+        resolved = resolve_conversation_language(
+            getattr(self._config.brain, "reply_language", "auto"), None, text,
+            conversation_language=self._conversation_language,
         )
+        previous = self._conversation_language
+        self._conversation_language = "" if resolved == "unknown" else resolved
+        self._language = phrase_locale(resolved)
+        if self._tools is not None:
+            self._tools.language = self._language
+        return self._conversation_language != previous
 
     @property
     def _tools(self) -> LiveTools | None:
@@ -296,8 +242,24 @@ class LiveVoiceSession:
 
     @property
     def surface(self) -> str:
-        """Where the call's media lives: ``browser`` (WebView) or ``desktop``."""
+        """Where the call's media lives: ``browser`` (WebView), ``desktop`` or ``phone``."""
         return self._surface
+
+    @property
+    def _shares_desktop_voice(self) -> bool:
+        """Whether this call is the owner's one voice session on this computer.
+
+        A phone call is not: it runs beside whatever the desk is doing, so it
+        never adopts the desktop's session, never holds the one voice slot
+        (``dodaios.live.runtime``), never follows the desk microphone's mute and
+        never takes the desk conversation as its history.
+        """
+        return self._surface != PHONE_SURFACE
+
+    def _claim_voice_slot(self, step: Any) -> None:
+        """Claim or register the one desk voice slot; a phone call takes none."""
+        if self._shares_desktop_voice:
+            step(self)
 
     @property
     def active_provider(self) -> str:
@@ -401,6 +363,7 @@ class LiveVoiceSession:
         The outcome is consumed here, so the speech pipeline never reads it as
         the outcome of an agent reply it handed over.
         """
+        settle_call_playback(self, delivered)
         task, self._task_report_told = self._task_report_told, None
         if task is None:
             return
@@ -564,7 +527,7 @@ class LiveVoiceSession:
         result = dict(task.result or {})
         take_images(result)
         return await self._submit_report(
-            report_prompt(task, result, language=self._language), {"task_report": True}
+            report_prompt(task, result, language=self._conversation_language), {"task_report": True}
         )
 
     def _report_floor(self, kwargs: dict[str, Any]) -> bool:
@@ -761,15 +724,7 @@ class LiveVoiceSession:
         if self._closing:
             return
         kind = message.get("type")
-        if kind == "startup_timing":
-            if self._startup_timing is not None:
-                self._startup_timing.browser(message.get("marks_ms"))
-            return
-        if kind == "media_levels":
-            try:
-                await self._receive_media_levels(message)
-            except Exception:  # noqa: BLE001 — optional UI feedback must not end speech
-                log.warning("Browser media feedback failed; voice remains connected", exc_info=True)
+        if await handle_device_report(self, message):
             return
         if kind == "reconnect_offer" and self._offer_future is not None:
             if message.get("request_id") == self._offer_request and not self._offer_future.done():
@@ -791,6 +746,7 @@ class LiveVoiceSession:
             text = str(message.get("text", ""))[:32000]
             if self._tools is not None:
                 self._tools.user_text = text
+                self._update_user_language(text)
                 self._tools.revision += 1
                 if not self._recovering:
                     self._resume_needs_input = False
@@ -833,6 +789,7 @@ class LiveVoiceSession:
         self._adopt_desktop_session()
         started_at = time.monotonic()
         from dodaios.core.runtime_refs import get_speech_pipeline
+        from dodaios.live.config import build_session_config
 
         anchor = (
             getattr(get_speech_pipeline(), "_voice_start_monotonic", None)
@@ -843,7 +800,7 @@ class LiveVoiceSession:
         profile = getattr(self._config, "live", LiveConfig())
         self._active_model = profile.model
         # Validate before acquiring devices, a durable store or a billed connection.
-        profile.session_config(language=self._language, tools=[])
+        build_session_config(profile, language=self._language, tools=[])
         gateway = get_supervisor_tool_gateway()
         if gateway is None:
             starting = "Dodaios tools are still starting. Try voice again shortly."
@@ -875,11 +832,9 @@ class LiveVoiceSession:
             model_selection=getattr(self, "_tool_model_selection", None),
         )
         self._tools.ask_hangup = self._ask_voice_hangup
-        prompt_language = getattr(self._config.brain, "reply_language", "auto")
-        config = profile.session_config(
-            language=prompt_language,
-            tools=self._tools.declarations(defer_catalog=True),
-            identity=_identity(self._config),
+        config = build_session_config(
+            profile, language=self._conversation_language,
+            tools=self._tools.declarations(defer_catalog=True), identity=_identity(self._config),
         )
         self._base_session_config = config
         offer = str(message.get("webrtc_offer_sdp", ""))
@@ -889,19 +844,17 @@ class LiveVoiceSession:
         try:
             from dodaios.live.runtime import claim
 
-            claim(self.session_id)
+            self._claim_voice_slot(claim)
             self._watch_input_mute()
             await self._send_json({"type": "input_mute", "muted": self._input_muted})
             await self._publish_phase("connecting")
-            from dodaios.live.recovery import seed_messages
-
             # The seed reads the lead's whole endless conversation out of
             # SQLite. On the voice loop — which also serves the web routes —
             # that read froze the app window for ~10 s at every call start
             # (live 2026-11-10). Off the loop it costs nothing visible.
             self._initial_seed = await asyncio.to_thread(self._take_initial_context)
             if self._initial_seed:
-                config["input"] = seed_messages(self._initial_seed, [])
+                config["input"] = self._start_input(self._initial_seed, [])
 
             if self._closing:
                 return
@@ -959,7 +912,7 @@ class LiveVoiceSession:
             )
             from dodaios.live.runtime import register
 
-            register(self)
+            self._claim_voice_slot(register)
             # The started session is the Realtime tab's evidence; its status
             # dot never opens a (billed) session of its own.
             health_ledger.record_success(
@@ -1118,6 +1071,9 @@ class LiveVoiceSession:
         })
         return epoch
 
+    def _is_current_output_caption(self, role: str, epoch: int | None) -> bool:
+        return role == "assistant" and epoch in (None, self._playback_epoch)
+
     async def _speech_timing(self, caption: Any, delta: str, start: object, end: object) -> None:
         from dodaios.live.playback import (
             SpeechTimingFrame,
@@ -1196,25 +1152,30 @@ class LiveVoiceSession:
         except Exception:  # noqa: BLE001 — the start failure still propagates
             log.warning("Live start failure notice could not be sent", exc_info=True)
 
-    def _take_initial_context(self) -> list[dict]:
-        from dodaios.core.runtime_refs import get_brain_manager
+    def _start_input(self, fragments: list[dict], receipts: list[dict]) -> list[dict]:
+        """The earlier conversation, as far as this route may start with it."""
+        from dodaios.live.recovery import seed_messages
 
-        brain = self._brain or get_brain_manager()
-        take = getattr(brain, "take_voice_history_seed", None)
-        if not callable(take):
+        return seed_messages(fragments, receipts)
+
+    def _take_initial_context(self) -> list[dict]:
+        if not self._shares_desktop_voice:
+            # A phone call starts from its brief, never from the desk
+            # conversation (and never consumes the desk's pending seed).
             return []
-        return [
-            {"role": message.role, "delta": str(message.content)}
-            for message in take()
-            if message.role in {"user", "assistant"} and message.content
-        ]
+        from dodaios.core.runtime_refs import get_brain_manager
+        from dodaios.live.history import call_history
+
+        return call_history(self._brain or get_brain_manager())
 
     def _adopt_desktop_session(self) -> None:
+        if not self._shares_desktop_voice:
+            return
         from dodaios.core.runtime_refs import get_speech_pipeline
 
         pipeline = get_speech_pipeline()
         parent_id = getattr(pipeline, "_current_voice_session_id", None)
-        if parent_id and getattr(pipeline, "_active_voice_mode", None) == "realtime":
+        if parent_id:
             self.session_id = str(parent_id)
             self._parent_owned = True
 
@@ -1228,6 +1189,9 @@ class LiveVoiceSession:
 
     def _watch_input_mute(self) -> None:
         """Adopt the current microphone mute and follow it until the call ends."""
+        if not self._shares_desktop_voice:
+            # The desk microphone's mute is not the phone caller's.
+            return
         self._user_muted = _pipeline_input_muted()
         self._input_held = _pipeline_input_held()
         self._input_muted = self._user_muted or self._input_held
@@ -1322,20 +1286,10 @@ class LiveVoiceSession:
                 await self._connection.close()
 
     async def _pump(self) -> None:
+        from dodaios.live.receive import receive_events
+
         try:
-            while not self._closed.is_set():
-                try:
-                    event = await self._connection.receive()
-                except Exception:
-                    # Shutdown is quiet; active failures enter reporting recovery.
-                    if self._closing:
-                        return
-                    self._had_unconfirmed_wire = True
-                    if await self._wait_for_connection():
-                        continue
-                    return
-                self._note_startup_event(event)
-                await self._event(event)
+            await receive_events(self)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1353,7 +1307,7 @@ class LiveVoiceSession:
         finally:
             from dodaios.live.runtime import unregister
 
-            unregister(self.session_id)
+            unregister(self.session_id, owner=self)
             self._notify_ended()
             self._closed.set()
 
@@ -1368,7 +1322,7 @@ class LiveVoiceSession:
             elif kind in {"session.output_transcript.delta", "session.output_transcript.done"}:
                 self._startup_timing.mark("first_output_transcript")
 
-    async def _event(self, event: dict) -> None:
+    async def _event(self, event: dict, *, caption_epoch: int | None = None) -> None:
         assert self._ledger is not None and self._tools is not None
         kind = event.get("type", "")
         self._note_startup_event(event)
@@ -1398,7 +1352,7 @@ class LiveVoiceSession:
             current = fragment.end_ms >= self._last_end[role]
             self._last_end[role] = max(self._last_end[role], fragment.end_ms)
             if role == "user" and current:
-                self._tools.user_text = self._captions[role]
+                self._tools.note_user_caption(self._captions[role], caption.segment_id)
                 # "Mhm" while Jarvis works is not a new request; counting it
                 # discarded running actions as superseded (live 2026-10-01).
                 if _says_something(delta):
@@ -1419,7 +1373,7 @@ class LiveVoiceSession:
                     "end_ms": fragment.end_ms,
                 }
             )
-            if role == "assistant" and current:
+            if current and self._is_current_output_caption(role, caption_epoch):
                 await self._speech_timing(
                     caption, delta, event.get("start_ms"), event.get("end_ms")
                 )
@@ -1575,13 +1529,7 @@ class LiveVoiceSession:
         kind = event.get("type")
         delegation = str(envelope.get("delegation_id", ""))
         if kind == "response.created":
-            self._language = resolve_output_language(
-                getattr(self._config.brain, "reply_language", "auto"),
-                "auto",
-                self._tools.user_text,
-                conversation_language=self._language,
-            )
-            self._tools.language = self._language
+            self._update_user_language(self._tools.user_text)
             self._response_id = str(event["response"]["id"])
             self._response_revisions[self._response_id] = self._tools.revision
             self._delegation_responses[delegation] = self._response_id
@@ -1738,7 +1686,7 @@ class LiveVoiceSession:
             log.exception("Live tool-result delivery failed; receipt retained")
 
     async def _recover(self) -> bool:
-        from dodaios.live.recovery import connection_permit, seed_messages
+        from dodaios.live.recovery import connection_permit
 
         if (
             self._closing
@@ -1768,7 +1716,7 @@ class LiveVoiceSession:
             await asyncio.sleep(delay)
             await connection_permit()
             fragments = await asyncio.to_thread(self._ledger.transcript, self.session_id)
-            history = seed_messages(self._initial_seed + fragments, receipts)
+            history = self._start_input(self._initial_seed + fragments, receipts)
             self._timeline_offset = max(self._last_end.values()) + 1
             self._past_voice_seconds = self._voice_seconds
             self._wire_seconds = 0.0
@@ -1925,6 +1873,8 @@ class LiveVoiceSession:
         config["instructions"] += (
             " Reconnected; earlier receipts stay valid. Wait for the user before any task."
         )
+        if name := language_name(self._conversation_language):
+            config["instructions"] += f" The current conversation language is {name}."
         offer = ""
         if self._using_webrtc:
             self._offer_request = str(uuid4())
@@ -1992,30 +1942,24 @@ class LiveVoiceSession:
     ) -> bool:
         if not self.is_active:
             return False
-        if str(report or "").strip():
-            return await self._deliver_report(text, str(report), kwargs)
+        report = report_for_call(text, report, self._conversation_language, kwargs.get("language"))
+        if report:
+            return await self._deliver_report(text, report, kwargs)
         await self._connection.send(
             {"type": "session.commentary.append", "delegation_id": None, "content": text[:1000]}
         )
         return True
 
     async def _deliver_report(self, text: str, report: str, kwargs: dict[str, Any]) -> bool:
-        """Let the reasoning backend think about an agent's report, then speak.
-
-        A report is not a line to relay: the backend is given the full text and
-        works out what the user needs to hear (``report_prompt``). Refused while
-        a turn is in flight — the caller parks it and retries at the next
-        boundary — so it never talks over the user or a running answer.
-        """
+        """Render a report in the call language when the user has left the floor open."""
         if not self._report_floor(kwargs):
             return False
         from dodaios.realtime.report_prompt import report_update_prompt
 
-        language = str(kwargs.get("language") or self._language)
         prompt = report_update_prompt(
             text,
             report,
-            language=language,
+            language=self._conversation_language or str(kwargs.get("language") or self._language),
             kind=str(kwargs.get("spoken_kind") or "completion"),
         )
         return await self._submit_report(prompt, kwargs)
@@ -2026,7 +1970,7 @@ class LiveVoiceSession:
         ``kwargs["task_report"]`` marks a background task's own receipt: the
         model may then finish what the user had waiting on it.
         """
-        del kwargs  # the backend of this wire always holds its tools
+        self._call_report = kwargs.get("call_report")
         # Marked before the wire: the model's answer can arrive while the
         # send is still being awaited, and must count as this report's.
         self._report_sent()
@@ -2181,7 +2125,7 @@ class LiveVoiceSession:
         self._clear_media_levels()
         from dodaios.live.runtime import unregister
 
-        unregister(self.session_id)
+        unregister(self.session_id, owner=self)
         self._closing = True
         self._notify_ended()
         opening = self._opening_task
@@ -2222,31 +2166,10 @@ class LiveVoiceSession:
             await asyncio.gather(self._pump_task, return_exceptions=True)
         if self._ledger is not None:
             if self._bus is not None:
-                from dodaios.core.events import (
-                    BrainTurnCompleted,
-                    VoiceSessionEnded,
-                    VoiceTurnCompleted,
-                )
+                from dodaios.core.events import BrainTurnCompleted, VoiceSessionEnded
+                from dodaios.live.recording import archive_turn
 
-                fragments = await asyncio.to_thread(self._ledger.transcript, self.session_id)
-                text = {
-                    role: "".join(f["delta"] for f in fragments if f["role"] == role)
-                    for role in ("user", "assistant")
-                }
-                if text["user"] or text["assistant"]:
-                    await self._bus.publish(
-                        VoiceTurnCompleted(
-                            session_id=self.session_id,
-                            turn_id=self._archive_turn_id,
-                            user_text=text["user"],
-                            jarvis_text=text["assistant"],
-                            user_lang=self._language,
-                            jarvis_lang=self._language,
-                            provider=self.active_provider,
-                            model=self._active_model,
-                            tier="realtime",
-                        )
-                    )
+                await archive_turn(self)
                 await self._bus.publish(
                     BrainTurnCompleted(
                         provider=self.active_provider,

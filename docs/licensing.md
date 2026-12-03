@@ -1,64 +1,38 @@
 # Licensing
 
-## Current: Apache License 2.0
+## Apache License 2.0 starting with 5.8.0
 
-Dodaios project code is licensed under the
-[Apache License 2.0](../LICENSE), with the attribution notice in
-[`NOTICE`](../NOTICE), starting with version 2.0.0. Third-party code, fonts,
-models, images, and native libraries retain their own licenses.
+Dodaios is distributed under the [Apache License, Version 2.0](../LICENSE)
+starting with version 5.8.0. See [NOTICE](../NOTICE) for attribution.
+Third-party code, fonts, models, images, and native libraries retain their
+own licenses and notices. The [trademark policy](legal/TRADEMARK.md) covers
+the project name and logo.
 
-## Released 1.x stays MIT, permanently
+## Release history
 
-Every release up to and including 1.6.0 was published under the MIT License and
-remains MIT. That cannot be revoked: a copy obtained under MIT keeps those
-rights forever, including the right to fork it. The text those releases shipped
-with is still in the history — `git show v1.6.0:LICENSE`.
+| Releases | License |
+|----------|---------|
+| up to and including 1.6.0 | MIT License |
+| 2.0.0 up to and including 5.6.0 | Apache License 2.0 |
+| 5.7.0 | MIT License |
+| 5.8.0 onward | Apache License 2.0 |
 
-## Why Apache 2.0
+Copies of earlier releases retain the terms they were published under. The
+original texts are in the release tags: `git show v1.6.0:LICENSE`,
+`git show v5.6.0:LICENSE`, and `git show v5.7.0:LICENSE`. The
+[v5.7.0 MIT notice](legal/LICENSE-MIT-5.7.0.txt) accompanies material
+previously distributed under MIT. Archived posts and release announcements
+describe the releases available when they were published.
 
-Apache 2.0 permits use, modification, and distribution, including commercial
-distribution, subject to its conditions. This describes the project code;
-bundled dependencies can impose additional obligations.
+## Redistribution and contributions
 
-- **An explicit patent grant** (§3). Every contributor grants users a license to
-  applicable patent claims described in the license. Section 3 terminates
-  that grant for the work if the recipient brings the specified patent
-  infringement litigation. MIT contains no equivalent express patent grant.
-- **A trademark carve-out** (§6). The license covers the code and not the name
-  or the logo, in writing. Ours already lives in
-  [`TRADEMARK.md`](../TRADEMARK.md); Apache 2.0 makes it a license term.
-- **Stated redistribution duties** (§4). Pass on the license, keep the notices,
-  carry the `NOTICE` file, mark the files you changed. MIT also requires
-  preservation of its copyright and permission notice.
-
-## What it means for you
-
-- **Users:** nothing to do. The freedoms are the same, and you gain a patent
-  license you did not have before.
-- **Forks and redistributors:** anything you took under 1.x stays MIT. From
-  2.0 on, ship `LICENSE` and `NOTICE` with your copies and mark the files you
-  modified.
-- **Contributors:** by opening a pull request you agree your work is licensed to
-  the project under the Apache License 2.0, per §5 of the License.
-
-## What does NOT need changing
-
-A license change applies going forward. It does not make past statements wrong,
-and it creates no duty to hunt them down:
-
-- **Videos, talks, streams, and old posts that say "MIT".** They described the
-  releases that existed when they were recorded, and for those releases the
-  statement is still true. Leave them up. Adding a line to the description of
-  the most-watched ones ("from 2.0 on: Apache 2.0") is courtesy, not a
-  correction — taking them offline would look like something was wrong when
-  nothing was.
-- **Anything already downloaded, forked, or vendored.** It stays MIT, and no
-  one has to be told.
-- **Blog posts, press coverage, and third-party listings.** Not yours to fix.
-
-What does have to be current is anything that states the license **as of
-today**: this repository, package listings, app-store
-descriptions, and pinned posts. Those are the checklist below.
+- For releases under Apache 2.0, follow section 4: include the license, retain
+  applicable notices, carry the attribution from `NOTICE`, and mark modified
+  files. Preserve any other applicable notices, including the MIT copyright and
+  permission notices for material from v5.7.0.
+- Submit new contributions under Apache 2.0. Identify separately licensed
+  material when submitting it and include the applicable notices. Existing
+  contributions retain the terms under which they were granted.
 
 ## Third-party components
 
@@ -114,15 +88,14 @@ commercial exceptions require the applicable grant, not only a package label
 or a link to a vendor's sales page. Public source for this project alone is
 not a substitute for the corresponding source of bundled third-party binaries.
 
-The [v2.9.0 artifact inspection](legal/distribution-audit-2026-10-08.md)
+The [v2.9.0 artifact inspection](https://github.com/Dodaios/Dodaios/blob/d67b631e6c17cdfe1fd86c1ccc3e44572791c51f/docs/legal/distribution-audit-2026-10-08.md)
 records verified Windows and Linux package identities, observed components,
 missing notices, and the limits of that inspection.
 
 ### Adapted source
 
-The bundled Silero VAD model (`dodaios/assets/vad/`) carries its own MIT license
-from its own authors and keeps it — the switch does not touch it, and no
-dependency's terms change either. Nothing is relicensed by being included here.
+The bundled Silero VAD model (`dodaios/assets/vad/`) retains its authors'
+MIT license.
 
 The Agentic IDE thread work log contains portions adapted from
 [T3 Code](https://github.com/pingdotgg/t3code) @ `e22c880`, MIT License,
@@ -142,6 +115,14 @@ and `fileIcon.ts`) contain SVG symbols and file-name rules copied from
 Apache License 2.0, Copyright 2025 Pierre Computer Company, full text in
 [`third_party/pierre-trees/LICENSE`](../third_party/pierre-trees/LICENSE), plus a
 colour table adapted from T3 Code @ `31f9d83` under the MIT license above.
+
+The files and folders a thread's answer names are drawn as file references
+(`dodaios/ui/web/frontend/src/components/agentchat/FileRefChip.tsx` and
+`fileRefs.ts`), and a path that is not in the thread's folder as written is
+looked up in the project (`components/agentic/threads/projectPathMatch.ts`).
+The reference's look, its label rules and the lookup rules are adapted from
+T3 Code @ `2c4310eb` under the MIT license above; each file names its source
+in a header comment.
 
 A few well-separated portions of NousResearch/hermes-agent (MIT, Copyright (c)
 2025 Nous Research) are adapted into the agent code. Each adapted block names

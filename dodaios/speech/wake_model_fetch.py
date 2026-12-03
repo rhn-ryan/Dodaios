@@ -66,15 +66,15 @@ VOSK_MODELS: dict[str, VoskModelSpec] = {
 
 
 def vosk_lang_for(language: str | None) -> str:
-    """Normalize a config language ('de-DE', 'auto', None) to a supported key."""
-    lang = (language or "").strip().lower().split("-")[0]
+    """Normalize a config language ('de-DE', 'de_DE', 'auto', None) to a supported key."""
+    lang = (language or "").strip().lower().replace("_", "-").split("-")[0]
     return lang if lang in VOSK_MODELS else _DEFAULT_LANG
 
 
 def _normalized_membership_key(language: Any) -> str:
     """First BCP-47 segment, lowercased -- '' when ``language`` isn't a usable str."""
     try:
-        return (language or "").strip().lower().split("-")[0]
+        return (language or "").strip().lower().replace("_", "-").split("-")[0]
     except Exception:  # noqa: BLE001 - a weird non-str value is just "no signal"
         return ""
 
@@ -120,7 +120,7 @@ def resolve_wake_language(cfg: Any) -> str:
 
 def _models_root(data_dir: str | None) -> Path:
     """Use the same data root as runtime wake-plan selection."""
-    from dodaios.speech.wake_constants import _vosk_models_root
+    from dodaios.core.wake_constants import _vosk_models_root
 
     return _vosk_models_root(data_dir)
 

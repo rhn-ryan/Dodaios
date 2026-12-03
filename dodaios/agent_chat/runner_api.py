@@ -46,7 +46,7 @@ from dodaios.agent_chat.tools import (
     shell_label,
     summarize_call,
 )
-from dodaios.brain.assistant_name import DEFAULT_ASSISTANT_NAME
+from dodaios.core.branding import DEFAULT_ASSISTANT_NAME
 from dodaios.core.protocols import BrainDelta, BrainMessage, BrainRequest
 from dodaios.core.response_style import CONVERSATIONAL_RESPONSE_STYLE
 
@@ -167,6 +167,10 @@ class TurnHandle:
     gateway_only: bool = False
     output_language: str = ""
     goal_turn: bool = False
+    #: The id of the agent that opened this coding thread (the lead, a society
+    #: agent), empty when the person did. Such a thread takes work orders, and
+    #: its agent gets the standing rules for them (``dodaios.briefs.standing``).
+    opened_by: str = ""
     control_service: Any = None
     #: A continuation keeps the turn's already resolved language and identity.
     continuation: bool = False
@@ -179,6 +183,8 @@ class TurnHandle:
     #: the session keeps it even when the turn never reaches its end (a
     #: reboot, a crash). ``None``: only the turn's return value carries it.
     on_conversation: Callable[[str], None] | None = None
+    #: The phone reply style, carried as system context by the brain runner.
+    channel_style: str = ""
 
 
 async def _plain_images(handle: TurnHandle, brain: Any) -> tuple[Any, ...]:
@@ -193,6 +199,14 @@ async def _plain_images(handle: TurnHandle, brain: Any) -> tuple[Any, ...]:
 
 
 # ------------------------------------------------------------ history
+
+
+def _separate_reply(payload: dict[str, Any]) -> str:
+    from dodaios.agent_chat.side_threads import replay
+
+    if payload.get("kind") == "call_message":
+        return str(payload.get("text") or "")
+    return replay(payload)
 
 
 def messages_from_events(
@@ -252,9 +266,9 @@ def messages_from_events(
             if text:
                 out.append(BrainMessage(role="assistant", content=text))
             continue
-        if kind == "notice" and payload.get("kind") == _side_threads.FINISHED:
-            # What the person asked, and was answered, beside a running request.
-            text = _side_threads.replay(payload)
+        if kind == "notice" and payload.get("kind") in (_side_threads.FINISHED, "call_message"):
+            # An independent answer beside a running request or spoken conversation.
+            text = _separate_reply(payload)
             if text:
                 flush()
                 out.append(BrainMessage(role="assistant", content=text))

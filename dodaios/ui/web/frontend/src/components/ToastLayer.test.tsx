@@ -2,13 +2,18 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useI18nStore } from "@/i18n";
+import { useAssistantPanelStore } from "@/store/assistantPanel";
 import { useEventStore } from "@/store/events";
+import { useHomeStore } from "@/store/home";
 import { useNodePeek } from "@/store/nodePeek";
+import { useNativeBrowserArea } from "@/components/agentic/sidePanel/browser/nativeBrowserArea";
 import { ToastLayer } from "./ToastLayer";
 
 beforeEach(() => {
   useI18nStore.getState().setUi("en", { push: false });
   useEventStore.setState({ toasts: [] });
+  useHomeStore.setState({ agentChatId: null });
+  useAssistantPanelStore.setState({ open: false });
   useNodePeek.setState({ peek: null, touched: {} });
 });
 
@@ -18,9 +23,15 @@ afterEach(() => {
 });
 
 describe("ToastLayer", () => {
-  it("stands beside the conversation's right-hand panel instead of over it", () => {
+  it("stands beside the conversation's right-hand panel only while it is open", () => {
     useEventStore.setState({ activeSection: "chats" });
     render(<ToastLayer />);
+    expect(screen.getByTestId("toast-layer").className).not.toContain("lg:right-[336px]");
+    act(() => useAssistantPanelStore.setState({ open: true }));
+    expect(screen.getByTestId("toast-layer").className).toContain("lg:right-[336px]");
+    act(() => useHomeStore.setState({ agentChatId: "agent-1" }));
+    expect(screen.getByTestId("toast-layer").className).not.toContain("lg:right-[336px]");
+    act(() => useHomeStore.setState({ agentChatId: null }));
     expect(screen.getByTestId("toast-layer").className).toContain("lg:right-[336px]");
     act(() => useEventStore.setState({ activeSection: "agentic-ide" }));
     expect(screen.getByTestId("toast-layer").className).not.toContain("lg:right-[336px]");
@@ -28,6 +39,7 @@ describe("ToastLayer", () => {
 
   it("makes way for the node window: toasts under its title row, standing notices held back", () => {
     useEventStore.setState({ activeSection: "chats" });
+    useAssistantPanelStore.setState({ open: true });
     render(<ToastLayer><p data-testid="standing-notice">Connection expired</p></ToastLayer>);
     expect(screen.getByTestId("standing-notice")).toBeTruthy();
     expect(screen.getByTestId("toast-layer").getAttribute("data-under-node-window")).toBeNull();
@@ -121,6 +133,31 @@ describe("ToastLayer placement", () => {
 
     expect(container.querySelector("[role=status]")).toBeNull();
     expect(document.body.querySelector(":scope > div.fixed.z-\\[115\\] [role=status]")).not.toBeNull();
+  });
+});
+
+describe("ToastLayer beside the native browser panel", () => {
+  afterEach(() => {
+    cleanup();
+    act(() => useNativeBrowserArea.setState({ areas: {} }));
+  });
+
+  it("stands left of a browser panel on the right side", () => {
+    const width = window.innerWidth;
+    act(() => useNativeBrowserArea.getState().setArea("ide", { left: width - 500, top: 40, right: width, bottom: 900 }));
+    render(<ToastLayer />);
+    const layer = document.body.querySelector<HTMLElement>("[data-testid=toast-layer]")!;
+    expect(layer.style.right).toBe(`${500 + 16}px`);
+    expect(layer.hasAttribute("data-hides-native-browser")).toBe(false);
+  });
+
+  it("asks the browser to step back when no room is left beside it", () => {
+    const width = window.innerWidth;
+    act(() => useNativeBrowserArea.getState().setArea("ide", { left: 50, top: 40, right: width, bottom: 900 }));
+    render(<ToastLayer />);
+    const layer = document.body.querySelector<HTMLElement>("[data-testid=toast-layer]")!;
+    expect(layer.getAttribute("data-hides-native-browser")).toBe("true");
+    expect(layer.style.right).toBe("");
   });
 });
 

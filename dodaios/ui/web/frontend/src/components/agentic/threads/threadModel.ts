@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useSyncExternalStore } from "react";
 import type { AgentChatSession } from "@/lib/agentChatApi";
 import type { IdeProject } from "@/lib/agenticIdeApi";
 import { createAgentChatStore, type ProviderOption } from "@/store/agentChat";
@@ -42,12 +42,24 @@ export const THREAD_PROJECT_DRAG_MIME = "application/x-jarvis-thread-project";
  */
 let draggedThreadId: string | null = null;
 
+const draggedThreadListeners = new Set<() => void>();
+
 export function setDraggedThread(sessionId: string | null): void {
+  if (draggedThreadId === sessionId) return;
   draggedThreadId = sessionId;
+  for (const listener of draggedThreadListeners) listener();
 }
 
 export function draggedThread(): string | null {
   return draggedThreadId;
+}
+
+/** The thread being dragged right now, for a view that shows where it can be dropped. */
+export function useDraggedThread(): string | null {
+  return useSyncExternalStore((listener) => {
+    draggedThreadListeners.add(listener);
+    return () => { draggedThreadListeners.delete(listener); };
+  }, draggedThread);
 }
 
 /** How a row in the thread list reads at a glance. */
@@ -140,11 +152,12 @@ export function threadOrderMs(session: Pick<AgentChatSession, "updated_ms" | "la
   return session.last_message_ms || session.updated_ms;
 }
 
-/** Every project's threads, newest message first. Threads outside every project are left out. */
+/** Every project's threads, newest first until the person sets a manual order. */
 export function threadsByProject(
   sessions: readonly AgentChatSession[],
   projects: readonly IdeProject[],
   projectOf: Readonly<Record<string, string>>,
+  threadOrder: Readonly<Record<string, readonly string[]>> = {},
 ): Map<string, AgentChatSession[]> {
   const out = new Map<string, AgentChatSession[]>();
   for (const session of sessions) {
@@ -154,7 +167,11 @@ export function threadsByProject(
     if (list) list.push(session);
     else out.set(projectId, [session]);
   }
-  for (const list of out.values()) list.sort((a, b) => threadOrderMs(b) - threadOrderMs(a));
+  for (const [projectId, list] of out) {
+    // New threads enter above the saved ones in activity order.
+    const rank = new Map(threadOrder[projectId]?.map((id, index) => [id, index]));
+    list.sort((a, b) => (rank.get(a.session_id) ?? -1) - (rank.get(b.session_id) ?? -1) || threadOrderMs(b) - threadOrderMs(a));
+  }
   return out;
 }
 

@@ -10,8 +10,9 @@ complete notices of the packages that actually contribute code or assets.
 T3 Code adapted portions
 
 Source: https://github.com/pingdotgg/t3code
-Pinned revisions: 31f9d83 and e22c880.
-Applies to the file-icon tables and sprite, work-log presentation, and shine CSS.
+Pinned revisions: 31f9d83, e22c880 and 2c4310eb.
+Applies to the file-icon tables and sprite, work-log presentation, shine CSS,
+and the file references in thread answers with their project lookup.
 Modified files retain their upstream attribution and describe the changes.
 
 MIT License
@@ -572,11 +573,3 @@ been removed. The app now draws those marks from the ledgered src/assets files
 above, unmodified; single-colour marks render in neutral monochrome. Vendor
 names and trademarks belong to their owners.
 
-----------------------------------------------------------------------
-
-Verse sound effects
-
-The recordings under public/verse/audio come from Freesound.org and the
-Kenney.nl Impact Sounds and RPG Audio packs, all released under CC0 1.0
-(https://creativecommons.org/publicdomain/zero/1.0/). Each source, its
-author and page are listed in public/verse/audio/CREDITS.md.

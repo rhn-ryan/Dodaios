@@ -1,6 +1,7 @@
 /* The agent's presence over a node being built, and the quiet skeletons shown
-   while a node's editor loads. Colours come from the --presence-* tokens in
-   index.css (black and white in both themes); docs/node-live-build.md. */
+   while a node's editor loads. The arrow is the shared AgentArrow (dark, white
+   rim, a glow in the signal colour); the frame and the skeletons come from the
+   --presence-* tokens in index.css. docs/node-live-build.md. */
 
 .live-presence {
   position: absolute;
@@ -9,7 +10,7 @@
   overflow: hidden;
   pointer-events: none;
   opacity: 0;
-  transition: opacity 300ms ease-out;
+  transition: opacity 200ms ease-out;
 }
 
 .live-presence[data-visible="true"] {
@@ -17,9 +18,7 @@
 }
 
 .live-presence-frame,
-.live-presence-tag,
-.live-presence-cursor,
-.live-presence-pill {
+.live-presence-cursor {
   position: absolute;
   left: 0;
   top: 0;
@@ -37,77 +36,187 @@
   opacity: 1;
 }
 
-.live-presence-tag {
-  max-width: 220px;
-  overflow: hidden;
-  padding: 1px 8px;
-  border-radius: 999px;
-  background: hsl(var(--presence-ink));
-  color: hsl(var(--presence-on-ink));
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 17px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
+/* The cursor stands at its arrow's tip; the tag rides with it. Nothing shows
+   before the player has put it on something written. */
 .live-presence-cursor {
   width: 0;
   height: 0;
-}
-
-.live-presence-cursor svg {
-  display: block;
-  overflow: visible;
-  /* The arrow's tip (7.2, 2.4 in its own pixels) is the point it stands on. */
-  transform: translate(-7.2px, -2.4px) scale(0.62);
-  transform-origin: 7.2px 2.4px;
-}
-
-.live-presence-cursor path {
-  fill: hsl(var(--presence-ink));
-  stroke: hsl(var(--presence-on-ink));
-}
-
-.live-presence-pill {
-  display: inline-flex;
-  max-width: 280px;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 9px;
-  border: 1px solid hsl(var(--presence-ink) / 0.16);
-  border-radius: 999px;
-  background: hsl(var(--presence-pill-bg));
-  color: hsl(var(--presence-pill-ink));
-  font-size: 11.5px;
-  line-height: 18px;
-  white-space: nowrap;
-  opacity: 0;
+  opacity: 1;
   transition: opacity 200ms ease-out;
 }
 
-.live-presence-pill > span:last-child {
+.live-presence[data-placed="false"] .live-presence-cursor {
+  opacity: 0;
+}
+
+/* The arrow's box: its tip (3, 2.5 in its own pixels, AgentArrow) is the point
+   the cursor stands on. The art wrapper takes the arrival and the shake; the
+   arrow inside it leans as it travels (the player sets its rotation). */
+.live-presence-art,
+.live-presence-arrow {
+  position: absolute;
+  left: -3px;
+  top: -2.5px;
+  transform-origin: 3px 2.5px;
+}
+
+.live-presence-arrow {
+  left: 0;
+  top: 0;
+  will-change: transform;
+}
+
+/* It arrives out of a soft blur, a little small, when it is first placed. */
+.live-presence[data-placed="true"] .live-presence-art {
+  animation: live-presence-arrive 260ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes live-presence-arrive {
+  from { opacity: 0; transform: scale(0.45); filter: blur(4px); }
+  to { opacity: 1; transform: scale(1); filter: blur(0); }
+}
+
+/* Where it lands on a new block, a ring opens in the glow's colour (the player plays it). */
+.live-presence-ring {
+  position: absolute;
+  left: -16px;
+  top: -16px;
+  width: 32px;
+  height: 32px;
+  border: 2.5px solid hsl(var(--agent-glow, var(--accent)));
+  border-radius: 50%;
+  background: hsl(var(--agent-glow, var(--accent)) / 0.18);
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Out of view, the cursor is not drawn at the edge: a chip there points to the work. */
+.live-presence:is([data-offscreen="up"], [data-offscreen="down"], [data-offscreen="left"], [data-offscreen="right"]) .live-presence-cursor {
+  opacity: 0;
+  transition-duration: 120ms;
+}
+
+.live-presence-edge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: none;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px 3px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: #0a0a0a;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.25), 0 0 0 1px rgb(255 255 255 / 0.9), 0 0 12px hsl(var(--agent-glow, var(--accent)) / 0.45);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  pointer-events: auto;
+  cursor: pointer;
+  will-change: transform;
+}
+
+.live-presence[data-visible="true"] .live-presence-edge:is([data-side="up"], [data-side="down"], [data-side="left"], [data-side="right"]) {
+  display: inline-flex;
+  animation: live-presence-edge-in 180ms ease-out;
+}
+
+.live-presence-edge svg {
+  flex: none;
+}
+
+.live-presence-edge[data-side="up"] svg { transform: rotate(180deg); }
+.live-presence-edge[data-side="left"] svg { transform: rotate(90deg); }
+.live-presence-edge[data-side="right"] svg { transform: rotate(-90deg); }
+
+@keyframes live-presence-edge-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* The name tag hangs under the tip, its corner nearest the arrow drawn sharp. */
+.live-presence-tag {
+  position: absolute;
+  left: 12px;
+  top: 17px;
+  display: inline-flex;
+  max-width: 260px;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 3px 10px 10px 10px;
+  background: #0a0a0a;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.25), 0 0 0 1px rgb(255 255 255 / 0.9);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+/* Near the right edge the tag hangs left of the arrow; near the foot, above it. */
+.live-presence-tag[data-side="left"] {
+  left: auto;
+  right: 6px;
+  border-radius: 10px 3px 10px 10px;
+}
+
+.live-presence-tag[data-vside="up"] {
+  top: auto;
+  bottom: 8px;
+  border-radius: 10px 10px 10px 3px;
+}
+
+.live-presence-tag[data-side="left"][data-vside="up"] {
+  border-radius: 10px 10px 3px 10px;
+}
+
+.live-presence-name,
+.live-presence-status {
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.live-presence[data-phase="thinking"][data-building="true"] .live-presence-pill {
-  opacity: 1;
+.live-presence-status {
+  display: none;
 }
 
-.live-presence-dot {
-  width: 5px;
-  height: 5px;
-  flex: none;
-  border-radius: 50%;
-  background: currentColor;
-  animation: live-presence-breathe 1.6s ease-in-out infinite;
+/* Between edits the tag says what the agent is doing, under a slow sheen. */
+.live-presence[data-phase="thinking"][data-building="true"] .live-presence-name {
+  display: none;
 }
 
-@keyframes live-presence-breathe {
-  0%,
-  100% { opacity: 0.35; }
-  50% { opacity: 1; }
+.live-presence[data-phase="thinking"][data-building="true"] .live-presence-status {
+  display: block;
+  background: linear-gradient(
+    90deg,
+    rgb(255 255 255 / 0.55) 0%,
+    rgb(255 255 255) 50%,
+    rgb(255 255 255 / 0.55) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: live-presence-sheen 1.45s linear infinite;
+}
+
+@keyframes live-presence-sheen {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-presence[data-phase="thinking"][data-building="true"] .live-presence-status {
+    animation: none;
+    background: none;
+    color: #ffffff;
+  }
+
+  .live-presence[data-placed="true"] .live-presence-art {
+    animation: none;
+  }
 }
 
 /* --- skeletons ------------------------------------------------------------ */

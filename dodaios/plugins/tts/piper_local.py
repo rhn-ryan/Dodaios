@@ -169,7 +169,11 @@ class PiperLocalTTS:
         if requested in installed:
             return requested
 
-        language = (language_code or "").strip().lower().split("-", 1)[0]
+        raw_lang = (language_code or "").strip().lower().replace("_", "-")
+        if raw_lang in ("", "auto", "automatic", "unknown", "und"):
+            language = ""
+        else:
+            language = raw_lang.split("-", 1)[0]
         candidates = [
             model_id
             for model_id, bundle in installed.items()
@@ -194,8 +198,9 @@ class PiperLocalTTS:
         """Installed voices, optionally filtered by language."""
         installed = self._installed_voices()
         if language:
-            short = language.lower().split("-", 1)[0]
-            return [m for m, b in installed.items() if b.language == short]
+            short = language.strip().lower().replace("_", "-").split("-", 1)[0]
+            if short and short not in ("auto", "automatic", "unknown", "und"):
+                return [m for m, b in installed.items() if b.language == short]
         return list(installed)
 
     # -- engine -------------------------------------------------------------
@@ -267,6 +272,8 @@ class PiperLocalTTS:
         Reject unknown IPA characters rather than emitting silent audio.
         This synchronous helper runs in the existing synthesis worker thread.
         """
+        from dodaios.core.process_utils import NO_WINDOW_CREATIONFLAGS
+
         language = language_code.lower().replace("_", "-")
         voice_language = language.split("-", 1)[0]
         if shutil.which("espeak-ng") is None:
@@ -279,6 +286,8 @@ class PiperLocalTTS:
             input=text,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            creationflags=NO_WINDOW_CREATIONFLAGS,
             timeout=15,
             check=True,
         )
@@ -461,7 +470,8 @@ class PiperLocalTTS:
                         if rate <= 0:
                             raise RuntimeError("Cannot insert speech pause without sample rate.")
                         _put(bytes(int(rate * pause_ms / 1000) * 2))
-            except Exception as exc:  # noqa: BLE001 - forwarded to async owner
+            except Exception as exc:  # broad-except: forwarded to async owner
+                log.debug("_generate: forwarded to async owner", exc_info=True)
                 failure.append(exc)
             finally:
                 _put(end)
@@ -517,7 +527,7 @@ class PiperLocalTTS:
             return
         try:
             await self._engine_for(model_id)
-        except Exception as exc:  # noqa: BLE001 — warm-up must never break boot
+        except Exception as exc:  # broad-except: warm-up must never break boot
             log.debug("Local voice warm-up skipped (%s).", exc)
 
     async def aclose(self) -> None:

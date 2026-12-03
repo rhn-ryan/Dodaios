@@ -1,5 +1,7 @@
 import { defaultUrlTransform } from "react-markdown";
 
+import { splitLocation } from "./chatPaths";
+
 const LOCAL_PREFIX = "#jarvis-local=";
 const THREAD_PREFIX = "#jarvis-thread=";
 const PAGE_PREFIX = "#jarvis-page=";
@@ -85,7 +87,27 @@ export function nativePathFromMarkdownUrl(raw: string): string | null {
 
 /** Full path when the link has one, otherwise a bare filename worth opening. */
 export function openableLinkTarget(raw: string): string | null {
-  return nativePathFromMarkdownUrl(raw) || (looksLikeLocalFile(raw) ? stripAngles(raw) : null);
+  const native = nativePathFromMarkdownUrl(raw);
+  if (native) {
+    const path = /^file:/i.test(stripAngles(raw)) ? native : decodePath(native);
+    return nativePathFromMarkdownUrl(path);
+  }
+  const path = decodePath(stripAngles(raw));
+  if (looksLikeLocalFile(path)) return path;
+  // An explicit relative path or a trailing slash can name an extensionless folder.
+  if (/^(?:\.\.?[\\/]|[^\\/]+.*[\\/]$)/.test(path)
+    && !/[\u0000-\u001f:*?"<>|#]/.test(path)
+    && !path.replace(/\\/g, "/").includes("//")) return path;
+  return null;
+}
+
+/** A local file with the line it points at (`src/app.ts#L42`, `notes.md:3`), kept as written. */
+function locatedLinkTarget(raw: string): string | null {
+  const text = stripAngles(raw);
+  const { path, line } = splitLocation(text);
+  if (!line) return null;
+  const target = openableLinkTarget(path);
+  return target ? target + text.slice(path.length) : null;
 }
 
 /**
@@ -122,7 +144,7 @@ export function chatUrlTransform(url: string): string {
   if (thread) return THREAD_PREFIX + thread;
   const page = pageRefFromMarkdownUrl(url);
   if (page) return PAGE_PREFIX + encodeURIComponent(page);
-  const local = openableLinkTarget(url);
+  const local = openableLinkTarget(url) || locatedLinkTarget(url);
   if (local) return LOCAL_PREFIX + encodeURIComponent(local);
   return defaultUrlTransform(url);
 }
@@ -152,7 +174,9 @@ export function localPathFromChatHref(href: string): string | null {
  * the current page, and a relative file name is served back as the app itself.
  */
 export function chatLinkAction(href: string, label = ""): ChatLinkAction {
-  const local = localPathFromChatHref(href) || openableLinkTarget(href);
+  // The computer opens a file, not a line in it: `app.ts:42` opens `app.ts`.
+  const linked = localPathFromChatHref(href);
+  const local = (linked && splitLocation(linked).path) || openableLinkTarget(href);
   if (local) return { type: "local", path: local };
   if (/^https?:\/\//i.test(href)) return { type: "external", url: href };
   if (href.startsWith("//")) return { type: "external", url: `https:${href}` };

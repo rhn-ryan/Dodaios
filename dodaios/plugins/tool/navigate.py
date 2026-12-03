@@ -68,6 +68,9 @@ KNOWN: frozenset[str] = frozenset(
         # grid" an unknown section to the brain.
         "agentic-ide-classic",
         "chat-workspace",
+        # Factory: each coding thread's current order drawn as a workpiece
+        # that moves through machines.
+        "factory",
         # The marketplace, in the app: community plugins and skills in one
         # storefront.
         "marketplace",
@@ -81,8 +84,14 @@ KNOWN: frozenset[str] = frozenset(
         "notifications",
         # Keyboard shortcuts: every shortcut in one place, with a key tester.
         "shortcuts",
-        # Built for you: what the self-building loop made, with keep and undo.
+        # Built for you: what the self-building loop made, with pause and undo.
         "self-build",
+        # Self-improvement: what the assistant measured and changed in itself,
+        # with stop and undo.
+        "self-improvement",
+        # Folio: work Dodaios proposes for the person's coding projects, the
+        # runs it looks after and the changes that wait for review.
+        "folio",
         # Trust & privacy: what runs without asking, what is known and where
         # it goes. A Settings-hub page.
         "trust",
@@ -130,6 +139,16 @@ _ALIASES: dict[str, str] = {
     "coding terminals": "agentic-ide",
     "terminal grid": "agentic-ide",
     "coding clis": "agentic-ide",
+    # Factory. The bare word is the section id already. The phrases name the
+    # app's own factory, and its word in the other supported languages.
+    "agent factory": "factory",
+    "coding factory": "factory",
+    "factory view": "factory",
+    "factory floor": "factory",
+    "fabrik": "factory",  # i18n-allow: input vocab
+    "agenten-fabrik": "factory",  # i18n-allow: input vocab
+    "fábrica": "factory",  # i18n-allow: input vocab
+    "fábrica de agentes": "factory",  # i18n-allow: input vocab
     "chat": "chats",
     "skill": "skills",
     "fähigkeiten": "skills",
@@ -276,6 +295,13 @@ _ALIASES: dict[str, str] = {
     "what you built": "self-build",
     "für dich gebaut": "self-build",  # i18n-allow: input vocab
     "construido para ti": "self-build",  # i18n-allow: input vocab
+    "self improvement": "self-improvement",
+    "self-improving": "self-improvement",
+    "selbstverbesserung": "self-improvement",  # i18n-allow: input vocab
+    "automejora": "self-improvement",  # i18n-allow: input vocab
+    "folio": "folio",
+    "the folio": "folio",
+    "project proposals": "folio",
     "market": "marketplace",
     "market place": "marketplace",
     "store": "marketplace",
@@ -447,13 +473,10 @@ class NavigateTool:
     name: str = "navigate"
     risk_tier: str = "safe"
     description: str = (
-        "Open/switch the desktop app to a sidebar section (the UI screen the user "
-        "sees). Use when the user asks to show or open a section — 'zeig die "
-        "Socials', 'open settings', 'show the agents', 'geh zu den Aufgaben'. Pass "
-        "the section id in 'section'. To open one thing instead, pass exactly one of "
-        "agent (a named agent's chat), chat (a conversation, by its title) or "
-        "workspace (a coding workspace) and no section. Do NOT use it for anything "
-        "other than moving the UI."
+        "Open a sidebar section of the desktop app ('open settings', 'show the agents', 'zeig "
+        "die Socials', 'geh zu den Aufgaben'): pass the id in 'section'. To open one thing "
+        "instead, pass exactly one of agent (a named agent's chat), chat (a conversation by "
+        "title) or workspace (a coding workspace) and no section. Only for moving the UI."
     )
     schema: dict[str, Any] = {
         "type": "object",

@@ -11,7 +11,7 @@ A check answers one of three things:
 ``fail``         a regression or a defect: the change is blocked and never applied.
 ``unavailable``  the check could not run (no golden set in this build, no tests
                  named for a code change). The change is not blocked, but it is
-                 not trusted either: it waits for the owner.
+                 not trusted either: it is never applied.
 
 A surface without any check is ``unavailable``: the gate fails closed.
 """
@@ -227,12 +227,53 @@ def _run_pytest(workdir: Path, tests: tuple[str, ...]) -> subprocess.CompletedPr
     )
 
 
+def policy_valid(draft: Draft, gate: Gate) -> CheckResult:
+    """A coding policy parses and keeps within the code's own limits."""
+    if draft.after is None:
+        return CheckResult("policy", PASS, "the policy is removed")
+    from dodaios.rsi.policy import Policy, PolicyError
+
+    try:
+        Policy.from_text(draft.after)
+    except PolicyError as exc:  # reported as the check's failure, which blocks the change
+        return CheckResult("policy", FAIL, f"not a valid coding policy: {exc}"[:200])
+    return CheckResult("policy", PASS, "a valid coding policy within the code's limits")
+
+
+def param_valid(draft: Draft, gate: Gate) -> CheckResult:
+    """A parameter value names a declared parameter and keeps within its limits."""
+    if draft.after is None:
+        return CheckResult("parameter", PASS, "the learned value is removed")
+    import json
+
+    from dodaios.rsi import params
+
+    store = params.installed()
+    param = (store.index if store is not None else params.INDEX).get(draft.target)
+    if param is None:
+        return CheckResult("parameter", FAIL, f"no parameter is called {draft.target!r}")
+    if not param.domains:
+        return CheckResult("parameter", FAIL, "nothing can measure a change of this parameter")
+    try:
+        param.coerce(json.loads(draft.after)["value"])
+    except (ValueError, KeyError, TypeError) as exc:  # ParamError is a ValueError
+        return CheckResult("parameter", FAIL, f"not a valid value: {exc}"[:200])
+    return CheckResult("parameter", PASS, "a declared parameter within its limits")
+
+
+#: Surfaces whose changes are let in by measurement, never by passing these
+#: checks alone. Passing them only proves a candidate is well formed; whether it
+#: is better is for the benchmark to say (docs/self-improvement.md).
+MEASURED_SURFACES: Final[frozenset[Surface]] = frozenset({Surface.PARAMETER})
+
 DEFAULT_CHECKS: Final[dict[Surface, tuple[Check, ...]]] = {
     Surface.SKILL: (hygiene, skill_valid),
     Surface.PROMPT: (hygiene, routing_replay),
     Surface.INSTRUCTIONS: (hygiene, routing_replay),
     Surface.TOOL: (hygiene, routing_replay),
     Surface.CODE: (hygiene, code_tests),
+    Surface.CODING_POLICY: (hygiene, policy_valid),
+    Surface.PARAMETER: (hygiene, param_valid),
 }
 
 
@@ -247,11 +288,19 @@ class Gate:
     ) -> None:
         self._store = store
         self._checks = dict(DEFAULT_CHECKS if checks is None else checks)
+        self._measured = set(MEASURED_SURFACES)
         self.replay = replay
         self.run_tests = run_tests
 
     def register(self, surface: Surface, check: Check) -> None:
         self._checks[surface] = (*self._checks.get(surface, ()), check)
+
+    def measured(self, surface: Surface) -> bool:
+        """True when a change of ``surface`` waits for a measurement instead of going live."""
+        return surface in self._measured
+
+    def register_measured(self, surface: Surface) -> None:
+        self._measured.add(surface)
 
     def run(self, draft: Draft) -> GateReport:
         report = GateReport()

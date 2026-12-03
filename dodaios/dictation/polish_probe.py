@@ -100,7 +100,7 @@ async def _default_ollama_state(family: Any) -> dict[str, Any]:
     """
     import httpx
 
-    from dodaios.plugins.brain.ollama import normalize_server_root
+    from dodaios.core.ollama_endpoint import normalize_server_root
 
     root = normalize_server_root(str(getattr(family, "effective_base_url", "") or ""))
     state: dict[str, Any] = {"root": root, "reachable": False, "installed": (), "loaded": None}
@@ -223,7 +223,7 @@ async def probe_polish_family(
     provider = ""
     dictation_cfg = getattr(cfg, "dictation", None)
     try:
-        from dodaios.ui.web.provider_spec import dictation_spec_id
+        from dodaios.providers.catalog import dictation_spec_id
 
         provider = dictation_spec_id(str(getattr(family, "id", "")))
     except Exception:  # noqa: BLE001 — the card id is cosmetic here

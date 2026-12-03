@@ -3,8 +3,7 @@
 The desktop app cannot restart itself in-process: its single-instance Named
 Mutex (``Global\\Dodaios_v1``) is held until the process exits, and a
 fresh launcher started while the old process still lives would just activate the
-old window and exit (see ``dodaios/ui/shell/single_instance.py``). So a restart is
-two-phase:
+old window and exit. So a restart is two-phase:
 
 1. The dying app spawns THIS detached helper (``DesktopApp.request_restart``).
 2. The helper waits for the old PID to disappear (the kernel releases the mutex
@@ -104,6 +103,20 @@ def _desktop_overrides(*, port: int | None, dev: bool, no_lock: bool) -> tuple[s
 # never brought it back. ``dodaios/__main__.py`` dispatches it before any other
 # import.
 RELAUNCHER_FLAG = "--relauncher"
+
+#: Set to ``1`` in the environment of every desktop app this app starts
+#: detached (a restart, the background service's "Open", a launch typed into a
+#: terminal). Such a process was never typed into a terminal itself, whatever
+#: its standard streams look like, so it boots instead of detaching again.
+#: Windows answers ``isatty()`` with True for the NUL device a detached child's
+#: streams point at; a frozen build relaunches its bare executable, and each
+#: copy started the next one and exited (#1880).
+DESKTOP_SPAWN_ENV_VAR = "JARVIS_DESKTOP_SPAWNED"
+
+
+def mark_desktop_spawn(env: dict[str, str]) -> dict[str, str]:
+    """``env`` with :data:`DESKTOP_SPAWN_ENV_VAR` set, for a desktop app started detached."""
+    return {**env, DESKTOP_SPAWN_ENV_VAR: "1"}
 
 
 def _frozen() -> bool:
@@ -553,7 +566,10 @@ def launch_desktop_detached(*, _popen: object | None = None) -> object:
     cmd = build_launch_command(sys.executable)
     cwd = str(Path(dodaios.__file__).resolve().parent.parent)
     return spawn_detached(
-        cmd, cwd=cwd, env=_apply_branded_launch_env(env, cmd), _popen=_popen
+        cmd,
+        cwd=cwd,
+        env=mark_desktop_spawn(_apply_branded_launch_env(env, cmd)),
+        _popen=_popen,
     )
 
 
@@ -949,6 +965,7 @@ def _write_update_result(
     rolled_back: bool,
     previous_revision: str,
     target_revision: str,
+    failure_stage: str | None = None,
 ) -> None:
     """Persist a non-sensitive result for diagnostics after the new launch."""
 
@@ -962,6 +979,8 @@ def _write_update_result(
         "target_revision": target_revision,
         "completed_at": int(time.time()),
     }
+    if failure_stage is not None:
+        payload["failure_stage"] = failure_stage
     try:
         temp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(temp, path)
@@ -1109,7 +1128,7 @@ def _finalize_pending_update(root: Path, payload: dict[str, object]) -> bool:
     target_reset_ok = (
         _run_update_command(["git", "reset", "--hard", target], root=root, timeout=120.0) == 0
     )
-    target_install_ok = False
+    failure_stage = None
     rollback_hook: str | None = None
     if target_reset_ok:
         # Read before the installer runs: a failed install may leave the file
@@ -1119,15 +1138,16 @@ def _finalize_pending_update(root: Path, payload: dict[str, object]) -> bool:
             _run_update_command(_installer_command(root, profile), root=root, timeout=3600.0)
             == 0
         )
-        bundle_ok = installer_ok and _ui_bundle_ready(root)
         if not installer_ok:
+            failure_stage = "installer"
             _note_update_log("the new release's installer failed")
-        elif not bundle_ok:
+        elif not _ui_bundle_ready(root):
+            failure_stage = "bundle"
             _note_update_log("the new release has no complete UI bundle")
-        target_install_ok = bundle_ok
     else:
+        failure_stage = "checkout"
         _note_update_log("could not check out the new release")
-    if target_install_ok:
+    if failure_stage is None:
         pending_path.unlink(missing_ok=True)
         _write_update_result(
             root,
@@ -1156,6 +1176,7 @@ def _finalize_pending_update(root: Path, payload: dict[str, object]) -> bool:
         root,
         ok=False,
         rolled_back=rolled_back,
+        failure_stage=failure_stage,
         previous_revision=previous,
         target_revision=target,
     )
@@ -1232,7 +1253,7 @@ def main(
     # Everything below the finalize step may run against a checkout that holds
     # another release, so the package modules it needs are loaded first.
     _load_modules_needed_after_update()
-    base_env = fresh_user_env()
+    base_env = mark_desktop_spawn(fresh_user_env())
     cmd = build_launch_command(sys.executable, launcher_args=launcher_args)
     env = _apply_branded_launch_env(base_env, cmd)
 

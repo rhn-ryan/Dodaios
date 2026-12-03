@@ -1,27 +1,27 @@
 import { createContext, memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowDown, Bot, Check, Loader2, ChevronRight, Copy, FilePlus2, FileText, FolderOpen, Globe, Image as ImageIcon, Lightbulb, ListTodo, MessageCircleQuestion, PanelRight, Pencil, Search, ShieldAlert, Square, SquareTerminal, Volume2, VolumeX, Wrench, X } from "lucide-react";
+import { ArrowDown, Bot, Check, Loader2, ChevronRight, FilePlus2, FileText, FolderOpen, Globe, Image as ImageIcon, Lightbulb, ListTodo, MessageCircleQuestion, PanelRight, Pencil, Search, ShieldAlert, Square, SquareTerminal, Volume2, VolumeX, Wrench, X } from "lucide-react";
 import { planOps, planSpans, planViews, samePlanOps, type PlanOp, type PlanView } from "@/components/agentchat/agentPlan";
 import { ChatMarkdown, MediaPreview } from "@/components/agentchat/ChatMarkdown";
-import { MediaViewerContent } from "@/components/agentchat/MediaPreview";
+import { isRemoteMedia, MediaViewerContent } from "@/components/agentchat/MediaPreview";
 import * as Dialog from "@radix-ui/react-dialog";
-import { ChatPathOpener } from "@/components/agentchat/chatPaths";
+import { ChatFileIcon, ChatPathOpener } from "@/components/agentchat/chatPaths";
 import { CredentialCard } from "@/components/agentchat/CredentialCard";
 import { QuestionCard } from "@/components/agentchat/QuestionCard";
-import { ASIDE_ASKED, STEER_PREFIX, waitsOnCard, type NoticeItem, type SetupStep, type TextBlock, type TimelineItem, type ToolBlock, type TurnBlock, type TurnItem, type UserAttachment, type UserItem } from "@/components/agentchat/reduce";
+import { ASIDE_ASKED, CONVERSATION_CLEARED, STEER_PREFIX, waitsOnCard, type NoticeItem, type SetupStep, type TextBlock, type TimelineItem, type ToolBlock, type TurnBlock, type TurnItem, type UserAttachment, type UserItem } from "@/components/agentchat/reduce";
 import { isModelFallback, MODEL_FALLBACK_EXHAUSTED_KIND, modelFallbackText } from "@/components/agentchat/modelFallback";
 import { toolDiff, type DiffFile } from "@/components/agentchat/toolDiff";
-import { capitalize, plural, readableOutput, tr, traceDuration, type Call } from "@/components/agentchat/traceEntries";
+import { plural, readableOutput, tr, traceDuration, type Call } from "@/components/agentchat/traceEntries";
 import { fill, useI18nStore, useT } from "@/i18n";
 import { localeForUiLanguage, useRunLocale } from "@/components/runs/format";
 import { ApprovalActionCard, type ApprovalDecide } from "@/components/agentchat/actionCard/ApprovalActionCard";
-import { robustCopy } from "@/lib/clipboard";
 import { isReadingAloud, stopReadAloud, toggleReadAloud, useReadAloud } from "@/lib/readAloud";
 import { dismissAside } from "@/lib/agentChatApi";
 import { cn } from "@/lib/utils";
+import { callPurpose, callWords, groupPurpose } from "./commandPurpose";
 import { ChatThought } from "./ChatThought";
 import { PetMark } from "@/components/pets/PetMark";
 import { formatTokens, inputTokens, outputTokens } from "@/components/agentchat/toolView";
-import { buildThreadRows, isBookkeeping, isFailed, joinStretches, thoughtGist, type Stretch, type StretchItem, type ThreadRow } from "./threadWork";
+import { buildThreadRows, foldFinished, isFailed, isSteerRow, joinStretches, thoughtGist, type Stretch, type StretchItem, type ThreadRow } from "./threadWork";
 import { flattenMarks } from "@/lib/plainMarks";
 import { SubagentRun } from "./ThreadSubagents";
 import { listSubagents } from "./subagents";
@@ -30,10 +30,13 @@ import { useSideFileStore } from "@/store/sideFile";
 import { DiffStat, DiffView } from "./ThreadDiff";
 import { FileTypeIcon } from "@/components/agentic/sidePanel/explorer/FileTypeIcon";
 import { MagicWordText } from "./MagicWordText";
+import { CodingAgentLink } from "./CodingAgentLink";
+import { splitThreadLinks } from "./threadMentions";
 import { sentCommandSpan } from "@/components/agentchat/typeahead";
 import { PlanCard, PlanList, planParts, planText } from "./ThreadPlan";
 import { compactionInfo, isCompaction } from "@/components/agentchat/compaction";
 import "./threadCompaction.css";
+import { CopyButton, useAnswerMenu, useMessageMenu } from "./threadMessageActions";
 
 /**
  * A thread's conversation: the person's messages on the right, the agent's
@@ -219,26 +222,6 @@ function callTail(call: Call, t: (key: string) => string): string {
   return isFailed(call) && call.reason ? call.reason : call.status === "interrupted" ? t("thread_turn.interrupted") : "";
 }
 
-/**
- * What the agent itself said a call is for ("Show the lines with relative
- * links"): the short description some runtimes send along with a command.
- */
-export function callPurpose(call: Call): string {
-  const input = call.block.input;
-  const said = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>).description : null;
-  const text = typeof said === "string" ? said.replace(/\s+/g, " ").trim() : "";
-  return text.length > 160 ? `${text.slice(0, 159).trimEnd()}…` : text;
-}
-
-/**
- * A lone call as its line says it: the agent's own words for it, else what it
- * did and to what ("Read src/app.ts"). A bare command line or search pattern
- * is no sentence, so it reads "Ran a command" and shows itself one click away.
- */
-function callWords(call: Call, t: (key: string) => string): string {
-  return callPurpose(call) || (call.kind === "command" || call.kind === "search" ? capitalize(tr(t, `act.${call.kind}_one`)) : call.text);
-}
-
 const THOUGHT_PROSE = cn(PROSE, "text-foreground-secondary dark:text-foreground-secondary prose-p:text-foreground-secondary prose-li:text-foreground-secondary");
 
 /**
@@ -266,6 +249,13 @@ function ThoughtSentence({ text }: { text: string }) {
  * small preview in the thread; a click opens it full size.
  */
 export const THREAD_MEDIA = "[&_[data-kind=image]_img]:max-h-48 [&_[data-kind=image]_img]:max-w-sm [&_[data-kind=image]_img]:border [&_[data-kind=image]_img]:border-border";
+
+/**
+ * A picture the agent set into its answer itself (`![chart](…)`) is there to
+ * be read, like a figure it drew: it shows larger than one the chat only
+ * picked up from a mention or a tool result.
+ */
+export const THREAD_SHOWN = "[&_[data-kind=image]_img]:max-h-[360px] [&_[data-kind=image]_img]:border [&_[data-kind=image]_img]:border-border";
 
 /** The mark a step of an opened line wears: what kind of work it was. */
 function stepIcon(item: StretchItem): ReactNode {
@@ -414,14 +404,18 @@ function StepView({ item, running, lone = false }: { item: StretchItem; running:
   </StepRow>;
 }
 
-/** The address of every picture in a call's media texts ("![image](<url>)"). */
+/**
+ * The address of every picture in a call's media texts ("![image](<url>)")
+ * that the app holds itself. A remote address is not drawn on the line: the
+ * opened call lists it as a link (`MediaPreview`).
+ */
 export function pictureUrls(texts: readonly string[]): string[] {
   const urls: string[] = [];
   for (const text of texts) {
     for (const match of text.matchAll(/!\[[^\]]*\]\(<?([^)>\s]+)>?\)/g)) urls.push(match[1]);
   }
   // Status badges and logos are pictures of nothing the agent did.
-  return urls.filter((url) => !/\.svg(?:[?#]|$)/i.test(url) && !/badge/i.test(url));
+  return urls.filter((url) => !/\.svg(?:[?#]|$)/i.test(url) && !/badge/i.test(url) && !isRemoteMedia(url));
 }
 
 /** How many pictures a line shows at its end before the rest read "+3". */
@@ -479,11 +473,11 @@ function StretchView({ stretch, running }: { stretch: Stretch; running: boolean 
   const plans = stretch.items.flatMap((item) => item.kind === "plan" ? [item] : []);
   // Only the wordless thought of a running turn: one live line, nothing to open.
   if (calls.length === 0 && said.length === 0 && plans.length === 0) return running ? <WorkRow label={t("thread_turn.thinking")} live /> : null;
-  // The runtime's own title for the calls wins; else what they did, counted.
+  const title = stretch.title || groupPurpose(calls, t);
   // Changes to the agent's own to-do list name a line only when it did nothing else.
   const label = calls.length === 0
     ? plans.length > 0 ? planText(plans[plans.length - 1].plan, t, lang) : t(stretch.live ? "thread_turn.thinking" : "work_trace.thought")
-    : stretch.title ? stretch.title : calls.length === 1 ? callWords(calls[0], t) : stretch.label;
+    : title ? title : calls.length === 1 ? callWords(calls[0], t) : stretch.label;
   const failed = calls.length === 1 && isFailed(calls[0]);
   // What the agent is thinking right now; it folds into the card once it speaks.
   const now = stretch.live && !open ? said[said.length - 1] : undefined;
@@ -493,12 +487,12 @@ function StretchView({ stretch, running }: { stretch: Stretch; running: boolean 
   const took = stretch.live ? null : stretchTook(stretch);
   return <div className="min-w-0">
     <WorkRow
-      label={calls.length > 1 && !stretch.title ? lineWords(label, calls, t, lang) : label}
+      label={calls.length > 1 && !title ? lineWords(label, calls, t, lang) : label}
       ariaLabel={stretch.live ? fill(t("thread_turn.steps_so_far"), { summary: label, count: stretch.items.length })
         : failed ? fill(t("thread_turn.call_failed"), { call: calls[0].text }) : undefined}
       trailing={<>
         {/* A titled line still says how many of its calls failed. */}
-        {stretch.title && calls.length > 1 && calls.some(isFailed) && <span className="shrink-0 text-[13px] text-destructive/80">
+        {title && calls.length > 1 && calls.some(isFailed) && <span className="shrink-0 text-[13px] text-destructive/80">
           {tr(t, `act.failed_${plural(lang, calls.filter(isFailed).length)}`, { count: calls.filter(isFailed).length })}
         </span>}
         <DiffStat added={stretch.added} removed={stretch.removed} />
@@ -538,15 +532,6 @@ function Elapsed({ since }: { since: number }) {
     return () => window.clearInterval(timer);
   }, [since]);
   return <span ref={ref} className="tabular-nums">{traceDuration(Math.max(0, Date.now() - since))}</span>;
-}
-
-function CopyButton({ text, label }: { text: string; label: string }) {
-  const [done, setDone] = useState(false);
-  return <button type="button" aria-label={label} title={label}
-    onClick={() => { void robustCopy(text).then(() => { setDone(true); window.setTimeout(() => setDone(false), 1200); }); }}
-    className="rounded p-1 text-muted-foreground hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-    {done ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-  </button>;
 }
 
 /**
@@ -607,20 +592,31 @@ export const MagicWords = createContext(false);
 /** Whether this thread's agent reads slash commands, so a sent `/goal` shows in the command blue. */
 export const SlashCommands = createContext(false);
 
+/** A sent message naming other threads: each as that thread's link, inside the sentence. */
+function SentWithThreads({ text, magic }: { text: string; magic: boolean }) {
+  return <>{splitThreadLinks(text).map((part, index) => "sessionId" in part
+    ? <CodingAgentLink key={index} threadRef={part.sessionId} label={part.label} words={part.label} />
+    : <MagicWordText key={index} text={part.text} magic={magic} />)}</>;
+}
+
 function UserBubble({ item }: { item: UserItem }) {
   const t = useT();
   const magic = useContext(MagicWords);
   const command = useContext(SlashCommands) ? sentCommandSpan(item.text) : null;
-  return <div className="group flex flex-col items-end gap-1" data-testid="thread-user-message">
+  const threadLinked = splitThreadLinks(item.text).some((part) => "sessionId" in part);
+  const menuRef = useMessageMenu(item.text);
+  return <div ref={menuRef} className="group flex flex-col items-end gap-1" data-testid="thread-user-message">
     {item.author && <div className="flex items-center gap-1.5 pr-1 text-xs text-muted-foreground" data-testid="thread-message-author">
       <Bot aria-hidden className="h-3.5 w-3.5 shrink-0" />
       <span className="truncate">{t("society.chat.coding_thread_author").replace("{0}", item.author.name)}</span>
     </div>}
     <div className="max-w-[80%] rounded-2xl bg-secondary px-4 py-2.5 text-foreground">
       <SentFiles files={item.attachments} />
-      {item.text && <div className="whitespace-pre-wrap text-base leading-6 [overflow-wrap:anywhere]">{magic || command
-        ? <MagicWordText text={item.text} magic={magic} commands={command ? [command] : []} />
-        : item.text}</div>}
+      {item.text && <div className="whitespace-pre-wrap text-base leading-6 [overflow-wrap:anywhere]">{threadLinked
+        ? <SentWithThreads text={item.text} magic={magic} />
+        : magic || command
+          ? <MagicWordText text={item.text} magic={magic} commands={command ? [command] : []} />
+          : item.text}</div>}
     </div>
     <div className="flex items-center gap-1 pr-1 text-xs text-muted-foreground opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
       <span className="tabular-nums">{clock(item.tsMs)}</span>
@@ -816,51 +812,7 @@ export function joinAgentRuns(rows: readonly ThreadRow[]): (ThreadRow | { kind: 
   return out;
 }
 
-/** The person's own message sent into the running turn, drawn between the agent's steps. */
-function isSteerRow(row: ThreadRow): boolean {
-  return row.kind === "text" && row.block.id.startsWith(STEER_PREFIX);
-}
-
-export function foldFinished(rows: ThreadRow[]): { work: ThreadRow[]; answer: ThreadRow[] } {
-  const prose = (row: ThreadRow) => row.kind === "text" && !isSteerRow(row);
-  let lastStep = -1;
-  let lastText = -1;
-  rows.forEach((row, index) => {
-    if (row.kind === "work" || row.kind === "thought" || row.kind === "plan" || row.kind === "compaction") lastStep = index;
-    if (prose(row)) lastText = index;
-  });
-  // No prose yet: everything up to the last step is work.
-  if (lastText < 0) return { work: rows.slice(0, lastStep + 1), answer: rows.slice(lastStep + 1) };
-  // The answer is the last run of prose, with what follows every step.
-  let start = lastText;
-  let end = lastText;
-  if (lastText > lastStep) {
-    start = lastStep + 1;
-    end = rows.length - 1;
-  } else {
-    while (start > 0 && prose(rows[start - 1])) start -= 1;
-  }
-  // Words separated from the answer by thoughts alone belong to it. An agent
-  // that ended its message and is woken again (a background task it waited
-  // on finished) often only adds a line ("nothing new, that was my old
-  // watch"); without this, that line read as the whole answer and the real
-  // one sat in the fold. Work in between ends the walk: then the earlier
-  // words were a step on the way, not the answer. Ticking an entry off its
-  // own to-do list is no work either: an agent that writes its answer, marks
-  // the last entry done and adds a closing line has still answered above.
-  for (;;) {
-    let before = start - 1;
-    while (before >= 0 && isBookkeeping(rows[before])) before -= 1;
-    if (before < 0 || !prose(rows[before])) break;
-    start = before;
-    while (start > 0 && prose(rows[start - 1])) start -= 1;
-  }
-  const kept = (row: ThreadRow, index: number) => index >= start && index <= end && !isBookkeeping(row);
-  return {
-    work: rows.filter((row, index) => !kept(row, index)),
-    answer: rows.filter(kept),
-  };
-}
+export { foldFinished } from "./threadWork";
 
 /** "Working for 12s" with the ticking clock in place of the duration. */
 function WorkingFor({ since }: { since: number }) {
@@ -1044,6 +996,7 @@ export const ThreadTurn = memo(function ThreadTurn({ turn, prompts = "composer",
     [turn.blocks, t, lang, turn.status, pictures, plans],
   );
   const answer = answerText(turn);
+  const menuRef = useAnswerMenu(turn.id, answer, turn.status === "running");
   const [workOpen, setWorkOpen] = useState(false);
   // Finished: every step and thought folds behind one "Worked for …" line; the answer stays.
   const { work, answer: tail } = useMemo(() => (running ? { work: rows, answer: [] } : foldFinished(rows)), [rows, running]);
@@ -1083,7 +1036,7 @@ export const ThreadTurn = memo(function ThreadTurn({ turn, prompts = "composer",
         {row.text && <div className="whitespace-pre-wrap text-base leading-6 [overflow-wrap:anywhere]">{row.text}</div>}
       </div>
     </div>;
-    if (row.kind === "text") return <div key={row.id} className={cn(PROSE, THREAD_MEDIA)}><ChatMarkdown text={row.text} /></div>;
+    if (row.kind === "text") return <div key={row.id} className={cn(PROSE, row.block.id.startsWith("media-") ? THREAD_MEDIA : THREAD_SHOWN)}><ChatMarkdown text={row.text} /></div>;
     if (row.kind === "agent") return <SubagentRun key={row.id} blocks={[row.block]} turn={turn} />;
     if (row.kind === "plan") return <PlanCard key={row.id} plan={row.plan} running={running} />;
     if (row.kind === "compaction") return <CompactionLine key={row.id} block={row.block} running={running} />;
@@ -1103,7 +1056,7 @@ export const ThreadTurn = memo(function ThreadTurn({ turn, prompts = "composer",
     const ending = turn.status === "cancelled" ? timed("stopped")
       : turn.status === "error" ? timed("failed")
         : !answer ? timed("no_answer") : "";
-    return <CallMedia.Provider value={pictures.byCall}><div className="min-w-0 space-y-1.5" data-testid="thread-turn" data-status={turn.status}>
+    return <CallMedia.Provider value={pictures.byCall}><div ref={menuRef} className="min-w-0 space-y-1.5" data-testid="thread-turn" data-status={turn.status}>
       <ChatThought turn={turn} answering={textRows.length > 0} />
       {textRows.map(renderRow)}
       {!running && <>
@@ -1123,7 +1076,7 @@ export const ThreadTurn = memo(function ThreadTurn({ turn, prompts = "composer",
   if (!folded) while (extraAt > 0 && shown[extraAt - 1].kind === "text") extraAt--;
   // One 20 px gap between every block of the turn: a paragraph, a line of
   // work, a card. Lines of work give some of it back (WorkRow).
-  return <CallMedia.Provider value={pictures.byCall}><div className="flex min-w-0 flex-col gap-5" data-testid="thread-turn" data-status={turn.status}>
+  return <CallMedia.Provider value={pictures.byCall}><div ref={menuRef} className="flex min-w-0 flex-col gap-5" data-testid="thread-turn" data-status={turn.status}>
     {folded && <div>
       <button type="button" aria-expanded={workOpen} onClick={() => setWorkOpen((value) => !value)} data-testid="thread-worked-for"
         className="-my-1.5 flex items-center gap-1 rounded-lg py-[3.5px] text-[15px] leading-[21px] text-muted-foreground transition-colors duration-100 hover:text-foreground-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
@@ -1182,6 +1135,12 @@ function ModelFallbackLine({ item }: { item: NoticeItem }) {
   );
 }
 
+/** Where `/clear` started the conversation over: the agent knows nothing from before this line. */
+function ClearedLine() {
+  const t = useT();
+  return <p role="note" data-testid="thread-cleared" className="text-center text-xs text-muted-foreground">{t("thread_turn.cleared")}</p>;
+}
+
 function ErrorLine({ text }: { text: string }) {
   return <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{text}</p>;
 }
@@ -1235,7 +1194,8 @@ function ItemView({ item, tone, plans }: { item: TimelineItem } & Pick<ThreadTur
   if (item.type === "notice") {
     if (isModelFallback(item)) return <ModelFallbackLine item={item} />;
     if (item.kind === ASIDE_ASKED) return <AsideCard item={item} />;
-    return <p className="text-center text-xs text-muted-foreground">{item.agentName ? `${item.agentName}: ` : ""}{item.text}</p>;
+    if (item.kind === CONVERSATION_CLEARED) return <ClearedLine />;
+    return <p data-testid={item.kind === "thread_command" && item.text.includes("\n") ? "thread-command-notice" : undefined} className={item.kind === "thread_command" && item.text.includes("\n") ? "overflow-x-auto whitespace-pre-wrap rounded-xl border border-border bg-muted/40 px-3.5 py-2.5 font-mono text-xs leading-5 text-foreground/90" : "text-center text-xs text-muted-foreground"}>{item.agentName ? `${item.agentName}: ` : ""}{item.text}</p>;
   }
   return <div className="rounded-xl border border-border px-3 py-2 text-sm">
     <p className="mb-1 text-xs text-muted-foreground">Message from {item.message.sender_name}</p>
@@ -1337,12 +1297,12 @@ export function ThreadTimeline({ items, sessionId, bottomInset, folder = "", lea
     return () => observer.disconnect();
   }, []);
 
-  // A file or folder the answers name opens beside the conversation.
-  const openPath = useCallback((path: string) => {
-    void import("./openPathBeside").then((module) => module.openPathBeside(path, folder));
+  // A file or folder the answers name opens beside the conversation, at the line they name.
+  const openPath = useCallback((path: string, line?: number) => {
+    void import("./openPathBeside").then((module) => module.openPathBeside(path, folder, line));
   }, [folder]);
 
-  return <ThreadFolder.Provider value={folder}><ChatPathOpener.Provider value={openPath}><div className="relative min-h-0 flex-1">
+  return <ThreadFolder.Provider value={folder}><ChatPathOpener.Provider value={openPath}><ChatFileIcon.Provider value={FileTypeIcon}><div className="relative min-h-0 flex-1">
     <div ref={scroller} data-testid="thread-timeline"
       onScroll={(event) => {
         const box = event.currentTarget;
@@ -1367,5 +1327,5 @@ export function ThreadTimeline({ items, sessionId, bottomInset, folder = "", lea
       className="absolute left-1/2 z-10 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-border bg-popover text-muted-foreground shadow-float hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
       <ArrowDown className="h-4 w-4" />
     </button>}
-  </div></ChatPathOpener.Provider></ThreadFolder.Provider>;
+  </div></ChatFileIcon.Provider></ChatPathOpener.Provider></ThreadFolder.Provider>;
 }

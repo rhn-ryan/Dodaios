@@ -488,9 +488,14 @@ def _validate_mcp(mcp: dict[str, Any], *, plugin_json: Mapping[str, Any]) -> str
         return "mcp_json must define exactly one server"
     server_name, server = next(iter(servers.items()))
 
+    # The installer checks the header template against the plugin's own name;
+    # the same name here, so a template it would refuse is refused before the
+    # submission leaves the machine.
+    declared = plugin_json.get("name")
+    plugin_name = declared if isinstance(declared, str) and _is_valid_name(declared) else None
     try:
         converted = _install_time_validate_mcp_server(
-            str(server_name), server, extension_of(plugin_json)
+            str(server_name), server, extension_of(plugin_json), plugin_name=plugin_name
         )
     except AgentPluginError as exc:
         return str(exc)
@@ -515,7 +520,7 @@ def _client_id() -> str:
 
     try:
         return str(load_config().marketplace.publish_github_client_id).strip()
-    except Exception:  # noqa: BLE001 - config trouble must not kill the view
+    except Exception:  # broad-except: config trouble must not kill the view
         log.warning("publish: could not read config for the client id")
         from dodaios.core.config import MarketplaceConfig
 
@@ -541,7 +546,7 @@ def registry_repo() -> str:
 
     try:
         value = str(load_config().marketplace.publish_registry_repo).strip()
-    except Exception:  # noqa: BLE001 - config trouble must not kill the view
+    except Exception:  # broad-except: config trouble must not kill the view
         log.warning("publish: could not read config for the registry repo")
         from dodaios.core.config import MarketplaceConfig
 
@@ -608,7 +613,7 @@ async def current_identity(
         # to_thread: the keyring backend talks to the OS credential store
         # synchronously and must not block the event loop.
         tokens = await asyncio.to_thread(store.load, PUBLISHER_TOKEN_ID)
-    except Exception:  # noqa: BLE001 - a locked keyring reads as signed out
+    except Exception:  # broad-except: a locked keyring reads as signed out
         log.warning("publish: token load failed", exc_info=True)
         return {"signed_in": False}
     if tokens is None:
@@ -814,7 +819,8 @@ async def live_status(name: str, version: str, *, force: bool = False) -> dict[s
         try:
             tokens = await asyncio.to_thread(TokenStore().load, PUBLISHER_TOKEN_ID)
             token = tokens.access if tokens is not None else None
-        except Exception:  # noqa: BLE001 - a locked keyring only costs rate limit
+        except Exception:  # broad-except: a locked keyring only costs rate limit
+            log.warning("live_status: a locked keyring only costs rate limit", exc_info=True)
             token = None
         item = await own_submissions.refresh_from_issue(name, version, registry_repo(), token)
         if item is not None:

@@ -12,7 +12,9 @@ asyncio loop; the lock keeps a future worker-thread caller safe). Three tables:
 
 ``agent_chat_events``
     The append-only event log (see :mod:`dodaios.agent_chat.events`), ordered
-    by ``seq`` per session. Transient kinds are never written.
+    by ``seq`` per session. Transient kinds are never written. A conversation
+    the person cleared (``/clear`` in a coding thread) keeps its rows, and its
+    session's ``cleared_seq`` names the event the readers start at.
 
 ``agent_chat_permission_overrides``
     A user's explicit Society chat stance, kept apart from the roster ceiling.
@@ -33,11 +35,12 @@ import logging
 import sqlite3
 import threading
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from dodaios.agent_chat.events import is_transient, now_ms, shown_text
+from dodaios.agent_chat.events import CLEARED_KIND, is_transient, now_ms, shown_text
 from dodaios.agent_chat.permissions import PLAN_MODES as _PLAN_MODES
 
 log = logging.getLogger(__name__)
@@ -63,7 +66,8 @@ CREATE TABLE IF NOT EXISTS agent_chat_sessions (
     last_message_ms  INTEGER NOT NULL DEFAULT 0,
     speed            TEXT NOT NULL DEFAULT '',
     started_by       TEXT NOT NULL DEFAULT '',
-    build_mode       TEXT NOT NULL DEFAULT ''
+    build_mode       TEXT NOT NULL DEFAULT '',
+    cleared_seq      INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS agent_chat_events (
     session_id  TEXT NOT NULL,
@@ -152,6 +156,24 @@ CREATE TABLE IF NOT EXISTS agent_chat_side_threads (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_chat_side_threads_parent
     ON agent_chat_side_threads(parent_session, status);
+-- Verified pull requests a coding thread opened (and their last known GitHub
+-- status), persisted so sidebar icons survive restarts, cache eviction, branch
+-- deletion and CLI transcript rotation. Only pull requests proven to belong
+-- to the thread are stored.
+CREATE TABLE IF NOT EXISTS agent_chat_thread_prs (
+    session_id  TEXT NOT NULL,
+    repo        TEXT NOT NULL,
+    number      INTEGER NOT NULL,
+    url         TEXT NOT NULL,
+    branch      TEXT NOT NULL DEFAULT '',
+    state       TEXT NOT NULL DEFAULT '',
+    title       TEXT NOT NULL DEFAULT '',
+    additions   INTEGER NOT NULL DEFAULT 0,
+    deletions   INTEGER NOT NULL DEFAULT 0,
+    status_json TEXT NOT NULL DEFAULT '{}',
+    updated_ms  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, repo, number)
+);
 """
 
 _VOICE_DEDUP_KEEP_MS: Final[int] = 30 * 24 * 3600 * 1000
@@ -239,6 +261,10 @@ class AgentChatSession:
     #: pill names. Set only while the session is in Plan; empty there means
     #: the ladder's default.
     build_mode: str = ""
+    #: The seq of the ``conversation_cleared`` event the conversation starts at
+    #: (``/clear`` in a coding thread); 0 = never cleared. The events before it
+    #: stay stored and no reader gets them (``AgentChatStore.list_events``).
+    cleared_seq: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -334,7 +360,8 @@ class AgentChatStore:
             # The sidebar's order key; an old row takes its newest message's
             # time, or its creation time when it has none.
             self._conn.execute(
-                "ALTER TABLE agent_chat_sessions ADD COLUMN last_message_ms INTEGER NOT NULL DEFAULT 0"
+                "ALTER TABLE agent_chat_sessions ADD COLUMN last_message_ms "
+                "INTEGER NOT NULL DEFAULT 0"
             )
             self._conn.execute(
                 "UPDATE agent_chat_sessions SET last_message_ms = COALESCE(("
@@ -364,6 +391,12 @@ class AgentChatStore:
             # which is what a session from before the column returned to.
             self._conn.execute(
                 "ALTER TABLE agent_chat_sessions ADD COLUMN build_mode TEXT NOT NULL DEFAULT ''"
+            )
+        if "cleared_seq" not in have:
+            # Where a cleared conversation starts; 0 = never cleared, which is
+            # every session from before the column.
+            self._conn.execute(
+                "ALTER TABLE agent_chat_sessions ADD COLUMN cleared_seq INTEGER NOT NULL DEFAULT 0"
             )
 
     def close(self) -> None:
@@ -553,24 +586,40 @@ class AgentChatStore:
         """Whether ``session``'s title is still the one its first message gave it.
 
         A title the person typed differs from that; a session with no message
-        yet has nothing to compare and counts as automatic.
+        yet has nothing to compare and counts as automatic. In a cleared
+        conversation the first message is the first one since the clear.
         """
         with self._lock:
-            row = self._conn.execute(
-                "SELECT payload FROM agent_chat_events WHERE session_id = ? "
-                "AND kind IN ('user_message', 'agent_message') ORDER BY seq ASC LIMIT 1",
-                (session.session_id,),
-            ).fetchone()
+            given = self._opening_titles(session.session_id)
+        return given is None or session.title in given
+
+    def _opening_titles(self, session_id: str) -> tuple[str, str] | None:
+        """The titles the conversation's first message gives it (lock held by the caller).
+
+        ``None`` when there is no message yet, or it cannot be read.
+        """
+        row = self._conn.execute(
+            "SELECT payload FROM agent_chat_events WHERE session_id = ? AND seq >= ? "
+            "AND kind IN ('user_message', 'agent_message') ORDER BY seq ASC LIMIT 1",
+            (session_id, self._cleared_seq(session_id)),
+        ).fetchone()
         if row is None:
-            return True
+            return None
         try:
             payload = json.loads(row["payload"]) or {}
             text = str(payload.get("text") or "")
             shown = shown_text(payload)
         except (TypeError, ValueError, AttributeError):  # unreadable: keep auto-titling
-            return True
+            return None
         # A title given before 2026-11-12 came from the composed prompt.
-        return session.title in (_title_from(shown), _title_from(text))
+        return _title_from(shown), _title_from(text)
+
+    def _cleared_seq(self, session_id: str) -> int:
+        """The seq the session's conversation starts at, 0 = its first event (lock held)."""
+        row = self._conn.execute(
+            "SELECT cleared_seq FROM agent_chat_sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
 
     def list_sessions_matching(
         self, prefix: str, suffix: str = "", *, limit: int = 200
@@ -611,7 +660,10 @@ class AgentChatStore:
                 "json_extract(e.payload, '$.text') AS text "
                 "FROM agent_chat_events e JOIN agent_chat_sessions s "
                 "ON s.session_id = e.session_id "
-                "WHERE s.surface = ? AND e.kind IN ('user_message', 'agent_message', 'assistant_text') "
+                "WHERE s.surface = ? AND e.kind IN "
+                "('user_message', 'agent_message', 'assistant_text') "
+                # A cleared conversation is found by what was said since.
+                "AND e.seq >= s.cleared_seq "
                 f"AND s.{_NOT_A_SIDE_THREAD} "
                 "AND instr(dodaios_fold(json_extract(e.payload, '$.text')), ?) > 0 "
                 "ORDER BY e.seq DESC",
@@ -745,6 +797,39 @@ class AgentChatStore:
             ).fetchall()
         return [self._row_to_session(row) for row in rows]
 
+    def keep_vendor_session(self, session: AgentChatSession, vendor: str) -> None:
+        """Save a turn's resume id only while its provider still owns the chat."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE agent_chat_sessions SET vendor_session = ?, updated_ms = ? "
+                "WHERE session_id = ? AND provider = ? AND runtime = ? "
+                "AND cwd = ? AND computer_id = ?",
+                (
+                    vendor, now_ms(), session.session_id, session.provider, session.runtime,
+                    session.cwd, session.computer_id,
+                ),
+            )
+            self._conn.commit()
+
+    def adopt_model(self, session_id: str, provider: str, model: str) -> bool:
+        """Keep the model the CLI said it runs on; True when the thread is on it.
+
+        Only for a thread without one: a pick made meanwhile stays. Leaves
+        ``updated_ms`` alone, so no thread moves in the list.
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE agent_chat_sessions SET model = ? "
+                "WHERE session_id = ? AND provider = ? AND model = ''",
+                (model, session_id, provider),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT provider, model FROM agent_chat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return row is not None and (row["provider"], row["model"]) == (provider, model)
+
     def reseat_session(self, session_id: str, *, provider: str, model: str) -> None:
         """Move a session onto another provider, leaving ``updated_ms`` alone.
 
@@ -779,12 +864,17 @@ class AgentChatStore:
                 "agent_chat_parked_work",
                 "agent_chat_queued_messages",
                 "agent_chat_side_threads",
+                "agent_chat_thread_prs",
             ):
                 self._conn.execute(
                     f"DELETE FROM {table} WHERE session_id = ?",  # noqa: S608 - fixed names
                     (session_id,),
                 )
             self._conn.commit()
+        from dodaios.rsi import lead_turns
+
+        # The lead's recorded turns of this chat go with it (never raises).
+        lead_turns.forget_session(session_id)
         return cur.rowcount > 0
 
     # -------------------------------------------------------- thread owners
@@ -867,7 +957,9 @@ class AgentChatStore:
 
         Transient kinds are returned unchanged and never written. A
         ``user_message`` bumps the session's counters and, on the first one,
-        becomes its title; an ``assistant_text`` refreshes the preview.
+        becomes its title; an ``assistant_text`` refreshes the preview. A
+        ``conversation_cleared`` starts the conversation over at itself: the
+        readers begin there and the CLI's own conversation is left behind.
         """
         if is_transient(event):
             return event
@@ -915,6 +1007,23 @@ class AgentChatStore:
                         "WHERE session_id = ?",
                         (ts_ms, text[:_PREVIEW_MAX_CHARS], session_id),
                     )
+            elif kind == CLEARED_KIND:
+                # A title the first message gave goes with that message, so the
+                # next first message names the thread; a typed title stays.
+                held = self._conn.execute(
+                    "SELECT title FROM agent_chat_sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                given = self._opening_titles(session_id)
+                from_message = held is not None and given is not None and held[0] in given
+                self._conn.execute(
+                    "UPDATE agent_chat_sessions SET cleared_seq = ?, vendor_session = '', "
+                    "preview = '', updated_ms = ?, "
+                    "title = CASE WHEN ? THEN '' ELSE title END WHERE session_id = ?",
+                    (seq, ts_ms, int(from_message), session_id),
+                )
+                self._conn.execute(
+                    "DELETE FROM agent_chat_thread_prs WHERE session_id = ?", (session_id,)
+                )
             else:
                 self._conn.execute(
                     "UPDATE agent_chat_sessions SET updated_ms = ? WHERE session_id = ?",
@@ -1297,23 +1406,41 @@ class AgentChatStore:
         return int(row[0] or 0)
 
     def list_events(
-        self, session_id: str, *, after_seq: int = 0, tail: int | None = None
+        self,
+        session_id: str,
+        *,
+        after_seq: int = 0,
+        through_seq: int | None = None,
+        tail: int | None = None,
+        include_cleared: bool = False,
     ) -> list[dict[str, Any]]:
-        """Events in order; ``tail`` keeps only the newest N (still oldest first)."""
+        """Events in order, optionally through a seq; ``tail`` keeps the newest N in that range.
+
+        A conversation the person cleared starts at its ``conversation_cleared``
+        event: that event comes first and nothing before it is returned, so
+        every reader (the timeline, a report on the thread, a search) sees the
+        conversation as it shows. A reader that had events from before the
+        clear still gets the event itself and drops them. ``include_cleared``
+        returns the stored rows from the first one on.
+        """
         with self._lock:
+            floor = int(after_seq)
+            ceiling = through_seq if through_seq is not None else 2**63 - 1
+            if not include_cleared:
+                floor = max(floor, self._cleared_seq(session_id) - 1)
             if tail is not None:
                 rows = self._conn.execute(
                     "SELECT seq, ts_ms, kind, payload FROM ("
                     "SELECT seq, ts_ms, kind, payload FROM agent_chat_events "
-                    "WHERE session_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?"
+                    "WHERE session_id = ? AND seq > ? AND seq <= ? ORDER BY seq DESC LIMIT ?"
                     ") ORDER BY seq ASC",
-                    (session_id, int(after_seq), max(0, int(tail))),
+                    (session_id, floor, ceiling, max(0, int(tail))),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
                     "SELECT seq, ts_ms, kind, payload FROM agent_chat_events "
-                    "WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
-                    (session_id, int(after_seq)),
+                    "WHERE session_id = ? AND seq > ? AND seq <= ? ORDER BY seq ASC",
+                    (session_id, floor, ceiling),
                 ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -1330,6 +1457,264 @@ class AgentChatStore:
                 }
             )
         return out
+
+    def list_events_of(
+        self, session_id: str, kinds: Sequence[str], *, after_seq: int = 0
+    ) -> list[dict[str, Any]]:
+        """The events of these kinds in order, without what the tools returned.
+
+        For a reader that follows what happens in a thread and not what was
+        read or written: a tool's output is most of a thread's size, so it is
+        left out before it leaves the database. A cleared conversation starts
+        at its ``conversation_cleared`` event, as for :meth:`list_events`.
+        """
+        # Only "?" marks go into the text; the kinds are bound like every value.
+        marks = ",".join("?" * len(kinds))
+        with self._lock:
+            floor = max(int(after_seq), self._cleared_seq(session_id) - 1)
+            rows = self._conn.execute(
+                "SELECT seq, ts_ms, kind, "  # noqa: S608
+                "CASE WHEN kind = 'tool_result' THEN json_object("
+                "'call_id', json_extract(payload, '$.call_id'), "
+                "'agent_id', json_extract(payload, '$.agent_id')) ELSE payload END AS payload "
+                "FROM agent_chat_events WHERE session_id = ? AND seq > ? "
+                f"AND kind IN ({marks}) ORDER BY seq ASC",
+                (session_id, floor, *kinds),
+            ).fetchall()
+        return [
+            {
+                "seq": int(r["seq"]),
+                "ts_ms": int(r["ts_ms"]),
+                "kind": r["kind"],
+                "payload": json.loads(r["payload"]),
+            }
+            for r in rows
+        ]
+
+    def last_seq(self, session_id: str) -> int:
+        """The number of the newest event; 0 for a conversation without one.
+
+        Whoever keeps something worked out from :meth:`list_events` asks this
+        first: while it stays the same, the events are the same too.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(seq) AS seq FROM agent_chat_events WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return int(row["seq"] or 0) if row else 0
+
+    # --------------------------------------------------------- verified PRs
+
+    def list_thread_prs(self, session_id: str) -> list[dict[str, Any]]:
+        """Verified pull requests persisted for ``session_id``, newest updated first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT repo, number, url, branch, state, title, additions, deletions, "
+                "status_json, updated_ms "
+                "FROM agent_chat_thread_prs WHERE session_id = ? "
+                "ORDER BY updated_ms DESC, number DESC",
+                (session_id,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            parsed: dict[str, Any] = {}
+            raw = row["status_json"]
+            if raw:
+                try:
+                    loaded = json.loads(raw)
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                except (TypeError, ValueError) as exc:
+                    log.debug(
+                        "agent_chat: corrupt status_json for %s #%s: %s",
+                        session_id,
+                        row["number"],
+                        exc,
+                    )
+            parsed.setdefault("repo", str(row["repo"]))
+            parsed.setdefault("number", int(row["number"]))
+            parsed.setdefault("url", str(row["url"]))
+            parsed.setdefault("branch", str(row["branch"] or ""))
+            parsed.setdefault("state", str(row["state"] or ""))
+            parsed.setdefault("title", str(row["title"] or ""))
+            parsed.setdefault("additions", int(row["additions"] or 0))
+            parsed.setdefault("deletions", int(row["deletions"] or 0))
+            parsed["owned"] = True
+            parsed["published"] = True
+            parsed["others"] = []
+            parsed["more"] = 0
+            out.append(parsed)
+        return out
+
+    @staticmethod
+    def _normalize_thread_pr(
+        item: Any,
+    ) -> tuple[str, int, str, str, str, str, int, int, str] | None:
+        """Validate one verified PR dict into its column tuple, or None if invalid."""
+        if not isinstance(item, dict) or not item.get("owned") or not item.get("published"):
+            return None
+        number = item.get("number")
+        state = str(item.get("state") or "")
+        repo = str(item.get("repo") or "").strip()
+        url = str(item.get("url") or "").strip()
+        valid_states = {"draft", "open", "queued", "merged", "closed"}
+        if (
+            not isinstance(number, int)
+            or isinstance(number, bool)
+            or number <= 0
+            or state not in valid_states
+            or not repo
+            or not url
+        ):
+            return None
+        branch = str(item.get("branch") or "")
+        title = str(item.get("title") or "")
+        additions = int(item.get("additions") or 0)
+        deletions = int(item.get("deletions") or 0)
+        flat = {
+            **item,
+            "repo": repo,
+            "number": number,
+            "url": url,
+            "branch": branch,
+            "state": state,
+            "title": title,
+            "additions": additions,
+            "deletions": deletions,
+            "owned": True,
+            "published": True,
+            "others": [],
+            "more": 0,
+        }
+        return (
+            repo,
+            number,
+            url,
+            branch,
+            state,
+            title,
+            additions,
+            deletions,
+            json.dumps(flat, ensure_ascii=False, sort_keys=True),
+        )
+
+    def save_thread_prs(self, session_id: str, items: Sequence[dict[str, Any]]) -> None:
+        """Persist verified pull request associations for ``session_id``.
+
+        Only verified pull request rows (owned, published, numbered, non-branch)
+        are stored. Existing rows are never removed on a partial or failing read,
+        and identical rows are skipped so idle polls never write to SQLite.
+        """
+        cleaned: list[tuple[str, int, str, str, str, str, int, int, str]] = []
+        seen: set[tuple[str, int]] = set()
+        for item in items:
+            row = self._normalize_thread_pr(item)
+            if row is None:
+                continue
+            key = (row[0].casefold(), row[1])
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(row)
+        if not cleaned:
+            return
+        ts_ms = now_ms()
+        with self._lock:
+            existing_rows = self._conn.execute(
+                "SELECT repo, number, url, branch, state, title, additions, deletions "
+                "FROM agent_chat_thread_prs WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+            existing = {
+                (str(r["repo"]).casefold(), int(r["number"])): (
+                    str(r["repo"]),
+                    str(r["url"]),
+                    str(r["branch"] or ""),
+                    str(r["state"] or ""),
+                    str(r["title"] or ""),
+                    int(r["additions"] or 0),
+                    int(r["deletions"] or 0),
+                )
+                for r in existing_rows
+            }
+            changed = False
+            for repo, number, url, branch, state, title, additions, deletions, blob in cleaned:
+                prev = existing.get((repo.casefold(), number))
+                if prev is not None and prev[1:] == (
+                    url,
+                    branch,
+                    state,
+                    title,
+                    additions,
+                    deletions,
+                ):
+                    continue
+                stored_repo = prev[0] if prev is not None else repo
+                self._conn.execute(
+                    "INSERT INTO agent_chat_thread_prs "
+                    "(session_id, repo, number, url, branch, state, title, additions, deletions, "
+                    "status_json, updated_ms) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(session_id, repo, number) DO UPDATE SET "
+                    "url = excluded.url, branch = excluded.branch, state = excluded.state, "
+                    "title = excluded.title, additions = excluded.additions, "
+                    "deletions = excluded.deletions, status_json = excluded.status_json, "
+                    "updated_ms = excluded.updated_ms",
+                    (
+                        session_id,
+                        stored_repo,
+                        number,
+                        url,
+                        branch,
+                        state,
+                        title,
+                        additions,
+                        deletions,
+                        blob,
+                        ts_ms,
+                    ),
+                )
+                changed = True
+            if changed:
+                self._conn.commit()
+
+    def latest_turn_window(self, session_id: str) -> tuple[int, int]:
+        """Where a reader of the newest turn starts: ``(floor_seq, turns_before)``.
+
+        A long thread holds thousands of events before its newest turn. A
+        reader that only needs that turn reads ``list_events(after_seq=floor_seq)``:
+        the message that started the turn (the last ``user_message`` before
+        the last ``turn_started``) is the first event it gets. ``turns_before``
+        counts the turns at or below the floor, so the reader can still number
+        the turn.
+
+        A cleared conversation starts at its ``conversation_cleared`` event,
+        as for :meth:`list_events`: nothing before it is counted, and without
+        a turn after it the floor is the event before the clear. A session
+        that was never cleared and has no turn answers ``(0, 0)``.
+        """
+        with self._lock:
+            start = max(0, self._cleared_seq(session_id) - 1)
+            turn = self._conn.execute(
+                "SELECT seq FROM agent_chat_events WHERE session_id = ? AND seq > ? "
+                "AND kind = 'turn_started' ORDER BY seq DESC LIMIT 1",
+                (session_id, start),
+            ).fetchone()
+            if turn is None:
+                return start, 0
+            message = self._conn.execute(
+                "SELECT seq FROM agent_chat_events WHERE session_id = ? AND seq > ? "
+                "AND seq < ? AND kind = 'user_message' ORDER BY seq DESC LIMIT 1",
+                (session_id, start, int(turn[0])),
+            ).fetchone()
+            floor = int(message[0] if message is not None else turn[0]) - 1
+            before = self._conn.execute(
+                "SELECT COUNT(DISTINCT json_extract(payload, '$.turn_id')) "
+                "FROM agent_chat_events WHERE session_id = ? AND seq > ? AND seq <= ? "
+                "AND kind = 'turn_started'",
+                (session_id, start, floor),
+            ).fetchone()
+        return floor, int(before[0] or 0)
 
     # ------------------------------------------------------------- helpers
 
@@ -1358,4 +1743,5 @@ class AgentChatStore:
             speed=str(row["speed"] or "") if "speed" in row.keys() else "",
             started_by=str(row["started_by"] or "") if "started_by" in row.keys() else "",
             build_mode=str(row["build_mode"] or "") if "build_mode" in row.keys() else "",
+            cleared_seq=int(row["cleared_seq"] or 0) if "cleared_seq" in row.keys() else 0,
         )

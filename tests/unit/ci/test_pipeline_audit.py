@@ -1135,10 +1135,40 @@ def test_workflow_security_policy_and_mutation_regressions():
         lambda w: w["ci.yml"]["jobs"]["gate"]["steps"][0].update(
             {"env": {"KEY": "${{ secrets.RELEASE_APP_PRIVATE_KEY }}"}}
         ),
+        lambda w: w["sign-installer.yml"]["jobs"]["sign"].pop("environment"),
+        lambda w: w["desktop-installers.yml"]["jobs"]["sign-update-manifest"].pop("environment"),
+        lambda w: w["release-cut.yml"]["jobs"]["preflight"]["steps"][0].update(
+            {"env": {"HAS_KEY": "${{ secrets.WAVE2_OFFLINE_KEY_B64 != '' }}"}}
+        ),
+        lambda w: w["ci.yml"].update({"env": {"KEY": "${{ secrets.WAVE4_MLDSA65_KEY_B64 }}"}}),
     ):
         changed = copy.deepcopy(clean)
         mutate(changed)
         assert check_workflow_policy.audit(changed)
+
+
+def _environment_name(job: dict) -> str | None:
+    environment = job.get("environment")
+    return environment.get("name") if isinstance(environment, dict) else environment
+
+
+def test_release_signing_keys_are_read_only_by_jobs_of_the_tag_only_environment():
+    """A job on a branch (the release cut's preflight runs on main) never names a key."""
+    definitions = workflows()
+    readers = {
+        (filename, name): job
+        for filename, workflow in definitions.items()
+        for name, job in workflow.get("jobs", {}).items()
+        if "secrets.WAVE" in yaml.safe_dump(job)
+    }
+    assert ("sign-installer.yml", "sign") in readers
+    assert ("desktop-installers.yml", "sign-update-manifest") in readers
+    outside = sorted(
+        f"{filename}/{name}"
+        for (filename, name), job in readers.items()
+        if _environment_name(job) != "release-signing"
+    )
+    assert outside == []
 
 
 def _release_cut_step(definitions: dict, name: str) -> dict:
@@ -1683,3 +1713,81 @@ def test_bundle_commit_that_touches_code_is_refused(monkeypatch, tmp_path):
     _base, bundle = _git_history(tmp_path, extra_path="app.py")
     monkeypatch.setattr(release_admit, "run_command", _run_in(tmp_path))
     assert not release_admit.on_main_or_bundle(bundle, "main")
+
+
+# --------------------------------------------------------------------------- merge train trust
+
+
+def _merge_train_job(name: str) -> list[dict]:
+    path = ROOT / ".github" / "workflows" / "merge-train.yml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"][name]["steps"]
+
+
+def test_the_apply_job_unpacks_the_integrate_jobs_files_apart_from_the_plan():
+    """`integrate` runs pull-request code; `apply` holds the write token.
+
+    Unpacked into the plan's folder, a file named plan.json among the
+    integrate job's files would replace the plan the apply job acts on.
+    """
+    steps = _merge_train_job("apply")
+    folders = {
+        step["with"]["name"]: step["with"]["path"]
+        for step in steps
+        if "download-artifact" in step.get("uses", "")
+    }
+    assert folders == {
+        "merge-train-plan": "${{ runner.temp }}/train",
+        "merge-train-updates": "${{ runner.temp }}/train-updates",
+    }
+    run = next(step["run"] for step in steps if step.get("name") == "Run the train")
+    assert 'args=(--dir "$RUNNER_TEMP/train" --updates-dir "$RUNNER_TEMP/train-updates")' in run
+
+
+def test_the_rerere_cache_is_saved_before_pull_request_code_runs():
+    """Every later train restores that cache, so PR code must not write it."""
+    steps = _merge_train_job("integrate")
+    uses = [step.get("uses", "") for step in steps]
+    names = [step.get("name", "") for step in steps]
+    # The combined action saves when the job ends, after PR code ran.
+    assert not [action for action in uses if action.startswith("actions/cache@")]
+    restore = next(i for i, action in enumerate(uses) if "actions/cache/restore@" in action)
+    save = next(i for i, action in enumerate(uses) if "actions/cache/save@" in action)
+    merge = next(i for i, name in enumerate(names) if name.startswith("Merge main into"))
+    pr_code = next(i for i, name in enumerate(names) if name.startswith("Regenerate and bundle"))
+    assert restore < merge < save < pr_code
+    assert steps[restore]["with"]["path"] == steps[save]["with"]["path"] == ".git/rr-cache"
+    assert not [action for action in uses[pr_code:] if action.startswith("actions/cache")]
+
+
+@pytest.mark.parametrize(
+    "path", ["docs/ci-pipeline.md", ".github/workflows/desktop-installers.yml"]
+)
+def test_the_provenance_check_users_are_given_names_the_workflow_and_the_tag(path):
+    """Without both, an attestation from any workflow run of the repository passes."""
+    lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+    commands = [i for i, line in enumerate(lines) if "gh attestation verify " in line]
+    assert commands, "the hint for users is gone"
+    for at in commands:
+        command = " ".join(lines[at : at + 3])
+        assert "--signer-workflow Dodaios/Dodaios/" + release_assets.DESKTOP_WORKFLOW in command
+        assert "--source-ref refs/tags/v" in command
+
+
+def _workflows():
+    return {
+        path.name: yaml.safe_load(path.read_text(encoding="utf-8"))
+        for path in (ROOT / ".github/workflows").glob("*.yml")
+    }
+
+
+def test_the_health_report_is_a_report_only_step_of_an_existing_job():
+    workflows = _workflows()
+    assert check_workflow_policy.audit(workflows) == []
+    ci = workflows["ci.yml"]
+    others = [name for name, job in ci["jobs"].items() if name != "gates"]
+    assert not any("health_report" in str(ci["jobs"][name]) for name in others)
+    broken = copy.deepcopy(workflows)
+    for step in broken["ci.yml"]["jobs"]["gates"]["steps"]:
+        if "health_report.py" in step.get("run", ""):
+            step["continue-on-error"] = False
+    assert any("report-only" in f for f in check_workflow_policy.audit(broken))

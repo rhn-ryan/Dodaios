@@ -46,8 +46,8 @@ from typing import Any, Final
 
 from dodaios.core.agent_brief import AGENT_BRIEF_RULE
 from dodaios.core.protocols import ExecutionContext, ToolResult
+from dodaios.core.reply_policy import REPLY_POLICY_SCHEMA
 from dodaios.orchestrator import jobs
-from dodaios.society.communication import REPLY_POLICY_SCHEMA
 
 log = logging.getLogger(__name__)
 
@@ -93,6 +93,8 @@ _BARE_KINDS: Final[Mapping[str, str]] = {
     "routine": "routine",
     "agent": "agent",
 }
+#: The kinds whose task is a brief for a coding agent (``dodaios.briefs``).
+_BRIEFED_KINDS: Final[frozenset[str]] = frozenset({"coding_agent", "pane", "team_thread"})
 _MAX_WAIT_S: Final[float] = 540.0
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _JOB_TEXT_RE = re.compile(r"job_id:\s*(job_[0-9a-f]+)")
@@ -195,6 +197,38 @@ def _first_text(*values: Any) -> str:
     return ""
 
 
+def _handoff_state(kind: str, data: dict[str, Any] | None) -> str:
+    """Without runtime evidence a coding-agent handoff only acknowledges delivery."""
+    initial = "queued" if kind == "coding_agent" else "running"
+    state = str((data or {}).get("state") or initial)
+    return state if state in jobs.STATES else initial
+
+
+def _reason_of(data: Any) -> str:
+    """Why a hand-off did not go through, read from its result.
+
+    The caller of a tool over MCP sees a failed call's error text and not its
+    detail, so a bare state ("failed") left the lead retrying blind (seen in a
+    real run, 2026-11-23). The reason is taken from the result's own fields,
+    then from the first delivery that names one.
+    """
+    if not isinstance(data, dict):
+        return ""
+    for key in ("reason", "error", "creation_error", "message"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    for delivery in data.get("deliveries") or []:
+        if isinstance(delivery, dict):
+            said = _first_text(delivery.get("reason"), delivery.get("error"))
+            if said:
+                if delivery.get("turn_status") == "failed":
+                    return f"The turn failed after delivery: {said}"
+                return f"Delivery {delivery.get('status') or 'failed'}: {said}"
+    status = _first_text(data.get("status"), data.get("state"))
+    return f"The hand-off ended as {status!r} without a reason." if status else ""
+
+
 class DelegateTool:
     """Hand work to an agent, a pane, a team thread, a mission, a routine or a skill."""
 
@@ -202,33 +236,26 @@ class DelegateTool:
     risk_tier: str = "monitor"
     is_action_tool: bool = True
     description: str = (
-        "THE way to hand work to someone else. Pick the target, give the task, get a job_id "
-        "back. target: 'agent:<name>' (one of the user's named team agents; 'agent' alone "
-        "lets the lead pick the best fit), 'coding_agent' (a NEW coding agent such as Claude "
-        "Code or Codex; it opens as a chat thread in the Agentic IDE, and this is the only "
-        "way to start one: never open a workspace or terminals for it), "
-        "'pane:<terminal id, call-sign or thread code such as #3f9a2c>' (a coding agent "
-        "already open in the Agentic IDE), 'team_thread' (several coding agents on different "
-        "models plan, build and review one task; asks the person first), 'mission' (one "
-        "background worker in its own checkout, for a real work product), 'routine' (work on a "
-        "schedule: options.agent, options.title, options.schedule), 'skill:<slug>' (load an "
-        "installed skill's instructions to follow now). Always returns {job_id, target, "
-        "state}: the handle for job_status, await_jobs and verify_delegate. Never say the work "
-        "is done from this result: it only says it was handed over. wait='until_done' also "
-        "waits up to wait_timeout_s seconds on that job and reports what the job's own record "
-        "says; a wait that runs out reports it as still running. A name that is not clearly "
-        "one agent returns needs_clarification with a question to ask first. Not for answers "
-        "you can give yourself, knowledge questions, or status reads (work_board, "
-        "society_status). "
+        "THE way to hand work to someone else: pick the target, give the task, get a job_id "
+        "(the handle for job_status, await_jobs, verify_delegate). target: 'agent:<name>' "
+        "(a named team agent; bare 'agent' lets the lead pick), 'coding_agent' (a NEW "
+        "coding agent such as Claude Code or Codex, opened as a chat thread in the Agentic "
+        "IDE; the only way to start one), 'pane:<terminal id, call-sign or thread code>' "
+        "(a coding agent already open), 'team_thread' (several models plan, build and "
+        "review one task; asks the person first), 'mission' (one background worker in its "
+        "own checkout, for a real work product), 'routine' (work on a schedule), "
+        "'skill:<slug>' (load an installed skill to follow now). The result only says the "
+        "work was handed over, never that it is done. wait='until_done' also waits up to "
+        "wait_timeout_s and reports the job's own record. An unclear name returns "
+        "needs_clarification: ask first. Not for answers you can give yourself or status "
+        "reads (work_board, society_status). "
         + AGENT_BRIEF_RULE
-        + " Target-specific extras go in options "
-        "(coding_agent: cli, model, effort, count, folder or project or workspace, and mode "
-        "grid ONLY when the user asked for a terminal, a pane or the grid; "
-        "pane: workspace_id, request_id, while_busy; team_thread: cwd, seats, mode, title; "
+        + " options by target: coding_agent: cli, model, effort, count, folder/project/"
+        "workspace, mode grid only when a terminal, pane or grid was asked for; pane: "
+        "workspace_id, request_id, while_busy; team_thread: cwd, seats, mode, title; "
         "mission: action; routine: agent, title, schedule, announce_on_success, services "
-        "(every service or website with an account a run must reach; a routine that comes "
-        "back 'blocked' is set up but cannot run until its readiness blockers are fixed); "
-        "agent: refs)."
+        "(every service or site a run needs an account for; 'blocked' means set up but "
+        "cannot run until its readiness blockers are fixed); agent: refs."
     )
     schema: dict[str, Any] = {
         "type": "object",
@@ -243,22 +270,21 @@ class DelegateTool:
             "task": {
                 "type": "string",
                 "description": (
-                    "The brief the agent receives: the outcome and why, the facts it cannot see, "
-                    "the person's limits. The goal, not the steps."
+                    "The brief: outcome and why, facts it cannot see, the person's limits. "
+                    "Goal, not steps."
                 ),
             },
             "context": {
                 "type": "string",
                 "description": (
-                    "What the agent cannot see: verbatim symptoms or errors, repro, starting "
-                    "files, decisions made, approaches ruled out. Omit secrets."
+                    "What it cannot see: errors verbatim, repro, starting files, decisions, "
+                    "approaches ruled out. No secrets."
                 ),
             },
             "completion_criteria": {
                 "type": "string",
                 "description": (
-                    "Checkable proof of done: a test that passes, a command and its output, "
-                    "visible behaviour, a PR state."
+                    "Checkable proof of done: a passing test, a command and output, a PR state."
                 ),
             },
             "reply": REPLY_POLICY_SCHEMA,
@@ -266,8 +292,8 @@ class DelegateTool:
                 "type": "string",
                 "enum": ["none", "until_done"],
                 "description": (
-                    "none (default): return the job_id now. until_done: also wait on the job "
-                    "for up to wait_timeout_s seconds."
+                    "none (default): return the job_id now. until_done: also wait up to "
+                    "wait_timeout_s."
                 ),
             },
             "wait_timeout_s": {
@@ -319,6 +345,10 @@ class DelegateTool:
             return _answer(
                 target, "failed", None, False, error=f"The {kind} hand-off is not available here."
             )
+        options = args.get("options") if isinstance(args.get("options"), dict) else {}
+        if options.get("prepare") and kind in _BRIEFED_KINDS:
+            # Look first, then brief: the facts for this request, nothing sent.
+            return await self._prepare(kind, ref, tool, args, ctx)
         dispatch_args = {
             k: args.get(k)
             for k in ("target", "task", "context", "completion_criteria", "reply", "options")
@@ -330,8 +360,14 @@ class DelegateTool:
 
         result = await self._once(dispatch_args, ctx, dispatch)
         output = result.output if isinstance(result.output, dict) else {}
-        if wait == "until_done" and isinstance(output.get("job_id"), str):
+        if result.success and wait == "until_done" and isinstance(output.get("job_id"), str):
             output = await self._wait(output, timeout)
+            if kind == "coding_agent" and output.get("state") == "failed":
+                output.pop("next_step", None)
+                return ToolResult(
+                    success=False, output=output, artifacts=result.artifacts,
+                    error=_first_text(output.get("error"), output.get("summary")) or "Turn failed.",
+                )
             return ToolResult(
                 success=result.success, output=output, artifacts=result.artifacts
             )
@@ -422,12 +458,19 @@ class DelegateTool:
             under = {
                 "action": "create",
                 "prompt": _brief(task, context, criteria),
+                **_brief_extras(task, context, criteria, options),
                 **({"cli": ref} if ref else {}),
                 **{k: options[k] for k in _CODING_AGENT_OPTIONS if options.get(k)},
             }
         elif kind == "pane":
             return await self._route_pane(ref, tool, task, criteria, context, options, ctx)
         elif kind == "team_thread":
+            sent_back = await _check_team_brief(task, context, criteria, options)
+            if sent_back is not None:
+                return _answer(
+                    target, "needs_revision", None, False,
+                    error=str(sent_back.get("reason") or ""), detail=sent_back,
+                )
             under = {
                 "action": "start",
                 "task": _brief(task, context, criteria),
@@ -503,9 +546,64 @@ class DelegateTool:
             **found,
             "request_id": options.get("request_id") or data.get("request_id"),
             "prompt": _brief(task, context, criteria),
+            **_brief_extras(task, context, criteria, options),
             **{k: options[k] for k in ("while_busy", "image_refs") if k in options},
         }
         return await self._call("pane", target, tool, send, ctx, summary_task=task)
+
+    async def _prepare(
+        self, kind: str, ref: str, tool: Any, args: dict[str, Any], ctx: ExecutionContext
+    ) -> ToolResult:
+        """The brief kit for a request: what to know before the brief is written.
+
+        Starts nothing and writes no job: the result is facts for the writer
+        (files that fit, the project's checks, what the person's words leave
+        open, how the recipient wants to be written to).
+        """
+        task = str(args.get("task") or "").strip()
+        options = dict(args.get("options") or {})
+        target = f"{kind}:{ref}" if ref else kind
+        # The kit is read by the workspace tool, whatever the target kind is.
+        workspace = self._implementation("coding_agent")
+        if workspace is None:
+            return _answer(
+                target, "failed", None, False, error="The brief kit is not available here."
+            )
+        tool = workspace
+        under: dict[str, Any] = {"action": "brief_kit", "prompt": task}
+        if kind == "coding_agent":
+            under.update({k: options[k] for k in _CODING_AGENT_OPTIONS if options.get(k)})
+            if ref:
+                under["cli"] = ref
+        elif kind == "pane":
+            scope = {k: options[k] for k in ("workspace_id", "workspace", "project_id", "project")
+                     if options.get(k)}
+            resolved = await _run(tool, {"action": "resolve", "terminal_id": ref, **scope}, ctx)
+            data = resolved.output if isinstance(resolved.output, dict) else {}
+            found = data.get("target") if isinstance(data.get("target"), dict) else {}
+            if not resolved.success or not found:
+                return _answer(
+                    target, "needs_clarification", None, False,
+                    error=_first_text(data.get("reason"), resolved.error)
+                    or "The pane did not resolve.",
+                    detail=data or None,
+                )
+            under.update(found)
+        else:  # team_thread
+            under["folder"] = str(options.get("cwd") or "")
+        try:
+            result = await _run(tool, under, ctx)
+        except Exception as exc:  # noqa: BLE001 - no kit is a result, the brief is written without
+            log.warning("delegate: brief kit failed", exc_info=True)
+            return _answer(target, "failed", None, False, error=f"{type(exc).__name__}: {exc}")
+        data = result.output if isinstance(result.output, dict) else {}
+        if not result.success or data.get("status") != "prepared":
+            return _answer(
+                target, "failed", None, False,
+                error=_first_text(data.get("reason"), result.error) or "No brief kit.",
+                detail=data or None,
+            )
+        return _answer(target, "prepared", None, True, detail=data)
 
     async def _call(
         self,
@@ -528,20 +626,18 @@ class DelegateTool:
         if not result.success:
             status = str((data or {}).get("status") or (data or {}).get("state") or "")
             state = (
-                "needs_clarification"
-                if status == "needs_clarification"
-                else "refused" if status == "refused" else "failed"
+                status
+                if status in ("needs_clarification", "needs_revision", "refused")
+                else "failed"
             )
             return _answer(
                 target, state, job_id, False,
-                error=result.error or _first_text(result.output),
+                error=result.error or _first_text(result.output) or _reason_of(data),
                 detail=data if data is not None else result.output,
             )
         if not job_id:
             job_id = self._ledger_fallback(kind, target, summary_task, ctx, under)
-        state = str((data or {}).get("state") or "running")
-        if state not in jobs.STATES:
-            state = "running"
+        state = _handoff_state(kind, data)
         readiness = _readiness_of(data) if kind == "routine" else None
         if kind == "routine" and job_id:
             # Scheduling is finished either way; whether a run can work is said beside it.
@@ -576,7 +672,8 @@ class DelegateTool:
     ) -> str | None:
         """A job row for a hand-off whose implementation wrote none."""
         state = (
-            "running" if kind in ("mission", "team_thread", "agent", "coding_agent")
+            "queued" if kind == "coding_agent"
+            else "running" if kind in ("mission", "team_thread", "agent")
             else "blocked"
         )
         job_id = jobs.start(
@@ -598,6 +695,50 @@ def _brief(task: str, context: str, criteria: str) -> str:
     if criteria:
         brief += "\n\nCompletion criteria:\n" + criteria
     return brief
+
+
+def _brief_extras(
+    task: str, context: str, criteria: str, options: dict[str, Any]
+) -> dict[str, Any]:
+    """What the brief pipeline reads beside the joined prompt (``dodaios.briefs``).
+
+    The brief's three parts unjoined, so its done-when points are known as
+    such, and what the writer says the person's words stand for
+    (``options.resolved``), which the project's glossary keeps.
+    """
+    from dodaios.briefs.handoff import PARTS_KEY
+
+    extras: dict[str, Any] = {
+        PARTS_KEY: {"task": task, "context": context, "criteria": criteria}
+    }
+    if isinstance(options.get("resolved"), list):
+        extras["_resolved_words"] = options["resolved"]
+    return extras
+
+
+async def _check_team_brief(
+    task: str, context: str, criteria: str, options: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The reply for a team thread's brief that goes back to its writer, else ``None``.
+
+    A team thread is briefed like any coding agent; its seats are picked by
+    the team, so only the folder is known of the recipient. A fault in the
+    check lets the hand-off through.
+    """
+    from dodaios.briefs import handoff
+    from dodaios.briefs.model import Recipient
+
+    if not handoff.enabled():
+        return None
+    try:
+        decision = await handoff.check(
+            _brief_extras(task, context, criteria, options),
+            [Recipient(kind="team_thread", folder=str(options.get("cwd") or ""))],
+        )
+    except Exception:  # noqa: BLE001 - the check must not cost the person their hand-off
+        log.warning("delegate: team brief check failed; the hand-off goes on", exc_info=True)
+        return None
+    return None if decision.send else decision.reply()
 
 
 async def _run(tool: Any, args: dict[str, Any], ctx: ExecutionContext) -> ToolResult:
@@ -632,9 +773,23 @@ def _answer(
         # Scheduled, but a run cannot work yet: the cards to open come before any "done".
         output["readiness"] = readiness
         output["next_step"] = str(readiness.get("instruction") or "")
+    elif success and job_id and state == "queued" and target.partition(":")[0] == "coding_agent":
+        output["next_step"] = (
+            "Delivery accepted. Check job_status for runner activity or a startup failure."
+        )
     elif success and job_id:
         output["next_step"] = (
             "Handed over, not done. Check job_status or await_jobs before you say it is finished."
+        )
+    elif state == "needs_revision":
+        output["next_step"] = (
+            "Nothing was sent. Revise the brief with detail.fix and detail.brief_kit, then "
+            "call delegate again with the same target; the revised brief is sent as it is."
+        )
+    elif state == "prepared":
+        output["next_step"] = (
+            "Nothing was sent. Write the brief from detail.brief_kit and call delegate again "
+            "without options.prepare."
         )
     return ToolResult(
         success=success, output=output, error=None if success else (error or state),

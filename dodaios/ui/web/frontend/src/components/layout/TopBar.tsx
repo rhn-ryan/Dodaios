@@ -13,13 +13,14 @@ import { cn } from "@/lib/utils";
 import { CodingModeBadge } from "@/components/layout/CodingModeBadge";
 import { SectionNavButtons } from "@/components/layout/SectionNavButtons";
 import { LayoutMenuButton } from "@/components/layout/tiling/LayoutMenuButton";
-import { AppSurfaceSwitch } from "@/components/layout/AppSurfaceSwitch";
+import { AssistantPanelToggle } from "@/components/home/AssistantPanelToggle";
 import { IDE_SECTIONS } from "@/lib/ideSections";
 import { openExternalUrl } from "@/lib/openExternal";
 import { IdeSidePanelToggle } from "@/components/agentic/sidePanel/IdeSidePanelToggle";
 import { ThreadTerminalToggle } from "@/components/agentic/threads/ThreadTerminalToggle";
 import { useIdeSidePanelStore } from "@/store/ideSidePanel";
 import { useIdeThreadsStore } from "@/store/ideThreads";
+import { useHomeStore } from "@/store/home";
 import { useDesktopChrome, WindowControls } from "@/components/layout/WindowControls";
 
 /**
@@ -27,11 +28,11 @@ import { useDesktopChrome, WindowControls } from "@/components/layout/WindowCont
  *
  * It is one thin row at the top of the window: back/forward at the left, the
  * empty middle to drag the window, and minimize, maximize and close at the
- * right. The middle carries the app's own switch, Dodaios or IDE. Theme,
- * restart and the sidebar toggles are not caption buttons; the theme lives in
- * Settings. On the Agentic IDE the caption also carries the
- * panel toggles beside the window buttons: the thread layout's terminal
- * drawer, then the side panel.
+ * right. The middle carries nothing: what the main area shows is picked in
+ * the sidebar. Theme, restart and the sidebar toggles are not caption
+ * buttons; the theme lives in Settings. Beside the window buttons stand the
+ * toggles of what the main area shows: a coding thread's terminal drawer and
+ * side panel, the assistant's panel beside its conversation.
  *
  * The update button below (rendered in the sidebar) restarts through
  * ``/api/settings/restart-app``, which spawns a detached relauncher (see
@@ -104,11 +105,9 @@ export function TopBar() {
           if (chrome.frameless) chrome.command("maximize");
         }}
       />
-      {/* Tool windows show one view only, so there is no place to switch. */}
-      {!solo && <SurfaceCaptionSwitch />}
       <div className="flex shrink-0 items-center">
         <CodingModeBadge />
-        <IdeCaptionPanelToggle />
+        <CaptionPanelToggles />
         {controls === "trailing" && (
           <WindowControls controls={controls} maximized={chrome.maximized} onCommand={chrome.command} />
         )}
@@ -118,27 +117,21 @@ export function TopBar() {
 }
 
 /**
- * Dodaios or IDE, centred in the caption on every screen. It floats over the
- * drag handle rather than splitting it, so the strip keeps dragging on both
- * sides of the switch.
+ * The toggles that belong to what the main area shows, always at the same
+ * place. Over a coding thread: the terminal drawer in the thread layout (the
+ * grid is all terminals already, and a maximized side panel covers the
+ * thread), then the side panel in every layout. Over the assistant's
+ * conversation: its panel. A page with no panel of its own shows none.
  */
-function SurfaceCaptionSwitch() {
-  return (
-    <div className="pointer-events-none absolute inset-y-0 left-1/2 flex -translate-x-1/2 items-center">
-      <AppSurfaceSwitch className="pointer-events-auto" />
-    </div>
-  );
-}
-
-/**
- * The IDE's panel toggles, only on the IDE: the terminal drawer in the thread
- * layout (the grid is all terminals already, and a maximized side panel covers
- * the thread), then the side panel in every layout.
- */
-function IdeCaptionPanelToggle() {
+function CaptionPanelToggles() {
   const onIde = useEventStore((s) => IDE_SECTIONS.includes(s.activeSection));
+  // An agent's own chat on the front page has no panel beside it.
+  const onChats = useEventStore((s) => s.activeSection === "chats");
+  const ownChat = useHomeStore((s) => s.agentChatId === null);
+  const onAssistant = onChats && ownChat;
   const threads = useIdeThreadsStore((s) => s.layout === "threads");
   const panelCovers = useIdeSidePanelStore((s) => s.open && s.maximized);
+  if (onAssistant) return <AssistantPanelToggle />;
   if (!onIde) return null;
   return (
     <div className="flex items-center gap-0.5">
@@ -347,6 +340,18 @@ export function UpdateButton({ placement = "titlebar" }: { placement?: "titlebar
   // verdict file survives on disk, so a ref alone would re-announce the same
   // update on every launch until the next one overwrote it.
   const lastResult = status?.last_result;
+  const lastFailure = lastResult && !lastResult.ok
+    ? t(lastResult.rolled_back ? "topbar.update_rolled_back" : "topbar.update_rollback_incomplete")
+    : null;
+  const failureDetail = lastResult?.failure_stage
+    ? t(`topbar.update_failure_${lastResult.failure_stage}`)
+    : null;
+  const failureNotice = lastFailure && (
+    <div className="mt-2 text-micro leading-relaxed text-warning">
+      <p>{lastFailure}</p>
+      {failureDetail && <p>{failureDetail}</p>}
+    </div>
+  );
   useEffect(() => {
     if (!lastResult) return;
     const key = `${lastResult.ok ? "ok" : "fail"}:${lastResult.completed_at ?? "unknown"}`;
@@ -359,10 +364,10 @@ export function UpdateButton({ placement = "titlebar" }: { placement?: "titlebar
         "success",
         fill(t("topbar.update_installed"), { version: status?.current ?? "" }),
       );
-    } else {
-      pushToast("warning", t("topbar.update_rolled_back"));
+    } else if (lastFailure) {
+      pushToast("warning", lastFailure);
     }
-  }, [lastResult, pushToast, status?.current, t]);
+  }, [lastResult, lastFailure, pushToast, status?.current, t]);
 
   const idle = !status?.managed || (!status.update_available && !status.pending_update);
   // In the title strip the button only exists while there is something to
@@ -372,6 +377,7 @@ export function UpdateButton({ placement = "titlebar" }: { placement?: "titlebar
   if (idle && !inSidebar) return null;
   if (idle) {
     const managed = Boolean(status?.managed);
+    const idleTitle = t(lastFailure ? "topbar.update_failed" : "topbar.update_up_to_date");
     const checkNow = async () => {
       if (checking) return;
       setChecking(true);
@@ -386,8 +392,8 @@ export function UpdateButton({ placement = "titlebar" }: { placement?: "titlebar
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          aria-label={t("topbar.update_up_to_date")}
-          title={t("topbar.update_up_to_date")}
+          aria-label={idleTitle}
+          title={idleTitle}
           aria-haspopup="dialog"
           aria-expanded={open}
           data-testid="update-button"
@@ -402,16 +408,17 @@ export function UpdateButton({ placement = "titlebar" }: { placement?: "titlebar
         {open && (
           <div
             role="dialog"
-            aria-label={t("topbar.update_up_to_date")}
+            aria-label={idleTitle}
             data-testid="update-panel"
             className="absolute bottom-full left-0 z-50 mb-2 w-64 rounded-lg bg-popover p-3 text-left shadow-float"
           >
-            <div className="text-meta font-semibold text-foreground-strong">{t("topbar.update_up_to_date")}</div>
+            <div className="text-meta font-semibold text-foreground-strong">{idleTitle}</div>
             {status?.current && (
               <div className="mt-0.5 text-micro text-muted-foreground">
                 {fill(t("topbar.update_current_version"), { version: status.current })}
               </div>
             )}
+            {failureNotice}
             {managed ? (
               <button
                 type="button"
@@ -709,6 +716,7 @@ export function UpdateButton({ placement = "titlebar" }: { placement?: "titlebar
               <div className="mt-0.5 text-micro text-muted-foreground">
                 {fill(t("topbar.update_current_version"), { version: status.current })}
               </div>
+              {failureNotice}
               {notes && (
                 <div className="mt-2.5 max-h-48 overflow-y-auto whitespace-pre-wrap border-t border-border pt-2.5 text-micro leading-relaxed text-muted-foreground">
                   {notes}

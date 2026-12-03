@@ -494,7 +494,7 @@ def _gemini_schema_keys() -> frozenset[str]:
         keys.update(f.alias for f in fields.values() if f.alias)
         if keys:
             return frozenset(keys)
-    except Exception as exc:  # noqa: BLE001 — the fallback list is the answer
+    except Exception as exc:  # broad-except: the fallback list is the answer
         log.debug("gemini: schema field set not introspectable (%s) — using the fallback", exc)
     return _GEMINI_SCHEMA_KEYS_FALLBACK
 
@@ -530,7 +530,8 @@ def _sanitize_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
     ``properties`` the keys are property NAMES a tool author chose, and
     judging those against the allow-list would delete the parameters
     themselves. Values that are data rather than schemas (``example``,
-    ``default``, ``enum``) are passed through untouched.
+    ``default``) are passed through untouched; ``enum`` is rewritten into the
+    string-only form Gemini accepts (:func:`_gemini_enum`).
 
     Exclusive numeric bounds (``exclusiveMinimum``/``exclusiveMaximum`` from
     Pydantic ``Field(gt=...)``/``Field(lt=...)``) are first converted to the
@@ -562,8 +563,64 @@ def _sanitize_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
             out[k] = _gemini_single_type(v)
         else:
             out[k] = v
+    if "enum" in out:
+        out = _gemini_enum(out)
     if out.get("type") == "array" and not _gemini_schema_is_typed(out.get("items")):
         out["items"] = _gemini_array_items(schema)
+    return out
+
+
+def _enum_text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def _enum_type(members: list[Any]) -> str:
+    """The JSON type an untyped ``enum`` implies from its members."""
+    if members and all(isinstance(m, int) and not isinstance(m, bool) for m in members):
+        return "integer"
+    if members and all(isinstance(m, (int, float)) and not isinstance(m, bool) for m in members):
+        return "number"
+    if members and all(isinstance(m, bool) for m in members):
+        return "boolean"
+    return "string"
+
+
+def _gemini_enum(schema: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite one schema node's ``enum`` into the form Gemini accepts.
+
+    Gemini takes ``enum`` only on ``type: string``, and google-genai types its
+    members as ``list[str]``. A tool with an integer enum (the clip tool's
+    ``fps``: 24, 30, 60) failed the WHOLE GenerateContentConfig with three
+    ``string_type`` errors, so the brain answered nothing at all (#2103); a
+    stringified enum on an integer type is refused by the API instead
+    ("enum: only allowed for STRING type").
+
+    A string node keeps its members, written as strings. Any other type keeps
+    its type, so the tool still receives the number it expects, and the
+    allowed values move into the description, where the model still reads
+    them. An untyped node takes the type its members imply. A ``null``
+    member becomes the ``nullable`` flag. Returns a shallow copy.
+    """
+    values = schema.get("enum")
+    if not isinstance(values, (list, tuple)):
+        return schema
+    out = dict(schema)
+    members = [m for m in values if m is not None]
+    if len(members) < len(values):
+        out["nullable"] = True
+    kind = out.get("type")
+    if not isinstance(kind, str) or not kind.strip():
+        kind = _enum_type(members)
+        if not (out.get("anyOf") or out.get("any_of")):
+            out["type"] = kind
+    if kind.strip().lower() == "string" and members:
+        out["enum"] = [_enum_text(m) for m in members]
+        return out
+    out.pop("enum")
+    if members:
+        note = "One of: " + ", ".join(_enum_text(m) for m in members) + "."
+        description = str(out.get("description") or "").strip()
+        out["description"] = f"{description} {note}" if description else note
     return out
 
 
@@ -1122,7 +1179,7 @@ class GeminiBrain:
             config_dict["automatic_function_calling"] = _genai_types.AutomaticFunctionCallingConfig(
                 disable=True
             )
-        except Exception:  # noqa: BLE001 — never break the brain call over an SDK shape change
+        except Exception:  # broad-except: never break the brain call over an SDK shape change
             log.debug("could not disable Gemini automatic_function_calling", exc_info=True)
 
         # Latency-Sprint-1: thinking. Gemini 3 wants ``thinking_level``;
@@ -1138,7 +1195,8 @@ class GeminiBrain:
                 effort=getattr(req, "reasoning_effort", None),
                 rejected_budgets=self._rejected_thinking_budgets,
             )
-        except Exception:  # noqa: BLE001 — old SDK / unexpected shape
+        except Exception:  # broad-except: old SDK / unexpected shape
+            log.warning("complete: old SDK / unexpected shape", exc_info=True)
             thinking_cfg, thinking_kind = None, ""
         if thinking_cfg is not None:
             config_dict["thinking_config"] = thinking_cfg
@@ -1346,7 +1404,7 @@ class GeminiBrain:
                         pending_rejected_budget,
                     )
                 return
-            except Exception as exc:  # noqa: BLE001 — BUG-019 stale-cache recovery
+            except Exception as exc:  # broad-except: BUG-019 stale-cache recovery
                 if attempt == 1 and cache_name and _is_stale_context_cache_error(exc):
                     log.warning(
                         "Gemini stale context-cache (BUG-019) — invalidating "

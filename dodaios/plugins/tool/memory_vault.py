@@ -10,9 +10,13 @@ Risk tier: safe; both only touch the local vault file.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from dodaios.core.protocols import ExecutionContext, ToolResult
+from dodaios.rsi import overlay
+
+log = logging.getLogger(__name__)
 
 
 def _vault() -> Any:
@@ -26,7 +30,8 @@ def _conversation(query: str, limit: int) -> list[dict[str, Any]]:
         from dodaios.agent_chat.lead import search_conversation
 
         return search_conversation(query, limit=min(limit, 6))
-    except Exception:  # noqa: BLE001 — the conversation is extra; memory still answers
+    except Exception:  # broad-except: the conversation is extra; memory still answers
+        log.debug("_conversation: the conversation is extra; memory still answers", exc_info=True)
         return []
 
 
@@ -80,7 +85,8 @@ class MemorySearchTool:
             if vault is None:
                 return []
             hits = vault.search(query, limit=limit, include_closed=history)
-            vault.mark_used(h.memory.id for h in hits if not h.memory.expired_at)
+            if not overlay.replaying():  # a benchmark run counts nothing as used
+                vault.mark_used(h.memory.id for h in hits if not h.memory.expired_at)
             return [_describe(h.memory) for h in hits]
 
         rows = await asyncio.to_thread(_run)

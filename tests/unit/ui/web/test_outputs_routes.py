@@ -3,7 +3,7 @@
 Focus: H1 bug — `_mission_status_lookup` previously used the names of
 ``tasks/<task_id>/`` subdirectories as the ``WHERE id LIKE 'prefix%'``
 input. Those names are ``Step.task_id`` UUIDs (a fresh UUIDv7 minted per
-step by the Kontrollierer), not the ``mission_id`` the
+step by the Controller), not the ``mission_id`` the
 Mission-Manager persists in ``missions.id``. The lookup therefore never
 matched and every ``mission_<short>/`` directory rendered as
 ``status="unknown"`` in the UI.
@@ -118,7 +118,7 @@ def app(tmp_path: Path, db_conn: aiosqlite.Connection) -> FastAPI:
 
 
 def _make_mission_dir(root: Path, mission_id: str) -> Path:
-    """Create a ``mission_<mission_id[:13]>`` dir as the Kontrollierer does."""
+    """Create a ``mission_<mission_id[:13]>`` dir as the Controller does."""
     d = root / f"mission_{mission_id[:13]}"
     d.mkdir(parents=True, exist_ok=True)
     return d
@@ -937,7 +937,7 @@ async def test_list_outputs_mission_dir_ignores_task_subdir_names(
     """
     mission_id = "019e3600-d000-7000-8000-000000000020"
     mission_dir = _make_mission_dir(tmp_path, mission_id)
-    # Mimic the Kontrollierer task tree: ``tasks/<task_id[:13]>/``. The
+    # Mimic the Controller task tree: ``tasks/<task_id[:13]>/``. The
     # task_id is intentionally a completely different UUID prefix.
     task_id_prefix = "feedface-cafe"
     (mission_dir / "tasks" / task_id_prefix).mkdir(parents=True)
@@ -1447,6 +1447,22 @@ def test_open_native_calls_platform_when_enabled(app):
     assert r.status_code == 200
     assert r.json()["opened"] is True
     opn.assert_called_once()
+
+
+def test_open_native_reveals_a_program_instead_of_launching_it(app):
+    root = Path(app.state.outputs_root)
+    slug = "mission_019ed2dfd0fab"
+    rel = _make_deliverable(root, "019ed2dfd0fab1234", "run.hta", "<hta>")
+    app.state.native_file_actions = True
+    client = TestClient(app)
+    with (
+        patch("dodaios.platform.open_path.open_file", return_value=True) as opn,
+        patch("dodaios.platform.open_path.reveal_in_folder", return_value=True) as rev,
+    ):
+        r = client.post(f"/api/outputs/{slug}/files/{rel}/open-native")
+    assert r.status_code == 200
+    opn.assert_not_called()
+    rev.assert_called_once()
 
 
 def test_download_inline_html_has_csp(app):

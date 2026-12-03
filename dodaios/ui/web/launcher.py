@@ -471,7 +471,6 @@ async def _run_headless(args) -> int:
                 elif message["type"] == "lifespan.shutdown":
                     await send({"type": "lifespan.shutdown.complete"})
                     return
-            return
         # Websocket while warming: answer NOW with accept-then-close 1013.
         # Holding the handshake open makes browsers time out after tens of
         # seconds and report an opaque 1006, so a headless boot watched from a
@@ -534,9 +533,13 @@ async def _run_headless(args) -> int:
 
         assert_bind_safe(_host, _control_key.get_control_key())
     _port = args.port if args.port is not None else _fast_admin_port()
+    # Requests from here arrive on a real socket: local open access is for
+    # this user's own processes, not for every account on loopback.
+    from dodaios.ui.web import peer_owner as _peer_owner
+
     _bootstrap_server = uvicorn.Server(
         uvicorn.Config(
-            app=_bootstrap_app,
+            app=_peer_owner.from_socket(_bootstrap_app),
             host=_host,
             port=_port,
             log_level="warning",
@@ -739,7 +742,7 @@ async def _run_headless(args) -> int:
                 ResponseGenerated(
                     trace_id=evt.trace_id,
                     text=message,
-                    language="de",
+                    language="en",
                     source_layer="brain",
                 )
             )
@@ -813,7 +816,7 @@ async def _run_headless(args) -> int:
                 ResponseGenerated(
                     trace_id=evt.trace_id,
                     text=message,
-                    language="de",
+                    language="en",
                     source_layer="brain",
                 )
             )
@@ -1155,33 +1158,6 @@ def _start_background_service_duties(state, stop_event, *, persistent: bool = Fa
     return task, tray
 
 
-async def _drain_running_routines(state, *, drain_s: float, poll_s: float) -> None:
-    """Let routine runs already in flight finish (bounded) before stopping.
-
-    Stopping cancels their token; a long agent run would otherwise be lost
-    just because the user opened the window. The desktop waits longer than
-    this budget before it stops the service itself.
-    """
-    from loguru import logger
-
-    from dodaios.core import background_service as bg
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + drain_s
-    running = bg.work_from_state(state).running
-    if running:
-        logger.info(
-            "background: {} routine run(s) still in flight — up to {:.0f}s to finish",
-            running,
-            drain_s,
-        )
-    while running and loop.time() < deadline:
-        await asyncio.sleep(poll_s)
-        running = bg.work_from_state(state).running
-    if running:
-        logger.warning("background: {} run(s) still going — they stop with the service", running)
-
-
 async def _watch_background_service(
     state,
     stop_event,
@@ -1191,7 +1167,8 @@ async def _watch_background_service(
     idle_strikes: int | None = None,
 ) -> None:
     """End the service when the desktop asks for the app back, or when the
-    work it was started for is gone (no armed routine, no channel, no run)."""
+    work it was started for is gone (no armed routine, no channel, no run, no
+    learning the person keeps running)."""
     from loguru import logger
 
     from dodaios.core import background_service as bg
@@ -1205,7 +1182,7 @@ async def _watch_background_service(
     while not stop_event.is_set():
         await asyncio.sleep(poll)
         if bg.handover_requested():
-            await _drain_running_routines(state, drain_s=bg.HANDOVER_DRAIN_S, poll_s=poll)
+            await bg.hand_back(state, drain_s=bg.HANDOVER_DRAIN_S, poll_s=poll)
             logger.info("background: the desktop app is opening — handing the agents back")
             stop_event.set()
             return
@@ -1217,7 +1194,7 @@ async def _watch_background_service(
             continue
         strikes += 1
         if strikes >= strikes_needed:
-            logger.info("background: no routines, channels or runs left — service exits")
+            logger.info("background: no routines, channels, runs or learning left — service exits")
             stop_event.set()
             return
 
@@ -1904,7 +1881,7 @@ def _take_over_from_background_service(*, expected_pid: int | None = None):
                 timeout=0.5, terminate=lambda _pid: False
             ),
             busy_error=_desktop_app.SingleInstanceError,
-            find_pid=find_service,
+            find_pid=find_service, terminate=_desktop_app._terminate_pid,
         )
     except Exception:  # noqa: BLE001 — fall through to the normal lock handling
         import logging as _logging
@@ -2345,8 +2322,14 @@ def _main(argv: list[str] | None = None) -> int:
 
     # From here on every desktop launch is written down — see the helper.
     if not args.headless:
-        from dodaios.ui.relauncher import remember_desktop_launch_args  # noqa: PLC0415
+        from dodaios.ui.relauncher import (  # noqa: PLC0415
+            DESKTOP_SPAWN_ENV_VAR,
+            remember_desktop_launch_args,
+        )
 
+        # Meant for this boot only (see the constant); the terminals this app
+        # hosts must not inherit it.
+        os.environ.pop(DESKTOP_SPAWN_ENV_VAR, None)
         remember_desktop_launch_args(port=args.port, dev=args.dev, no_lock=args.no_lock)
         _install_boot_trace(_raw_argv)
     if _identity_report is not None:

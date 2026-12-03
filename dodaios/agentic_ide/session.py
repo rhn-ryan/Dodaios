@@ -80,6 +80,11 @@ from uuid import uuid4
 
 from loguru import logger
 
+from dodaios.core.workspace_view import (
+    VIEW_CHAT,
+    VIEW_GRID,
+    coerce_view,
+)
 from dodaios.workspace import agents as workspace_agents
 from dodaios.workspace import launch_picks
 
@@ -88,6 +93,7 @@ from . import (
     layout_tree,
     library,
     opening,
+    pane_launch,
     pane_sessions,
     prompt_history,
     recap_engine,
@@ -117,11 +123,6 @@ from .terminal_input import (
     is_pointer_noise_only,
 )
 from .transcript import ReplayBuffer, Transcript
-from .workspace_view import (
-    VIEW_CHAT,
-    VIEW_GRID,
-    coerce_view,
-)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from dodaios.agent_accounts import AgentAccount
@@ -1522,7 +1523,8 @@ class Terminal:
         reading is the same one the grid's badge uses (:mod:`.activity`), so a
         pane cannot say "working" in one place and "done" in the other.
         """
-        reading = self.reading()
+        from .task_state import row_activity
+
         return {
             "key": self.key,
             # The pane's LIFETIME id, not its call-sign: T1 is handed on to a
@@ -1535,9 +1537,7 @@ class Terminal:
             "accepts_prompts": accepts_prompts(self.agent),
             "status": self.status,
             "exit_code": self.exit_code,
-            "activity": reading.activity,
-            "activity_since": reading.since,
-            "worked": has_work_behind_it(self),
+            **row_activity(self),
             "started_at": self.started_at,
             "last_output_at": self.last_output_at,
             # The opening of what was last asked of it — the closest thing a
@@ -1660,7 +1660,7 @@ class Session:
     # reported by the mounted frontend and deliberately excluded from resume
     # snapshots: after a restart the UI reports what it actually shows again.
     #
-    # Which reading mode is on screen — see ``agentic_ide.workspace_view``. It
+    # Which reading mode is on screen — see ``core.workspace_view``. It
     # travels as a name rather than the ``chat_view`` boolean it replaced, so a
     # further mode reads correctly here without re-deriving what "not chat" was
     # supposed to mean.
@@ -2053,17 +2053,6 @@ class _Inherit:
 #: ``add_terminal(computer_id=...)`` default: a split runs where its anchor
 #: runs, any other new pane where the whole workspace runs.
 INHERIT_PLACEMENT: Any = _Inherit()
-
-
-def _remote_commands(terms: Sequence[Terminal]) -> dict[str, str]:
-    """What must be on a computer's PATH before ``terms`` can start there."""
-    needed = {"tmux": "tmux"}
-    for term in terms:
-        spec = workspace_agents.get_agent(term.agent)
-        argv = remote_agent_argv(term.agent)
-        if spec is not None and spec.is_coding_agent and not spec.shell_launch and argv:
-            needed[term.display_name] = argv[0]
-    return needed
 
 
 def _copy_key(local: str) -> tuple[str, Path | None]:
@@ -3035,7 +3024,10 @@ class Registry:
                         and resolved_account == requested_account,
                         # Picked per pane in the wizard, checked against what
                         # this CLI offers (dodaios.workspace.launch_picks).
-                        model=launch_picks.normalize_model(agent, entry.get("model")),
+                        model=pane_launch.pane_model(
+                            agent, entry.get("model"), root, resolved_account,
+                            remote=bool(computer_id),
+                        ),
                         effort=launch_picks.normalize_effort(agent, entry.get("effort")),
                         permission_mode=launch_picks.normalize_permission(
                             agent, entry.get("permission_mode")
@@ -4485,22 +4477,9 @@ class Registry:
                     "Agentic IDE: {} has no conversation to fork — starting fresh",
                     term.name,
                 )
-        # What the pane was OPENED on, put back on the command line. A resume
-        # gets them too: the CLI reads a conversation back, never the model or
-        # the permission stance it ran under, so a restored pane without these
-        # would silently drop to the vendor's defaults. Every value is checked
-        # against what this CLI actually offers before it becomes an argument
-        # (:func:`dodaios.workspace.launch_picks.launch_argv`) — a pick it
-        # cannot express costs nothing but itself.
-        argv = (
-            *argv,
-            *launch_picks.launch_argv(
-                term.agent,
-                model=term.model,
-                effort=term.effort,
-                permission_mode=term.permission_mode,
-            ),
-        )
+        # Resume on the chosen account's model. A removed model needs a new
+        # selection before anything can reach the terminal.
+        argv = (*argv, *pane_launch.argv(term, session.folder))
         if continuing is not None:
             argv = (*argv, *continuing)
             term.resumed = True
@@ -5687,7 +5666,7 @@ class Registry:
                 chosen = _prevailing_agent(session)
             if not is_runnable(chosen):
                 raise SessionError(f"Unknown agent: {chosen}")
-            target = self._new_pane_computer(session, base if anchor else None, computer_id)
+            target = self.new_pane_computer(session, base if anchor else None, computer_id)
             launcher = remote_agent_argv if target else agent_argv
             if launcher(chosen) is None:
                 raise SessionError(_unavailable(chosen))
@@ -5748,7 +5727,10 @@ class Registry:
                 # must not be pinned as one.
                 account_pinned=requested_account is not None
                 and resolved_account == requested_account,
-                model=launch_picks.normalize_model(chosen, model),
+                model=pane_launch.pane_model(
+                    chosen, model, folder, resolved_account, default_folder=session.folder,
+                    remote=bool(target),
+                ),
                 effort=launch_picks.normalize_effort(chosen, effort),
                 permission_mode=launch_picks.normalize_permission(chosen, permission_mode),
                 folder=folder,
@@ -6043,7 +6025,7 @@ class Registry:
         key, top = await self._copy_root(local)
         async with self._copy_lock(computer_id, key):
             try:
-                await remote.preflight(pool, _remote_commands([term]), where)
+                await remote.preflight(pool, pane_launch.remote_commands([term.agent]), where)
                 placement, joined = await self._join_or_copy(
                     pool, computer_id, local, key, top, term, placements
                 )
@@ -6094,7 +6076,8 @@ class Registry:
         where = self._computer_label(computer_id)
         placements: dict[str, tuple[remote.Placement, str]] = {}
         try:
-            await remote.preflight(pool, _remote_commands(terms), where)
+            commands = pane_launch.remote_commands([term.agent for term in terms])
+            await remote.preflight(pool, commands, where)
             for term in terms:
                 local = term.cwd(session.folder)
                 key, top = await self._copy_root(local)
@@ -6200,7 +6183,9 @@ class Registry:
         return self._copy_locks.setdefault((computer_id, key), asyncio.Lock())
 
     @staticmethod
-    def _new_pane_computer(session: Session, anchor: Terminal | None, wanted: Any) -> str:
+    def new_pane_computer(
+        session: Session, anchor: Terminal | None = None, wanted: Any = INHERIT_PLACEMENT,
+    ) -> str:
         """Where a new pane runs: named, else beside its anchor, else with the workspace."""
         if wanted is not INHERIT_PLACEMENT:
             return str(wanted or "")
@@ -7157,6 +7142,14 @@ class Registry:
             from .delegation_wait import track_submission
 
             track_submission(self, owner, result)
+            # A brief the voice composer wrote is on record as delivered once
+            # the pane took it (a no-op for any other text).
+            from dodaios.briefs.handoff import note_composed_sent
+
+            note_composed_sent(
+                text, result.last_job_id or f"pane:{result.history_id}:{int(time.time() * 1000)}",
+                thread_id="pane:" + str(result.history_id or ""),
+            )
             return result
 
     @staticmethod

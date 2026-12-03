@@ -43,7 +43,7 @@ produce a *managed* or *dev* install, which updates through git - see
 Everything starts from one PyInstaller build:
 
 ```bash
-pyinstaller dodaios.spec --noconfirm --clean
+pyinstaller packaging/dodaios.spec --noconfirm --clean
 ```
 
 `onedir`, not `onefile`: no 3-5 second extraction on every launch, and each DLL
@@ -78,14 +78,14 @@ Layout:
 `packaging/pyinstaller_rthook_frozen.py` runs before anything imports `jarvis`
 and points the two documented overrides at the per-user application directory:
 
-- `JARVIS_CONFIG` -> `%LOCALAPPDATA%\Jarvis\jarvis.toml` (`~/.jarvis/jarvis.toml`
+- `DODAIOS_CONFIG` -> `%LOCALAPPDATA%\Jarvis\jarvis.toml` (`~/.jarvis/jarvis.toml`
   off Windows), seeded once from the copy inside the bundle
-- `JARVIS_DATA_DIR` -> `<that directory>/data`
+- `DODAIOS_DATA_DIR` -> `<that directory>/data`
 
 Without it, `dodaios.core.config` would anchor both to the bundle's own
 directory, where an in-place upgrade overwrites the user's settings and an
-uninstall deletes their memory. An explicitly exported `JARVIS_CONFIG` /
-`JARVIS_DATA_DIR` still wins, so a maintainer can point a frozen build at a
+uninstall deletes their memory. An explicitly exported `DODAIOS_CONFIG` /
+`DODAIOS_DATA_DIR` still wins, so a maintainer can point a frozen build at a
 scratch directory.
 
 ---
@@ -247,12 +247,18 @@ approval in SignPath, then refuses the signed file unless
 SignPath Foundation. When both SignPath and Azure are configured, SignPath
 is used.
 
-On Windows the workflow signs the **setup executable**. That is the file the
-browser marks with Mark-of-the-Web, so it is the signature SmartScreen weighs;
-files the installer then writes carry no MOTW of their own. Signing the inner
-binaries as well (run PyInstaller, sign `dist/Jarvis`, then
-`build.ps1 -SkipPyInstaller`) mainly helps against antivirus false positives on
-PyInstaller bootloaders, and can be added the same way.
+Both Windows signing paths cover the **setup executable**. Windows 11 Smart
+App Control can also block an installed executable such as `dodaios.exe` or
+`DodaiosApp.exe` when it starts. The setup signature covers the installer file.
+Each executable Windows loads has its own trust decision.
+
+For a release intended to run under that policy, the release team needs to
+sign the project’s launchers with a trusted publisher certificate before Inno
+Setup packages them, verify the bundled dependencies’ signatures, and sign the
+finished setup. Check the signatures on the installed files and exercise both
+the Start menu launcher and `dodaios --version` on Windows 11 with Smart App
+Control enabled. The current release smoke checks the downloaded setup file.
+See [Microsoft’s Smart App Control signing guidance](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/smart-app-control).
 
 ---
 
@@ -262,10 +268,15 @@ PyInstaller bootloaders, and can be added the same way.
 manually via `workflow_dispatch`):
 
 1. `windows`, `macos` (arm64 + x64) and `linux` each install Python 3.12 and
-   Node 22, `pip install -e ".[desktop,dev]"` (macOS adds `desktop-macos`), run
-   their OS build script and upload the artifact. The macOS jobs also read the
-   finished `.app` with `scripts/ci/check_frozen_macos_app.py` before the
-   headless smoke test.
+   Node 22, then the project's `desktop` and `dev` extras (macOS adds
+   `desktop-macos`) from `uv.lock` with every hash enforced
+   (`python scripts/ci/install_locked.py --extra desktop --extra dev`), run
+   their OS build script and upload the artifact. The frozen app therefore
+   carries the dependency set the lock names and CI tests, not whatever a
+   fresh `pip install -e ".[desktop,dev]"` would resolve on release day; a
+   file that does not match its hash in the lock stops the build. The macOS
+   jobs also read the finished `.app` with
+   `scripts/ci/check_frozen_macos_app.py` before the headless smoke test.
 2. `checksums` downloads all of them, refuses to continue if any promised
    asset is missing, and writes `installers-SHA256SUMS.txt` (plain `sha256sum`
    format, flat file names), re-verified with `sha256sum -c`.
@@ -351,6 +362,15 @@ still holds - but the honest answer is "no restart needed from you".
 Managed installs keep today's behaviour untouched: the frozen branch is entered
 only when `is_frozen()` is true, and the frozen branch never runs git.
 
+A managed update is checked against the same release key. Every release
+carries `payload-commit.txt`, the commit it was built from, and
+`payload-commit.txt.cosign.sig`, the release key's signature over that file
+(`sign-installer.yml`). `apply` fetches the release tag and stages its commit
+only when that commit is the one the signed file names
+(`dodaios/core/release_commit.py`). A release without the pair, a signature of
+another key and a tag that points at another commit are refused before
+anything is staged, so a tag someone moved is never installed.
+
 A managed update is applied by the restart helper of the version that is being
 replaced: it resets the checkout to the new revision, runs that revision's
 installer, verifies its UI bundle and starts it. The helper does not assume the
@@ -383,13 +403,13 @@ crosses it:
 
 - the Windows launcher copy the desktop app runs as
   (`WINDOWS_BRANDED_LAUNCHER_FILE_NAME`) and its one-process loop guard, the
-  environment variable `JARVIS_BRANDED_LAUNCH`
+  environment variable `DODAIOS_BRANDED_LAUNCH`
   (`WINDOWS_BRANDED_LAUNCH_ENV_VAR`). The helper starts the new launcher
   module through the old copy when one still exists, otherwise through the
   interpreter;
 - the launcher module written into autostart entries and shortcuts
   (`LAUNCHER_MODULE` in `dodaios/autostart/command.py`, `_LAUNCHER_MODULE` in
-  `dodaios/ui/icon_utils.py`). The helper rewrites neither: shortcuts are
+  `dodaios/desktop_shell/icon_utils.py`). The helper rewrites neither: shortcuts are
   renewed by the installer of the new release, the autostart entry by the new
   app when it first starts;
 - processes of the old version that outlive the app window, such as the

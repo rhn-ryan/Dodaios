@@ -26,7 +26,7 @@ import type { PaneSplitDirection } from "@/components/agentic/WorkspaceTerminalH
 import { cn } from "@/lib/utils";
 import { BrandedSelect } from "@/components/ui/select";
 import { useEventStore } from "@/store/events";
-import { useIdeChatStore } from "@/store/ideChat";
+import { useIdeChatStore, usePanelWorkspace } from "@/store/ideChat";
 import { useIdeProjectsStore } from "@/store/ideProjects";
 import { useIdeSidePanelStore } from "@/store/ideSidePanel";
 import { useIdeSkillsStore } from "@/store/ideSkills";
@@ -90,7 +90,8 @@ export function AgenticIdeView({ onScreen = true }: AgenticIdeViewProps) {
   const layout = useIdeThreadsStore((state) => state.layout);
   const threads = layout === "threads";
   // The code editor lies over the grid or the thread; both stay mounted underneath.
-  const ideWorkspace = useIdeChatStore((state) => state.workspace);
+  // The editor opens files from the side panel, so it follows the panel's workspace.
+  const ideWorkspace = usePanelWorkspace();
   const stagedPane = useIdeChatStore((state) => state.stagedPane);
   const editorShown = useCodeEditorStore((state) => state.visible && state.tabs.some((tab) => tab.workspaceId === ideWorkspace?.id));
   // A maximized side panel (the Verse) covers the grid, which only turns invisible
@@ -224,6 +225,12 @@ export function AgenticIdeView({ onScreen = true }: AgenticIdeViewProps) {
     void fetchIdeAgents(true).then((response) => setAgents(response.agents)).catch((error) => pushToast("error", (error as Error).message));
   }, [refresh, pushToast]);
 
+  // While this view is on screen it reads the project list itself; the sidebar reads it otherwise.
+  useEffect(() => {
+    useIdeProjectsStore.getState().setViewLive(onScreen);
+    return () => useIdeProjectsStore.getState().setViewLive(false);
+  }, [onScreen]);
+
   useEffect(() => {
     if (!onScreen) return;
     void refresh().catch((error) => console.warn("Agentic IDE state refresh failed:", error));
@@ -305,7 +312,9 @@ export function AgenticIdeView({ onScreen = true }: AgenticIdeViewProps) {
   }, [pushToast, refresh]);
 
   useEffect(() => {
-    if (!action || handledAction.current === action.nonce) return;
+    // An action asked for before this view had read its projects waits for them
+    // (the sidebar can ask from any page, and the view then loads for it).
+    if (state === null || !action || handledAction.current === action.nonce) return;
     handledAction.current = action.nonce;
     if (action.kind === "connect-project") { setProjectDialog(true); return; }
     if (action.kind === "workspace-options") { if (action.workspaceId === session?.id) setOptionsOpen(true); return; }
@@ -329,7 +338,7 @@ export function AgenticIdeView({ onScreen = true }: AgenticIdeViewProps) {
       return;
     }
     void activateFromTree(action.workspaceId);
-  }, [action, activateFromTree, installed, projects, session?.id]);
+  }, [action, activateFromTree, installed, projects, session?.id, state === null]);
 
   const connect = async (projectPath: string, projectName?: string) => {
     if (!projectPath) throw new Error(t("ide_view.choose_folder"));
@@ -587,7 +596,7 @@ export function AgenticIdeView({ onScreen = true }: AgenticIdeViewProps) {
       {/* The thread over its terminal drawer. The drawer stays mounted in the
           grid too, so its shells keep running while the layout switches. */}
       <div className={cn("h-full min-h-0 flex-col", threads ? "flex" : "hidden")}>
-        {threads && <div className="min-h-0 flex-1"><ThreadColumns onScreen={onScreen && !editorShown} /></div>}
+        {threads && <div className="min-h-0 flex-1"><ThreadColumns onScreen={onScreen && !editorShown} covered={panelCoversGrid} appearance={appearance ?? undefined} /></div>}
         <ThreadTerminalDrawer onScreen={onScreen && threads && !editorShown && !panelCoversGrid} />
       </div>
       {/* The grid stays mounted behind the threads: its terminals keep running

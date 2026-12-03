@@ -100,14 +100,14 @@ async def _read_job(job_id: str) -> Any:
 async def _verify(job_id: str) -> tuple[str, str]:
     """``(verdict, summary)`` from ``verify_delegate`` for a settled job."""
     from dodaios.core.delegate_verify import Verification, verify_record
-    from dodaios.plugins.tool.verify_delegate import resolve
+    from dodaios.plugins.tool.verify_delegate import read_git, resolve
 
     record = await resolve(job_id)
     if isinstance(record, Verification):
         return record.verdict, record.summary
     if isinstance(record, str):
         return "unverified", record
-    result = await asyncio.to_thread(verify_record, record)
+    result = await asyncio.to_thread(verify_record, record, git_out=read_git)
     return result.verdict, result.summary
 
 
@@ -409,7 +409,7 @@ class ProjectEngine:
             live.append(f"{sub.id}:{state}:{stamp}")
             if state != sub.state or (state != "done" and why != sub.note):
                 moved = moved or state != sub.state
-                sub.state, sub.note, sub.updated_ms = state, why, now
+                sub.state, sub.note, sub.updated_ms = state, why, now  # type: ignore[assignment]
                 if state == "done":
                     sub.proof, sub.done_ms = summary, now
         fp = "|".join(live)
