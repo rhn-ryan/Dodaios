@@ -75,6 +75,7 @@ Runner = Literal[
     "glm-cli",
     "dsh-cli",
     "cursor-cli",
+    "freebuff-cli",
     # A CLI the user added themselves (``dodaios.workspace.custom_clis``) that
     # declares a headless command; one generic runner serves all of them.
     "custom-cli",
@@ -359,6 +360,21 @@ PROVIDER_ROWS: Final[tuple[ProviderRow, ...]] = (
         default_model="",
         agent="deepseek-harness",
     ),
+    ProviderRow(
+        id="freebuff",
+        label="Freebuff",
+        family="freebuff",
+        runner="freebuff-cli",
+        models_source="curated",
+        curated_models=(
+            CuratedModel("deepseek-v4.1-flash-efficient", "DeepSeek V4.1 Flash Efficient • low", note="STANDARD · 1x usage (5 hrs/day), Promotional, Recommended"),
+            CuratedModel("beam-1.0", "Beam 1.0 • high", note="STANDARD · 3x usage (5 hrs/day), Reflection, coding, New"),
+            CuratedModel("deepseek-v4.1-flash", "DeepSeek V4.1 Flash • high", note="UNLIMITED · Free, no session limits"),
+        ),
+        default_model="deepseek-v4.1-flash-efficient",
+        native_resume=True,
+        agent="freebuff",
+    ),
     ProviderRow(id="openai", label="OpenAI", family="openai", runner="api", models_source="live"),
     ProviderRow(
         id="gemini", label="Google Gemini", family="gemini", runner="api", models_source="live"
@@ -412,6 +428,21 @@ PROVIDER_ROWS: Final[tuple[ProviderRow, ...]] = (
         runner="api",
         models_source="live",
         keyless=True,
+    ),
+    ProviderRow(
+        id="freellmapi",
+        label="FreeLLMApi",
+        # Its own family, not "local": the model picker collapses a family to
+        # one access choice (Local / API key / Subscription), so sharing the
+        # generic local slot's family made FLA's rail button resolve to that
+        # keyless row and its models never showed.
+        family="freellmapi",
+        runner="api",
+        models_source="live",
+        # The router lists its upstream catalog in alias-heavy order; start the
+        # picker on the model verified against the live router instead of
+        # whatever alias happens to sort first. The person can still pick any.
+        default_model="claude-haiku-4-5",
     ),
 )
 

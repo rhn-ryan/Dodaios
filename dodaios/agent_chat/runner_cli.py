@@ -181,6 +181,7 @@ CLI_BINARIES: Final[dict[str, tuple[str, ...]]] = {
         "agent.exe",
         "agent.cmd",
     ),
+    "freebuff-cli": ("freebuff", "freebuff.cmd", "freebuff.exe"),
 }
 
 
@@ -366,6 +367,13 @@ def cursor_argv_prefix() -> list[str]:
     binary = resolve_cursor_binary()
     if not binary:
         raise CliUnavailable("Cursor CLI (agent) is not installed or not on PATH.")
+    return [binary]
+
+
+def freebuff_argv_prefix() -> list[str]:
+    binary = _which(*CLI_BINARIES["freebuff-cli"])
+    if not binary:
+        raise CliUnavailable("Freebuff CLI (freebuff) is not installed or not on PATH.")
     return [binary]
 
 
@@ -687,7 +695,7 @@ class CliPlan:
     argv: list[str]
     env: dict[str, str]
     stdin_text: str | None
-    shape: str  # a key of ``_SHAPES``: claude | codex | agy | opencode | kimi | text | cursor
+    shape: str  # a key of ``_SHAPES``: claude | codex | agy | opencode | kimi | text | cursor | pty
     #: Vendor session id we chose up front (claude/grok --session-id), or None
     #: when the CLI assigns one (agy, codex) and we read it from the stream.
     vendor_session: str | None
@@ -717,6 +725,8 @@ class CliPlan:
     #: ``agent_runtimes.warm.Lease``): driven instead of spawning ``argv``.
     #: Its owner contains it, so the turn adds no process tree of its own.
     proc: Any | None = None
+    #: PTY session for PTY-driven CLIs (Freebuff)
+    pty_session: Any | None = None
 
 
 def claude_control_init() -> str:
@@ -2031,6 +2041,44 @@ def plan_dsh(
     return CliPlan(argv, env, None, "text", None)
 
 
+def plan_freebuff(
+    *,
+    prompt: str,
+    cwd: Path,
+    model: str,
+    effort: str,
+    permission_mode: str,
+    resume: str | None,
+    identity: dodaios_harness.Identity | None = None,
+) -> CliPlan:
+    """Freebuff's interactive TUI driven over PTY.
+    
+    Freebuff has no headless mode; we use the PTY runner to drive its TUI.
+    The runner handles model selection, session limits, and conversation resume.
+    """
+    from dodaios.freebuff.pty_runner import FreebuffPtySession
+    
+    prompt = _with_identity(prompt, identity, None, compact=True)
+    
+    # The actual turn execution happens in the runner; here we just set up
+    # the plan to use the PTY runner
+    prefix = freebuff_argv_prefix()
+    argv = [*prefix, "--cwd", str(cwd), "--trust-agents"]
+    if resume:
+        argv.extend(["--continue", resume])
+    
+    env = _registry_env("freebuff", _account_env("freebuff"))
+    
+    # Return a plan that uses the PTY runner
+    return CliPlan(
+        argv=argv,
+        env=env,
+        stdin_text=prompt,
+        shape="pty",  # Special wire type for PTY-driven CLIs
+        vendor_session=resume,
+    )
+
+
 def plan_custom_cli(
     *,
     provider: str,
@@ -2180,6 +2228,7 @@ _PLANNERS: Final[dict[str, Any]] = {
     "glm-cli": plan_glm,
     "dsh-cli": plan_dsh,
     "cursor-cli": plan_cursor,
+    "freebuff-cli": plan_freebuff,
     "custom-cli": plan_custom_cli,
 }
 
@@ -4128,6 +4177,19 @@ class _TextState:
     result_text: str = ""
 
 
+@dataclass(slots=True)
+class _PtyState:
+    """A PTY-driven CLI (Freebuff) — the runner handles the PTY interaction externally."""
+
+    turn_id: str
+    vendor_session: str | None = None
+    status: str = "done"
+    error: str | None = None
+    usage: dict[str, int] = field(default_factory=dict)
+    emitted_text: bool = False
+    result_text: str = ""
+
+
 def _translate_nothing(obj: dict[str, Any], st: Any) -> list[dict[str, Any]]:
     return []
 
@@ -4149,6 +4211,7 @@ _SHAPES: Final[dict[str, tuple[Callable[[str, str | None], Any], Callable[..., A
         translate_cursor_line,
     ),
     "text": (lambda tid, vs: _TextState(turn_id=tid, vendor_session=vs), _translate_nothing),
+    "pty": (lambda tid, vs: _PtyState(turn_id=tid, vendor_session=vs), _translate_nothing),
 }
 
 
@@ -4167,6 +4230,8 @@ class _Outcome:
     #: ``error`` is a tool's output or the CLI's stderr, not the CLI's own
     #: words: a 429 a tool hit is not the model's limit.
     tool_error: bool = False
+    #: The assistant's answer text (for PTY-driven CLIs like Freebuff)
+    text: str = ""
 
 
 # Error text the CLIs print when the conversation we try to resume is gone
@@ -4877,6 +4942,18 @@ async def run_cli_turn(
             bridge.disarm(ref)
         if ident is not None:
             dodaios_harness.remove_identity_file(ident.path)
+    # Emit Freebuff response text if present (for PTY-driven CLIs)
+    if outcome.text and outcome.status == "done":
+        await handle.emit(
+            make_event(
+                "assistant_text",
+                {
+                    "turn_id": handle.turn_id,
+                    "text": outcome.text,
+                    "vendor_session": outcome.vendor_session,
+                },
+            )
+        )
     await handle.emit(
         make_event(
             "turn_finished",
@@ -5204,6 +5281,77 @@ async def _run_cli_once(
     proc: Any
     if plan.proc is not None:
         proc = plan.proc
+    elif runner == "freebuff-cli":
+        # Freebuff uses PTY runner directly - no subprocess spawn
+        from dodaios.freebuff.pty_runner import FreebuffPtySession
+        
+        pty_session = FreebuffPtySession(
+            cwd=str(cwd),
+            env=plan.env,
+        )
+        # Resume existing conversation if vendor_session exists
+        if resume:
+            pty_session.conversation_id = resume
+        # Store the PTY session on the plan for later use
+        plan.pty_session = pty_session
+        
+        try:
+            # Spawn the PTY (will use --continue if conversation_id set)
+            pty_session.spawn(model=session.model)
+            # Run the turn via PTY
+            result = pty_session.send_prompt(
+                user_text,
+                timeout_s=120.0,
+            )
+            # Update vendor session if new one returned
+            if result.conversation_id:
+                vendor_session = result.conversation_id
+            # Build outcome
+            if result.waiting_room:
+                from dodaios.agent_chat.model_fallback import LimitSignal
+                outcome = _Outcome(
+                    status="error",
+                    error=f"Freebuff session limit exhausted for model '{session.model}'",
+                    usage={},
+                    cost_usd=None,
+                    vendor_session=vendor_session,
+                    limit=LimitSignal(f"Freebuff session limit exhausted for model '{session.model}'"),
+                )
+            elif result.timed_out:
+                outcome = _Outcome(
+                    status="timeout",
+                    error="Freebuff turn timed out",
+                    usage={},
+                    cost_usd=None,
+                    vendor_session=vendor_session,
+                )
+            elif result.error:
+                outcome = _Outcome(
+                    status="error",
+                    error=result.error,
+                    usage={},
+                    cost_usd=None,
+                    vendor_session=vendor_session,
+                )
+            else:
+                # Include the response text so it reaches the thread
+                outcome = _Outcome(
+                    status="done",
+                    error=None,
+                    usage={},
+                    cost_usd=None,
+                    vendor_session=vendor_session,
+                    text=result.text or "",
+                )
+        finally:
+            # Always close the PTY session to preserve vendor session
+            final_conv_id = pty_session.close()
+            if final_conv_id and not vendor_session:
+                vendor_session = final_conv_id
+                # Update outcome's vendor_session if it was set from close
+                if 'outcome' in locals():
+                    outcome.vendor_session = vendor_session
+        return outcome
     elif placement is not None:
         from dodaios.agent_chat.remote_cli import RemoteCliUnavailable, spawn
 

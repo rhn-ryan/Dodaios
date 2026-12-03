@@ -29,6 +29,10 @@ export interface CuratedModel {
   /** Catalog capabilities; absent/null means unknown, not unsupported. */
   tools?: boolean | null;
   vision?: boolean | null;
+  /** FreeLLMApi execution status: "ready" | "exhausted" | "needsKey" | null. */
+  execution_status?: "ready" | "exhausted" | "needsKey" | null;
+  /** Whether the model is available; absent/null means unknown. */
+  available?: boolean | null;
 }
 
 export interface PermissionModeOption {
@@ -401,6 +405,10 @@ export interface LiveModel {
   name?: string;
   tools?: boolean | null;
   vision?: boolean | null;
+  /** FreeLLMApi execution status: "ready" | "exhausted" | "needsKey" | null. */
+  execution_status?: "ready" | "exhausted" | "needsKey" | null;
+  /** Whether the model is available; absent/null means unknown. */
+  available?: boolean | null;
 }
 
 /** The provider's live model list (brain catalog route); [] when the route has none. */

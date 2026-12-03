@@ -1075,6 +1075,17 @@ _AGENTS: dict[str, WorkspaceAgent] = {
             "dsh",
         ),
     ),
+    "freebuff": make_cli_agent(
+        "freebuff",
+        "Freebuff",
+        binary="freebuff",
+        homepage="https://freebuff.com",
+        description="Free AI coding assistant — driven over PTY.",
+        # Freebuff is driven over a PTY in the agent chat, not as a pane; it
+        # asks no trust dialog of its own.
+        needs_trust=False,
+        spoken_aliases=("freebuff", "free buff", "free buff cli"),
+    ),
     PLAIN_TERMINAL: WorkspaceAgent(
         name=PLAIN_TERMINAL,
         display_name="Plain Terminal",

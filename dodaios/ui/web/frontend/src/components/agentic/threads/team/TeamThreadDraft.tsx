@@ -208,7 +208,11 @@ export function TeamThreadDraft({ project }: { project: IdeProject }) {
                     ...(models.length === 0 ? [{ value: "", label: seat?.label ?? pick.provider }] : []),
                     // A model picked before the list was known stays visible as it is.
                     ...(pick.model && !models.some((option) => option.id === pick.model) ? [{ value: pick.model, label: pick.model }] : []),
-                    ...models.map((option) => ({ value: option.id, label: option.label })),
+                    ...models.map((option) => {
+                      const tier = (option as any).tier;
+                      const badge = tier === "unlimited" ? "Unlimited" : tier === "session-limited" ? "Session-limited" : undefined;
+                      return { value: option.id, label: option.label, badge };
+                    }),
                   ]} />
                 {efforts.length > 0 ? <BrandedSelect ariaLabel={fill(t("team_threads.draft.effort_of"), { number })}
                   testId={`team-draft-effort-${index}`} value={pick.effort ?? ""} onValueChange={(value) => setEffort(index, value)}

@@ -28,6 +28,7 @@ import {
   useLocalSpeechInstall,
   type WakeWordSaveResult,
 } from "@/hooks/useWakeWord";
+import { WakeActivationsPanel } from "@/views/settings/WakeActivationsPanel";
 import { deriveAssistantName } from "@/lib/deriveAssistantName";
 import { backendMessage } from "@/lib/backendMessage";
 import { WAKE_ENGINES, WAKE_ENGINE_I18N_KEY } from "@/constants/wakeEngines";
@@ -238,8 +239,18 @@ function LanguageDropdown({
 
 function WakeWordPanel() {
   const t = useT();
-  const { config, loading, error, saveWakeWord, refetch, setWakeLanguage, setWakeActivation } =
-    useWakeWord();
+  const {
+    config,
+    loading,
+    error,
+    saveWakeWord,
+    refetch,
+    setWakeLanguage,
+    setWakeActivation,
+    fetchActivations,
+    setActivationFeedback,
+    setWakeStrictMode,
+  } = useWakeWord();
   const pushToast = useEventStore((s) => s.pushToast);
   // In-app installer for the local speech pack (faster-whisper) that unlocks any
   // wake phrase. Refetch the wake config on success so the hint clears.
@@ -729,6 +740,12 @@ function WakeWordPanel() {
                 : t("settings_view.wake_word.save")}
             </Button>
           </div>
+          <WakeActivationsPanel
+            fetchActivations={fetchActivations}
+            setActivationFeedback={setActivationFeedback}
+            strictMode={config?.strict_mode ?? false}
+            onEnableStrictMode={() => setWakeStrictMode(true)}
+          />
         </div>
       </SettingsCard>
     </SettingsSection>

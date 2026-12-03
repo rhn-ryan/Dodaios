@@ -540,7 +540,6 @@ eval-results/
 .knowledge/workspace/
 .knowledge/inventory/repository.json
 
-# Knowledge-system runtime state: records the local checkout path, so it must
-# never be published (it leaked /mnt/<volume-id> on pushed branches).
-.knowledge/workspace/
-.knowledge/inventory/repository.json
+# graphify knowledge-graph outputs (regenerated locally)
+graphify-out/
+dodaios/graphify-out/

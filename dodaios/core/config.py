@@ -293,6 +293,7 @@ PROVIDER_SECRET_CANDIDATES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     # "grok-realtime" was removed 2026-07-16 (BUG-064 deaf-session wedge);
     # any stored realtime_grok_api_key simply stays unused in its backend.
+    "freellmapi": (("freellmapi_api_key", "FREELLMAPI_API_KEY"),),
 }
 
 # Jarvis-Agent API credentials are independently replaceable from the Agent
@@ -334,6 +335,10 @@ JARVIS_AGENT_SECRET_CANDIDATES: dict[str, tuple[tuple[str, str], ...]] = {
     "vertex": (
         ("jarvis_agent_vertex_api_key", "JARVIS_AGENT_VERTEX_API_KEY"),
         *PROVIDER_SECRET_CANDIDATES["vertex"],
+    ),
+    "freellmapi": (
+        ("jarvis_agent_freellmapi_api_key", "JARVIS_AGENT_FREELLMAPI_API_KEY"),
+        *PROVIDER_SECRET_CANDIDATES["freellmapi"],
     ),
 }
 
