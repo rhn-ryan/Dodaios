@@ -387,6 +387,27 @@ def _fast_vite_dev_url(force_dev: bool) -> str | None:
     return vite_url if force_dev or configured_dev else None
 
 
+def _headless_voice_enabled(args, cfg) -> bool:
+    """Should this headless process own the microphone and the wake word?
+
+    A server has no window, but it can still listen. The wake-word setting is
+    the user's own opt-in; ``--no-voice`` and ``JARVIS_VOICE=0`` are the
+    explicit opt-outs. The background agent service deliberately stays
+    voice-free so it can coexist with the desktop app on one machine.
+    """
+    if getattr(args, "no_voice", False):
+        return False
+    env = os.environ.get("JARVIS_VOICE", "").strip().lower()
+    if env in ("0", "off", "false"):
+        return False
+    if env in ("1", "on", "true", "yes"):
+        return True
+    if getattr(args, "background_service", False):
+        return False
+    trigger = getattr(cfg, "trigger", None)
+    return bool(getattr(trigger, "wake_word_enabled", False))
+
+
 async def _run_headless(args) -> int:
     """Headless **fast boot** (the "serve first, init behind" contract).
 
@@ -889,6 +910,35 @@ async def _run_headless(args) -> int:
     # awaits brain_ready (anti-gaming: a cleanly-deferred subsystem makes the
     # first request WAIT, which the functional smoke proves).
     asyncio.create_task(_build_brain_bg(), name="brain-build")
+
+    # Wake word + dictation on a headless host. Started after the app is
+    # serving, so a missing microphone or a keyless TTS can never delay or
+    # break the HTTP surface; the task contains its own failures.
+    if _headless_voice_enabled(args, cfg):
+        os.environ["JARVIS_VOICE"] = "1"
+        from dodaios.speech.headless_voice import run_headless_voice
+
+        _voice_task = asyncio.create_task(
+            run_headless_voice(
+                cfg=cfg,
+                bus=server.bus,
+                supervisor=supervisor,
+                brain_getter=lambda: getattr(server.app.state, "brain", None),
+                app=server.app,
+            ),
+            name="headless-voice",
+        )
+
+        def _on_voice_done(task: asyncio.Task) -> None:
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                from loguru import logger as _voice_logger
+
+                _voice_logger.opt(exception=exc).error("Headless voice task failed")
+
+        _voice_task.add_done_callback(_on_voice_done)
 
     # (BOOT_READY was already emitted the moment the bootstrap server began
     # serving — the full app built above warms up behind it.)
