@@ -1424,6 +1424,16 @@ class SpeechPipeline(
                 keyword=wake_plan.oww_keyword,
                 early_candidate_listener=self._vosk_early_candidate_listener,
             )
+            # Vosk KWS is the detector for this plan, but it does not use the
+            # openwakeword *module* (which may be absent). The flag below is the
+            # pipeline's generic "a wake detector is armed" switch that the wake
+            # loop keys off of, so it must be turned on here — otherwise the
+            # loop parks forever with both detectors "disabled" even though a
+            # Vosk provider was just built. Mirrors set_wake_plan()'s vosk branch.
+            self._openwakeword_enabled = (
+                True if self._wake_word_enabled is None
+                else bool(self._wake_word_enabled)
+            )
         elif wake_plan is not None:
             self._wake = OpenWakeWordProvider(
                 keywords=(wake_plan.oww_keyword,),

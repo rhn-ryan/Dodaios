@@ -125,7 +125,18 @@ def build_pipeline(
         stt=stt,
         tts=tts,
         brain_callback=brain_callback,
-        enable_openwakeword=_module_available("openwakeword"),
+        # Vosk KWS needs no openwakeword module; gate the neural engines on
+        # module availability the same way the desktop app gates them on the plan.
+        enable_openwakeword=(
+            plan.wake_available
+            and (
+                plan.engine == "vosk_kws"
+                or (
+                    _module_available("openwakeword")
+                    and plan.engine in ("openwakeword", "custom_onnx")
+                )
+            )
+        ),
         # The rolling-Whisper transcript matcher is the detector for stt_match
         # only. Left on for a Vosk plan it ALSO listens and sends the rolling
         # buffer to the configured (cloud) STT every couple of seconds — a
