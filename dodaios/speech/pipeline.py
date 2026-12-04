@@ -1463,10 +1463,32 @@ class SpeechPipeline(
             and self._stt is not None
             and self._wake_matcher is not None
         ):
+            _ww_cfg = getattr(getattr(config, "trigger", None), "wake_word", None)
+            _strict = bool(getattr(_ww_cfg, "strict_mode", False))
+            _followup = float(getattr(_ww_cfg, "strict_followup_s", 4.0) or 4.0)
+            _lang = getattr(_ww_cfg, "language", None)
+            if _lang in (None, "", "auto"):
+                _lang = getattr(getattr(config, "stt", None), "language", None)
+            if _lang in (None, "", "auto"):
+                _lang = "en"
+            _phrase = getattr(_ww_cfg, "phrase", None) or getattr(
+                self._wake_plan, "phrase", None
+            )
+            try:
+                from dodaios.audio.vad import SpeechLikelihood as _SL
+
+                _speech_scorer = _SL()
+            except Exception:  # noqa: BLE001 - fail open if unavailable
+                _speech_scorer = None
             self._whisper_wake = RollingWhisperWake(
                 self._stt,
                 pattern=self._wake_matcher,
                 poll_interval_s=self._wake_poll_interval(),
+                phrase=str(_phrase or ""),
+                language=str(_lang),
+                strict_mode=_strict,
+                strict_followup_s=_followup,
+                speech_likelihood=_speech_scorer,
             )
             self._whisper_wake_enabled = True
         else:
@@ -2257,10 +2279,32 @@ class SpeechPipeline(
                 self._whisper_wake_enabled = False
             elif self._stt is not None:
                 self._openwakeword_enabled = False
+                _ww_cfg = getattr(getattr(self._config, "trigger", None), "wake_word", None)
+                _strict = bool(getattr(_ww_cfg, "strict_mode", False))
+                _followup = float(getattr(_ww_cfg, "strict_followup_s", 4.0) or 4.0)
+                _lang = getattr(_ww_cfg, "language", None)
+                if _lang in (None, "", "auto"):
+                    _lang = getattr(getattr(self._config, "stt", None), "language", None)
+                if _lang in (None, "", "auto"):
+                    _lang = "en"
+                _phrase = getattr(_ww_cfg, "phrase", None) or getattr(
+                    self._wake_plan, "phrase", None
+                )
+                try:
+                    from dodaios.audio.vad import SpeechLikelihood as _SL
+
+                    _speech_scorer = _SL()
+                except Exception:  # noqa: BLE001 - fail open if unavailable
+                    _speech_scorer = None
                 self._whisper_wake = RollingWhisperWake(
                     self._stt,
                     pattern=self._wake_matcher,
                     poll_interval_s=self._wake_poll_interval(),
+                    phrase=str(_phrase or ""),
+                    language=str(_lang),
+                    strict_mode=_strict,
+                    strict_followup_s=_followup,
+                    speech_likelihood=_speech_scorer,
                 )
                 self._whisper_wake_enabled = True
             else:
@@ -2292,6 +2336,25 @@ class SpeechPipeline(
         )
         # Re-arm the running wake loop with the new detectors.
         self._wake_reload_event.set()
+
+    def set_wake_strict_mode(
+        self, enabled: bool, *, followup_s: float | None = None
+    ) -> bool:
+        """Live-apply the opt-in Strict mode to the armed wake detector.
+
+        Flips the flag on the rolling-Whisper matcher in place (no mic reload,
+        no audio drop). Returns True when a detector was armed to receive it.
+        """
+        applied = False
+        ww = getattr(self, "_whisper_wake", None)
+        setter = getattr(ww, "set_strict_mode", None)
+        if callable(setter):
+            try:
+                setter(bool(enabled), followup_s=followup_s)
+                applied = True
+            except Exception:  # noqa: BLE001 - never block a settings save
+                applied = False
+        return applied
 
     def set_wake_activation(self, enabled: bool) -> None:
         """Enable or park always-on wake listening without restarting.

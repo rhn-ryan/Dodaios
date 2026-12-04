@@ -493,15 +493,13 @@ class RollingWhisperWake:
         # Room level that may rise, for the loud-room gate (see AmbientNoise).
         self._ambient = AmbientNoise()
         self._phrase = str(phrase or "")
-        # Injected scorer, or the bundled-Silero default (constructed lazily —
-        # it only loads its ONNX session on first measurement).
-        if speech_likelihood is None:
-            try:
-                from dodaios.audio.vad import SpeechLikelihood
-
-                speech_likelihood = SpeechLikelihood()
-            except (ImportError, AttributeError):
-                speech_likelihood = None
+        # Injected scorer. Production (pipeline.py) supplies a SpeechLikelihood
+        # built from the bundled Silero model; callers that do not (unit tests,
+        # wake_bench) keep None and the gates that need it fail open, exactly
+        # as before the scorer existed. We deliberately do NOT auto-construct
+        # here: doing so would change the default behaviour every direct
+        # constructor (including tests) inherited, and would silently re-enable
+        # gates on synthetic audio.
         self._speech = speech_likelihood
         self._candidates = candidates if candidates is not None else candidate_log()
         # Strict mode (Phase 4, opt-in). The window is clamped for the same
@@ -671,10 +669,10 @@ class RollingWhisperWake:
         if window_rms >= _ECHO_CONFIRM_SKIP_RMS:
             if speech is not None and getattr(speech, "has_sustained_speech", False):
                 return False, "skipped_loud"
-            if speech is None:
-                # No scorer: keep the old latency behaviour rather than adding
-                # an unverified second pass to every loud window.
-                return False, "skipped_loud"
+            # With a real speech scorer present but reporting NO sustained
+            # speech, or with no scorer at all, fall through to the unbiased
+            # second pass instead of trusting the level. Skipping it here is
+            # exactly what let primed prompt echoes fire in a loud room.
             log.info(
                 "echo-confirm: loud window (rms=%.4f) with no sustained speech "
                 "(%s) — running the unbiased pass instead of trusting the level",

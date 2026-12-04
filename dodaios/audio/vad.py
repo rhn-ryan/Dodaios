@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 from collections import deque
 from collections.abc import AsyncIterator, Callable
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -743,3 +744,190 @@ def _float32_to_int16_bytes(arr: np.ndarray) -> bytes:
     """Convert float32 [-1, 1] to int16 PCM bytes (Whisper input format)."""
     clipped = np.clip(arr, -1.0, 1.0)
     return (clipped * 32767.0).astype(np.int16).tobytes()
+
+
+class SpeechLikelihood:
+    """Speech-likeness scorer for a PCM window.
+
+    Used by the rolling-Whisper wake detector (Phase 2/4 of
+    ``docs/plans/wake-false-activation.md``) to decide whether a matched
+    window carries real sustained speech or is noise/fan hum that Whisper
+    primed into the wake phrase. Mirrors ``SileroEndpointer``'s three-tier
+    fallback chain (Silero ONNX -> WebRTC -> energy) so it never bricks on a
+    platform without a native runtime; a missing engine degrades to an
+    energy-based verdict instead of disappearing, which would silently
+    disable every gate that depends on it.
+
+    ``measure(samples)`` returns a ``SimpleNamespace`` with ``speech_ms``,
+    ``coverage`` and ``has_sustained_speech``. ``samples`` is a 1-D float32
+    (or int16) numpy array at 16 kHz. Never returns ``None``: a window with
+    no measurable speech reports ``has_sustained_speech=False``.
+    """
+
+    def __init__(
+        self,
+        speech_threshold: float = 0.5,
+        min_speech_ms: int = 250,
+    ) -> None:
+        self._speech_threshold = float(speech_threshold)
+        self._min_speech_ms = int(min_speech_ms)
+        self._session = None
+        self._vad_state = None
+        self._vad_context = None
+        self._webrtc = None
+        self._energy_only = False
+        self._ensure_model()
+
+    # -- model loading (mirrors SileroEndpointer) ---------------------------
+    def _ensure_model(self) -> None:
+        if (
+            self._session is not None
+            or getattr(self, "_webrtc", None) is not None
+            or getattr(self, "_energy_only", False)
+        ):
+            return
+        try:
+            import os
+
+            import onnxruntime
+
+            from dodaios.assets import bundled_silero_vad_model
+
+            bundled = bundled_silero_vad_model()
+            if bundled is not None:
+                model_path = str(bundled)
+            else:
+                import importlib.util
+
+                spec = importlib.util.find_spec("silero_vad")
+                if spec is None or spec.origin is None:
+                    raise RuntimeError(
+                        "neither the bundled Silero model nor an installed model asset is available"
+                    )
+                model_path = os.path.join(
+                    os.path.dirname(spec.origin), "data", "silero_vad.onnx"
+                )
+            opts = onnxruntime.SessionOptions()
+            opts.inter_op_num_threads = 1
+            opts.intra_op_num_threads = 1
+            self._session = onnxruntime.InferenceSession(
+                model_path, providers=["CPUExecutionProvider"], sess_options=opts
+            )
+            self._vad_state = np.zeros((2, 1, 128), dtype=np.float32)
+            self._vad_context = np.zeros((1, 64), dtype=np.float32)
+        except Exception as exc:  # noqa: BLE001 - degrade, never brick
+            self._enable_degraded_fallback(exc)
+
+    def _enable_degraded_fallback(self, exc: Exception) -> None:
+        self._session = None
+        self._vad_state = None
+        self._vad_context = None
+        try:
+            import webrtcvad
+
+            self._webrtc = webrtcvad.Vad(2)
+            log.warning(
+                "SpeechLikelihood: Silero ONNX unavailable, using WebRTC VAD (%s: %s)",
+                type(exc).__name__,
+                exc,
+            )
+        except Exception:  # noqa: BLE001
+            self._enable_energy_fallback(exc)
+
+    def _enable_energy_fallback(self, exc: Exception) -> None:
+        self._session = None
+        self._vad_state = None
+        self._vad_context = None
+        self._webrtc = None
+        self._energy_only = True
+        log.warning(
+            "SpeechLikelihood: no native VAD, using energy scoring (%s: %s)",
+            type(exc).__name__,
+            exc,
+        )
+
+    def _energy_prob(self, frame: np.ndarray) -> float:
+        rms = float(np.sqrt(np.mean(np.square(frame))))
+        return 1.0 if rms >= 0.002 else 0.0
+
+    def _webrtc_prob(self, frame: np.ndarray) -> float:
+        try:
+            buf = _float32_to_int16_bytes(
+                np.asarray(frame, dtype=np.float32).reshape(-1)[:480]
+            )
+            return 1.0 if self._webrtc.is_speech(buf, VAD_SAMPLE_RATE) else 0.0  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            self._enable_energy_fallback(RuntimeError("webrtc failed"))
+            return self._energy_prob(frame)
+
+    def _prob(self, frame: np.ndarray) -> float:
+        self._ensure_model()
+        x = np.ascontiguousarray(frame, dtype=np.float32).reshape(1, -1)
+        if self._webrtc is not None:
+            return self._webrtc_prob(x)
+        if self._energy_only:
+            return self._energy_prob(x)
+        assert self._session is not None
+        try:
+            x_full = np.concatenate([self._vad_context, x], axis=1)
+            out, new_state = self._session.run(
+                None,
+                {
+                    "input": x_full,
+                    "state": self._vad_state,
+                    "sr": np.array(VAD_SAMPLE_RATE, dtype=np.int64),
+                },
+            )
+            self._vad_state = new_state
+            self._vad_context = x_full[:, -64:]
+            return float(np.asarray(out).reshape(-1)[0])
+        except Exception as exc:  # noqa: BLE001
+            self._enable_degraded_fallback(exc)
+            if self._webrtc is not None:
+                return self._webrtc_prob(x)
+            return self._energy_prob(x)
+
+    # -- public API ---------------------------------------------------------
+    def measure(self, samples: object) -> SimpleNamespace:
+        arr = np.asarray(samples)
+        if arr.size == 0:
+            return SimpleNamespace(
+                speech_ms=0, coverage=0.0, has_sustained_speech=False
+            )
+        if np.issubdtype(arr.dtype, np.integer):
+            arr = arr.astype(np.float32) / 32768.0
+        else:
+            arr = arr.astype(np.float32).reshape(-1)
+
+        # Reset recurrent state per window.
+        if self._session is not None:
+            self._vad_state = np.zeros((2, 1, 128), dtype=np.float32)
+            self._vad_context = np.zeros((1, 64), dtype=np.float32)
+
+        frame_size = VAD_FRAME_SAMPLES
+        n = (len(arr) // frame_size) * frame_size
+        total_frames = 0
+        speech_frames = 0
+        max_consec = 0
+        consec = 0
+        for i in range(0, n, frame_size):
+            frame = arr[i : i + frame_size]
+            prob = self._prob(frame)
+            total_frames += 1
+            if prob >= self._speech_threshold:
+                speech_frames += 1
+                consec += 1
+                if consec > max_consec:
+                    max_consec = consec
+            else:
+                consec = 0
+
+        speech_ms = speech_frames * (frame_size * 1000 // VAD_SAMPLE_RATE)
+        coverage = (speech_frames / total_frames) if total_frames else 0.0
+        sustained_ms = max_consec * (frame_size * 1000 // VAD_SAMPLE_RATE)
+        has_sustained = sustained_ms >= self._min_speech_ms
+        return SimpleNamespace(
+            speech_ms=int(speech_ms),
+            coverage=float(coverage),
+            has_sustained_speech=bool(has_sustained),
+        )
