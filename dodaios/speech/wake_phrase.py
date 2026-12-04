@@ -450,7 +450,24 @@ def resolve_wake_plan(
                 vosk_model = resolve_vosk_model_path(language)
             # else: auto + ambiguous language + Whisper present → fall through to
             # the multilingual stt_match path below (the universal answer).
-        if vosk_model is not None and (
+        # OOV guard (auto engine only): a Vosk grammar silently drops words not
+        # in the model's lexicon, so a phrase containing one can never fire. When
+        # the user left engine on "auto", fall through to the open-vocabulary
+        # stt_match path (local Whisper) instead of arming a detector that will
+        # never trigger. Explicit engine="vosk_kws" is honoured as-is so the
+        # test surface can still report "not in vocabulary" honestly.
+        _oov_in_auto = False
+        if vosk_model is not None and engine_pref == "auto":
+            try:
+                from dodaios.plugins.wake.vosk_kws_provider import (
+                    vosk_model_supports_phrase,
+                )
+
+                if not vosk_model_supports_phrase(vosk_model, phrase):
+                    _oov_in_auto = True
+            except Exception:  # noqa: BLE001 — probe failure must not reject a real word
+                _oov_in_auto = False
+        if vosk_model is not None and not _oov_in_auto and (
             engine_pref == "vosk_kws"
             or not custom_path
             or custom_stale
