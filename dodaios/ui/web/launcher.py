@@ -397,7 +397,12 @@ def _headless_voice_enabled(args, cfg) -> bool:
     """
     if getattr(args, "no_voice", False):
         return False
-    env = os.environ.get("JARVIS_VOICE", "").strip().lower()
+    # JARVIS_VOICE is force-disabled early in _run_headless for the native
+    # SpeechPipeline; the user's original choice is preserved in
+    # _JARVIS_VOICE_ORIGINAL so the wake word can still be opted into.
+    env = os.environ.get(
+        "_JARVIS_VOICE_ORIGINAL", os.environ.get("JARVIS_VOICE", "")
+    ).strip().lower()
     if env in ("0", "off", "false"):
         return False
     if env in ("1", "on", "true", "yes"):
@@ -421,6 +426,10 @@ async def _run_headless(args) -> int:
     """
     # This launcher never constructs a native SpeechPipeline. Browser audio
     # loads its own engines on demand; do not wait for a native warm-up event.
+    # Preserve the user's explicit JARVIS_VOICE choice first: _headless_voice_enabled
+    # reads it (via _JARVIS_VOICE_ORIGINAL) so a headless host can still opt into
+    # the wake word through config.
+    os.environ.setdefault("_JARVIS_VOICE_ORIGINAL", os.environ.get("JARVIS_VOICE", ""))
     os.environ["JARVIS_VOICE"] = "0"
     _bp = os.environ.get("JARVIS_BOOT_PROFILE") == "1"
     _bp_last = time.perf_counter()

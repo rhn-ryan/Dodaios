@@ -108,7 +108,7 @@ def build_pipeline(
             return ""
         return str(await brain.generate(text) or "")
 
-    call_hotkeys, ptt_hotkeys = cfg.trigger.resolve_hotkeys()
+    call_hotkeys = cfg.trigger.resolve_hotkeys()
 
     def _hotkeys(value: str) -> tuple[str, ...]:
         text = str(value or "").strip()
@@ -116,7 +116,6 @@ def build_pipeline(
 
     return SpeechPipeline(
         call_hotkeys=call_hotkeys,
-        ptt_hotkeys=ptt_hotkeys,
         dictate_hotkeys=_hotkeys(cfg.trigger.hotkey_dictate),
         dictate_toggle_hotkeys=_hotkeys(cfg.trigger.hotkey_dictate_toggle),
         paste_last_hotkeys=_hotkeys(cfg.trigger.hotkey_paste_last),
