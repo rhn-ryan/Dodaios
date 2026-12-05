@@ -2,6 +2,15 @@
 
 Privacy-first: only the skill name, trigger, caller, timing and success flag
 are persisted. Skill bodies and rendered instructions are never stored.
+
+Wiring (see :func:`record_invocation`): ``SkillRunner.run`` records every
+skill execution with its real duration and outcome, and the brain records the
+turn-inline and mission dispatch paths where no runner is involved. Reads feed
+``evaluate_match`` through :meth:`SkillUsageLog.boost_map`, so a skill that has
+been working recently ranks above one that has been failing.
+
+Every write is best-effort: a locked or unreadable ledger must never break a
+skill run, so nothing here raises into a caller that is executing a turn.
 """
 from __future__ import annotations
 
@@ -9,7 +18,8 @@ import logging
 import math
 import sqlite3
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,8 +58,6 @@ class SkillUsageLog:
         success: bool = True,
         error: str | None = None,
     ) -> int:
-        import time
-
         started = started_at_ms if started_at_ms is not None else int(time.time() * 1000)
         finished = finished_at_ms if finished_at_ms is not None else started
         dur = duration_ms if duration_ms is not None else max(0, finished - started)
@@ -149,35 +157,20 @@ class SkillUsageLog:
         can apply it unconditionally.
         """
         if since_ms is None:
-            import time
-
-            since_ms = int(time.time() * 1000) - 7 * 24 * 60 * 60 * 1000
+            since_ms = _default_window_start()
         stats = self.stats_for(skill_name, since_ms=since_ms)
-        total = stats.total_calls
-        if total <= 0:
-            return 0.0
-        success_rate = stats.success_calls / total
-        count_boost = min(0.20, math.log1p(total) * 0.06)
-        success_boost = 0.15 * (success_rate - 0.5)
-        boost = count_boost + success_boost
-        return max(0.0, min(0.35, boost))
+        return _boost(stats.total_calls, stats.success_calls)
 
     def boost_map(
         self, *, since_ms: int | None = None, limit: int = 1000
     ) -> dict[str, float]:
         """Mapping of skill name -> performance boost for all recently used skills."""
         if since_ms is None:
-            import time
-
-            since_ms = int(time.time() * 1000) - 7 * 24 * 60 * 60 * 1000
+            since_ms = _default_window_start()
         rows = self.top_skills(since_ms=since_ms, limit=max(1, min(limit, 5000)))
         out: dict[str, float] = {}
         for name, count, succ in rows:
-            rate = (succ / count) if count else 0.0
-            count_boost = min(0.20, math.log1p(count) * 0.06)
-            success_boost = 0.15 * (rate - 0.5)
-            boost = count_boost + success_boost
-            boost = max(0.0, min(0.35, boost))
+            boost = _boost(count, succ)
             if boost > 0.0:
                 out[name] = boost
         return out
@@ -249,6 +242,40 @@ class SkillUsageLog:
                 cur.close()
 
 
+#: Rolling window the boost is computed over. A week is long enough that one
+#: quiet day does not demote a workhorse skill, short enough that a skill the
+#: user abandoned in June stops outranking everything in December.
+BOOST_WINDOW_DAYS: int = 7
+
+#: Hard ceilings of the two boost components, and of the sum. Deliberately
+#: small relative to the corpus-derived match thresholds, because usage is a
+#: ranking signal — never an entitlement to capture a turn.
+BOOST_COUNT_CAP: float = 0.20
+BOOST_SUCCESS_WEIGHT: float = 0.15
+BOOST_MAX: float = 0.35
+
+
+def _default_window_start() -> int:
+    return int(time.time() * 1000) - BOOST_WINDOW_DAYS * 24 * 60 * 60 * 1000
+
+
+def _boost(total_calls: int, success_calls: int) -> float:
+    """Boost for one skill from its windowed counters (``0.0`` when unused).
+
+    The frequency component is scaled by the success rate on purpose: raw call
+    count alone would reward a skill for being attempted, so a skill that is
+    invoked constantly and fails every time would climb the ranking — the
+    exact opposite of what a usage ledger is for. With the scale, "often and
+    working" wins, "often and broken" earns nothing.
+    """
+    if total_calls <= 0:
+        return 0.0
+    success_rate = success_calls / total_calls
+    count_boost = min(BOOST_COUNT_CAP, math.log1p(total_calls) * 0.06) * success_rate
+    success_boost = BOOST_SUCCESS_WEIGHT * (success_rate - 0.5)
+    return max(0.0, min(BOOST_MAX, count_boost + success_boost))
+
+
 _instance: SkillUsageLog | None = None
 
 
@@ -259,4 +286,59 @@ def get_skill_usage_log() -> SkillUsageLog:
     return _instance
 
 
-__all__ = ["SkillUsageLog", "SkillUsageStats", "get_skill_usage_log"]
+def record_invocation(
+    skill_name: str,
+    *,
+    trigger_type: str = "model",
+    caller: str = "model",
+    trace_id: str | None = None,
+    started_at_ms: int | None = None,
+    duration_ms: int | None = None,
+    success: bool = True,
+    error: str | None = None,
+) -> None:
+    """Record one invocation, swallowing every failure.
+
+    This is the entry point for the execution paths (runner, brain turn
+    injection, mission dispatch). Observability is never worth a broken skill
+    run, so a missing table, a locked database or a broken import degrades to a
+    debug log line and nothing else.
+    """
+    if not skill_name:
+        return
+    try:
+        finished = int(time.time() * 1000)
+        started = started_at_ms if started_at_ms is not None else finished
+        get_skill_usage_log().record(
+            skill_name=skill_name,
+            trigger_type=trigger_type,
+            caller=caller,
+            trace_id=trace_id,
+            started_at_ms=started,
+            finished_at_ms=finished,
+            duration_ms=duration_ms,
+            success=success,
+            error=error,
+        )
+    except Exception:  # noqa: BLE001 — observability must never break a skill run
+        log.debug("skill usage not recorded for %s", skill_name, exc_info=True)
+
+
+def usage_boost_map(*, limit: int = 1000) -> Mapping[str, float]:
+    """Best-effort boost map for the matcher; empty when the ledger is closed."""
+    try:
+        return get_skill_usage_log().boost_map(limit=limit)
+    except Exception:  # noqa: BLE001 — matching must never break a turn
+        log.debug("skill usage boost unavailable", exc_info=True)
+        return {}
+
+
+__all__ = [
+    "SkillUsageLog",
+    "SkillUsageStats",
+    "BOOST_MAX",
+    "BOOST_WINDOW_DAYS",
+    "get_skill_usage_log",
+    "record_invocation",
+    "usage_boost_map",
+]

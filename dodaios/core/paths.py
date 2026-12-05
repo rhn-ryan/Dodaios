@@ -127,6 +127,16 @@ def skill_link_health_db_path() -> Path:
     return user_data_dir() / "data" / "skill_link_health.sqlite"
 
 
+def skill_usage_db_path() -> Path:
+    """SQLite ledger of skill invocations (count, success, duration, last use).
+
+    Kept out of ``user_skills_dir()`` for the same reason as
+    :func:`skill_prefs_path`: the registry watcher observes that directory, and
+    a ledger write must never trigger a skill hot-reload.
+    """
+    return user_data_dir() / "data" / "skill_usage.sqlite"
+
+
 def docs_index_db_path() -> Path:
     """SQLite FTS5 index for the documentation section (Phase Docs-Tier-1)."""
     return user_data_dir() / "data" / "docs_index.sqlite"
@@ -345,6 +355,7 @@ __all__ = [
     "cli_usage_db_path",
     "cli_custom_catalog_path",
     "skill_link_health_db_path",
+    "skill_usage_db_path",
     "skill_prefs_path",
     "docs_index_db_path",
     "repo_root",
