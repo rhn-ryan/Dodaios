@@ -1159,6 +1159,7 @@ def match_test(request: Request, body: MatchTestRequest) -> dict[str, Any]:
     from dodaios.skills.match_eval import BAND_NONE, evaluate_match
     from dodaios.skills.prefs import load_autofire_prefs
     from dodaios.skills.relevance import get_index
+    from dodaios.skills.usage_log import usage_boost_map
 
     config = getattr(request.app.state, "config", None)
     skills_cfg = getattr(config, "skills", None)
@@ -1167,6 +1168,9 @@ def match_test(request: Request, body: MatchTestRequest) -> dict[str, Any]:
     shadow = bool(getattr(skills_cfg, "relevance_shadow", False))
     enabled = bool(getattr(skills_cfg, "relevance_enabled", True))
 
+    # The panel must answer for the same inputs the brain uses — including the
+    # usage boosts — or a skill that ranks here would not rank in a real turn.
+    boosts = dict(usage_boost_map())
     decision = evaluate_match(
         registry,
         body.utterance,
@@ -1175,6 +1179,7 @@ def match_test(request: Request, body: MatchTestRequest) -> dict[str, Any]:
         use_relevance=enabled,
         fire_threshold=getattr(skills_cfg, "fire_threshold", None),
         hint_threshold=getattr(skills_cfg, "hint_threshold", None),
+        boost_map=boosts,
     )
     overrides = load_autofire_prefs()
 
@@ -1212,6 +1217,7 @@ def match_test(request: Request, body: MatchTestRequest) -> dict[str, Any]:
         entry.update(
             {
                 "score": round(float(candidate.score), 4),
+                "usage_boost": round(float(candidate.boost), 4),
                 "band": candidate.band,
                 "source": candidate.source,
                 "reason": candidate.reason,

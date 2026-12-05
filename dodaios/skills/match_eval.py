@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -105,6 +106,11 @@ class MatchCandidate:
     #: ``(field, contribution)`` pairs — what made this skill score. Empty for a
     #: trigger hit, which has no per-field breakdown.
     signals: tuple[tuple[str, float], ...] = ()
+    #: Usage-ledger bonus, kept OUT of :attr:`score` on purpose. ``score`` stays
+    #: the pure relevance of the utterance so it is comparable between skills
+    #: and across time; the boost only reorders skills that already reached the
+    #: same band. See :func:`_rank_with_usage`.
+    boost: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +172,43 @@ def _trigger_decision(registry: Any, user_text: str, lang: str) -> MatchDecision
     )
 
 
+#: How many ranked skills to pull before applying usage boosts. A skill that
+#: sits just outside the reported ``limit`` can still be the one the ledger
+#: promotes, so the pool has to be wider than the answer.
+BOOSTED_POOL_LIMIT = 25
+
+_BAND_ORDER = {BAND_FIRE: 0, BAND_NARROW: 1, BAND_NONE: 2}
+
+
+def _rank_with_usage(
+    candidates: tuple[MatchCandidate, ...],
+    boosts: Mapping[str, float],
+) -> tuple[MatchCandidate, ...]:
+    """Reorder candidates by band first, then by relevance plus usage bonus.
+
+    The band is the outer sort key deliberately. A skill's band was decided from
+    its own relevance, so letting a boost lift a ``narrow`` skill above a
+    ``fire`` one would silently stop the firing skill from firing — a usage
+    history must never be able to claim a turn. Within a band, a skill the
+    ledger has seen working recently wins over one it has seen fail.
+
+    Candidates without a boost keep their order relative to each other, so an
+    empty or partially-populated ledger leaves matching exactly as it was.
+    """
+    if not boosts:
+        return candidates
+
+    def key(candidate: MatchCandidate) -> tuple[int, float, str]:
+        bonus = boosts.get(candidate.skill_name, 0.0)
+        return (
+            _BAND_ORDER.get(candidate.band, len(_BAND_ORDER)),
+            -(candidate.score + bonus),
+            candidate.skill_name,
+        )
+
+    return tuple(sorted(candidates, key=key))
+
+
 def _relevance_decision(
     registry: Any,
     user_text: str,
@@ -173,6 +216,7 @@ def _relevance_decision(
     limit: int,
     fire_threshold: float | None = None,
     hint_threshold: float | None = None,
+    boosts: Mapping[str, float] | None = None,
 ) -> MatchDecision:
     """Deterministic relevance pass — the paraphrase channel.
 
@@ -184,7 +228,8 @@ def _relevance_decision(
         from dodaios.skills.relevance import get_index
 
         index = get_index(registry)
-        ranking = index.rank(user_text, limit=limit)
+        pool = BOOSTED_POOL_LIMIT if boosts else limit
+        ranking = index.rank(user_text, limit=max(limit, pool))
     except Exception:  # broad-except: matching must never break a turn
         log.debug("_relevance_decision: matching must never break a turn", exc_info=True)
         return MatchDecision()
@@ -213,9 +258,15 @@ def _relevance_decision(
                 ("token", round(scored.token_score, 6)),
                 ("trigram", round(scored.trigram_score, 6)),
             ),
+            boost=round((boosts or {}).get(scored.name, 0.0), 6),
         )
         for scored in ranking.ranked
     )
+    candidates = _rank_with_usage(candidates, boosts or {})
+    if boosts:
+        # Drop the wider pool back to the requested size AFTER the reordering —
+        # truncating first would hide the skill the ledger just promoted.
+        candidates = candidates[: max(1, limit)]
     top = candidates[0]
     # FIRE additionally requires a CLEAR winner. Two near-tied skills are
     # genuine ambiguity ("send a message" → slack or discord?) and must degrade
@@ -248,6 +299,7 @@ def evaluate_match(
     use_relevance: bool = True,
     fire_threshold: float | None = None,
     hint_threshold: float | None = None,
+    boost_map: Mapping[str, float] | None = None,
 ) -> MatchDecision:
     """Decide which skill, if any, owns ``user_text``.
 
@@ -265,6 +317,12 @@ def evaluate_match(
             exact pre-relevance behaviour, which is what the kill switch buys.
         fire_threshold: Override the corpus-derived FIRE cut-off.
         hint_threshold: Override the corpus-derived NARROW cut-off.
+        boost_map: Skill name -> usage bonus from the invocation ledger. Passed
+            in rather than read here so this function keeps its promise of no
+            disk access; callers that have a ledger use
+            :func:`dodaios.skills.usage_log.usage_boost_map`. A boost only
+            reorders skills that already share a band — it never changes a
+            band, so a call history can not make a skill capture a turn.
 
     Returns:
         A :class:`MatchDecision`. Guards are the caller's job — see
@@ -299,6 +357,7 @@ def evaluate_match(
             limit=limit,
             fire_threshold=fire_threshold,
             hint_threshold=hint_threshold,
+            boosts=boost_map,
         )
     )
 
@@ -307,6 +366,7 @@ __all__ = [
     "BAND_FIRE",
     "BAND_NARROW",
     "BAND_NONE",
+    "BOOSTED_POOL_LIMIT",
     "MATCH_BANDS",
     "MATCH_SOURCES",
     "SOURCE_NONE",

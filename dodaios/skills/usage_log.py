@@ -293,8 +293,10 @@ def set_skill_usage_log(ledger: SkillUsageLog | None) -> None:
     already opened a ledger at an explicit path. ``None`` restores lazy
     creation from :func:`dodaios.core.paths.skill_usage_db_path`.
     """
-    global _instance
+    global _instance, _boost_cache_at
     _instance = ledger
+    _boost_cache.clear()
+    _boost_cache_at = 0
 
 
 def record_invocation(
@@ -335,18 +337,36 @@ def record_invocation(
         log.debug("skill usage not recorded for %s", skill_name, exc_info=True)
 
 
+#: The matcher asks for the boost map once per turn, and the answer only
+#: changes when a skill runs. A short memo keeps that a memory read on the
+#: common path instead of a SQLite query on every utterance.
+BOOST_CACHE_TTL_MS: int = 30_000
+
+_boost_cache: dict[str, float] = {}
+_boost_cache_at: int = 0
+
+
 def usage_boost_map(*, limit: int = 1000) -> Mapping[str, float]:
     """Best-effort boost map for the matcher; empty when the ledger is closed."""
+    global _boost_cache_at
+    now = int(time.time() * 1000)
+    if _boost_cache_at and now - _boost_cache_at < BOOST_CACHE_TTL_MS:
+        return _boost_cache
     try:
-        return get_skill_usage_log().boost_map(limit=limit)
+        _boost_cache.clear()
+        _boost_cache.update(get_skill_usage_log().boost_map(limit=limit))
     except Exception:  # noqa: BLE001 — matching must never break a turn
         log.debug("skill usage boost unavailable", exc_info=True)
-        return {}
+        _boost_cache.clear()
+    # Stamp even on failure: a broken ledger must not be retried every turn.
+    _boost_cache_at = now
+    return _boost_cache
 
 
 __all__ = [
     "SkillUsageLog",
     "SkillUsageStats",
+    "BOOST_CACHE_TTL_MS",
     "BOOST_MAX",
     "BOOST_WINDOW_DAYS",
     "get_skill_usage_log",

@@ -21,6 +21,22 @@ else:
     _HostBase = object
 
 
+def _usage_boost_map() -> dict[str, float]:
+    """Usage-ledger boosts for this turn's match, ``{}`` when unavailable.
+
+    The ledger is a disk read, so it lives here and not inside
+    ``evaluate_match``, whose contract is no disk access. Memoized inside
+    ``usage_log``; a broken ledger degrades to plain relevance matching.
+    """
+    try:
+        from dodaios.skills.usage_log import usage_boost_map
+
+        return dict(usage_boost_map())
+    except Exception:  # noqa: BLE001 — matching must never break a turn
+        log.debug("skill usage boosts unavailable", exc_info=True)
+        return {}
+
+
 class _SkillsMixin(_HostBase):
     """Skill matching, injection and mission dispatch for a turn."""
 
@@ -235,6 +251,7 @@ class _SkillsMixin(_HostBase):
                 use_relevance=bool(getattr(cfg, "relevance_enabled", True)),
                 fire_threshold=getattr(cfg, "fire_threshold", None),
                 hint_threshold=getattr(cfg, "hint_threshold", None),
+                boost_map=_usage_boost_map(),
             )
             if decision.top is None:
                 self._record_skill_decision(user_text, decision, lang=lang)
