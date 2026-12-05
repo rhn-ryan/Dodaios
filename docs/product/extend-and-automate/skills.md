@@ -223,6 +223,44 @@ edited it, in which case it stays as your own skill. Hotkey definitions can be s
 live skill-hotkey handler is connected to them; do not rely on one to start
 work.
 
+### Skill usage history
+
+Dodaios keeps a local record of skill runs: which skill, when it started, how
+long it took and whether it succeeded. It is stored on your machine in
+`skill_usage.sqlite` under the Dodaios data directory and survives a restart.
+Only those fields are stored — never the skill body, your request, or the
+instructions that were rendered.
+
+Every skill run is recorded, including the turn-inline path (the skill whose
+instructions were loaded into the answer) and a mission dispatched to a
+Dodaios-Agent, not only the runs you started explicitly.
+
+Read it with:
+
+- `jarvisctl skills usage` — add `--days 30` for a longer window, or
+  `--skill <name>` to include a skill that has not run yet
+- `GET /api/skills/usage?days=7&limit=10` on the local API
+  (`http://127.0.0.1:8765`)
+
+Each row reports calls, successes, average duration, the last time the skill
+ran, and the **boost** the matcher adds when two skills matched about equally
+well. A skill you use often and that succeeds earns up to 0.35; a skill that
+only fails earns nothing, and a skill that has not run in the last week is not
+counted at all.
+
+The boost reorders skills inside the match they already earned. It can make one
+skill beat another that scored a hair higher, but it cannot make a skill take a
+turn its own wording never reached: a pattern too weak to fire stays too weak
+however often the skill ran. Usage history is a tie-breaker, not a shortcut to
+speaking first.
+
+To delete one skill's history without deleting the skill, run
+`jarvisctl skills forget-usage <name>`.
+
+Different from the skills view's live diagnostics: those explain why the last
+request did or did not reach a skill and are forgotten when Dodaios restarts,
+while this record is the long-term picture of how each skill performs.
+
 ### Skills paired with plugins
 
 Most marketplace plugins ship with a built-in paired skill: the connection

@@ -16,9 +16,11 @@ Deferred items to pick up after the skill-usage phases (Phase 4 landed).
 - Imported skills are not re-linted on edit; quality is only checked at import.
 
 ## Skill usage UI
-- Top-performers widget added to Skills view only. Add a compact version to the
-  chat/assistant sidebar if desired.
-- No pagination or time-range selector for top performers (fixed 7-day window).
+- The usage ledger has no frontend yet: `GET /api/skills/usage` and
+  `jarvisctl skills usage` are the only surfaces. Called "top-performers
+  widget" in earlier notes, but no widget was ever added to the Skills view.
+- No pagination on the report; the API takes `days` and `limit`, the UI would
+  need both.
 
 ## Verification gaps
 - Full test suite not run for Phases 3-4; only focused files.
