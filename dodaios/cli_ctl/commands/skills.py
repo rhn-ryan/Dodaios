@@ -159,6 +159,29 @@ def import_skill(
     )
 
 
+@app.command("usage")
+def usage(
+    days: int = typer.Option(7, "--days", min=1, max=90, help="Rolling window in days."),
+    limit: int = typer.Option(10, "--limit", min=1, max=100, help="How many skills to list."),
+    skill: str = typer.Option(None, "--skill", help="Report this skill even if it never ran."),
+) -> None:
+    """Which skills run, how often they succeed, and the boost each has earned."""
+    path = f"/api/skills/usage?days={days}&limit={limit}"
+    if skill:
+        path += f"&skill={skill}"
+    invoke.run("GET", path)
+
+
+@app.command("forget-usage")
+def forget_usage(
+    name: str = typer.Argument(..., help="Skill whose invocation history to delete."),
+    yes: bool = options.yes_opt(),
+    dry_run: bool = options.dry_opt(),
+) -> None:
+    """Delete one skill's invocation history (the skill itself is kept)."""
+    invoke.run("DELETE", f"/api/skills/usage/{name}", assume_yes=yes, dry_run=dry_run)
+
+
 @app.command("catalog-search")
 def catalog_search(query: str = typer.Argument(...)) -> None:
     """Search the installable skill catalog."""

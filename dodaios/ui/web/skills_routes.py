@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import re
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -1373,6 +1374,86 @@ def match_log_recent(
             for entry in entries
         ],
     }
+
+
+def _usage_row(skill_name: str, *, since_ms: int, calls: int, successes: int) -> dict[str, Any]:
+    """One skill's ledger row, enriched with the fields ``top_skills`` omits."""
+    from dodaios.skills.usage_log import get_skill_usage_log
+
+    ledger = get_skill_usage_log()
+    stats = ledger.stats_for(skill_name, since_ms=since_ms)
+    return {
+        "skill_name": skill_name,
+        "calls": calls,
+        "successes": successes,
+        "success_rate": round(successes / calls, 4) if calls else 0.0,
+        "avg_duration_ms": stats.avg_duration_ms,
+        "last_used_at": stats.last_used_at,
+        "boost": round(ledger.boost_for(skill_name, since_ms=since_ms), 4),
+    }
+
+
+@router.get("/usage", openapi_extra={"x-jarvis-readonly": True})
+def skill_usage_report(
+    request: Request,
+    days: int = 7,
+    limit: int = 10,
+    skill: str = "",
+) -> dict[str, Any]:
+    """Which skills actually run, how often they succeed, and what that earns.
+
+    The durable counterpart to ``/match-log``: that ring answers "why did this
+    sentence not reach my skill" for the last 200 utterances and forgets them
+    on restart, this answers "is this skill any good, and when did it last do
+    anything" from the SQLite ledger.
+
+    Read-only. ``boost`` is the value the matcher adds when deciding between
+    equally-eligible skills, so a user can see why one skill is preferred over
+    another without reading the formula.
+    """
+    from dodaios.skills.usage_log import BOOST_WINDOW_DAYS, get_skill_usage_log
+
+    days = max(1, min(int(days), 90))
+    limit = max(1, min(int(limit), 100))
+    since_ms = int(time.time() * 1000) - days * 24 * 60 * 60 * 1000
+    ledger = get_skill_usage_log()
+
+    rows = [
+        _usage_row(name, since_ms=since_ms, calls=calls, successes=successes)
+        for name, calls, successes in ledger.top_skills(since_ms=since_ms, limit=limit)
+    ]
+    if skill:
+        known = {row["skill_name"] for row in rows}
+        if skill not in known:
+            calls = ledger.count_for(skill, since_ms=since_ms)
+            stats = ledger.stats_for(skill, since_ms=since_ms)
+            # A skill with no calls in the window is reported as such rather
+            # than 404'd — "it never ran" is the answer, not an error.
+            rows.insert(0, _usage_row(
+                skill, since_ms=since_ms, calls=calls,
+                successes=stats.success_calls,
+            ))
+
+    return {
+        "window_days": days,
+        "boost_window_days": BOOST_WINDOW_DAYS,
+        "total_calls": sum(row["calls"] for row in rows),
+        "skills": rows,
+    }
+
+
+@router.delete("/usage/{name}")
+def forget_skill_usage(name: str) -> dict[str, Any]:
+    """Delete one skill's invocation history.
+
+    Exists because the ledger is the only place the app remembers how the user
+    USES a skill — a privacy-honest product needs a way to take that back
+    without deleting the skill itself.
+    """
+    from dodaios.skills.usage_log import get_skill_usage_log
+
+    deleted = get_skill_usage_log().delete_for(name)
+    return {"skill_name": name, "deleted": deleted}
 
 
 @router.get("/{name}")

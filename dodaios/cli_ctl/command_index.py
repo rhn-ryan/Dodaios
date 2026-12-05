@@ -42,6 +42,8 @@ COMMAND_INDEX: dict[str, tuple[str, ...]] = {
         "disable <name>",
         "reload",
         "import <folder-or-url>",
+        "usage [--days --limit --skill]",
+        "forget-usage <name>",
         'catalog-search "<query>"',
         "catalog-install <name> --source-url --title",
     ),
