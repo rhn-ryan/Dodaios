@@ -286,6 +286,17 @@ def get_skill_usage_log() -> SkillUsageLog:
     return _instance
 
 
+def set_skill_usage_log(ledger: SkillUsageLog | None) -> None:
+    """Swap the process-wide ledger.
+
+    For tests (keep the developer's real file untouched) and for a caller that
+    already opened a ledger at an explicit path. ``None`` restores lazy
+    creation from :func:`dodaios.core.paths.skill_usage_db_path`.
+    """
+    global _instance
+    _instance = ledger
+
+
 def record_invocation(
     skill_name: str,
     *,
@@ -340,5 +351,6 @@ __all__ = [
     "BOOST_WINDOW_DAYS",
     "get_skill_usage_log",
     "record_invocation",
+    "set_skill_usage_log",
     "usage_boost_map",
 ]

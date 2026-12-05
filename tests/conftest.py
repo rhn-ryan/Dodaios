@@ -673,6 +673,26 @@ def _provider_health_ledger_in_tmp(tmp_path_factory):  # noqa: ANN001
 
 
 @pytest.fixture(autouse=True)
+def _skill_usage_ledger_in_tmp(tmp_path_factory):  # noqa: ANN001
+    """Every skill run records its outcome in the usage ledger. Keep that record
+    off the developer's real ``data/`` and start every test with an empty one."""
+    from dodaios.skills import usage_log
+
+    root = tmp_path_factory.mktemp("skill-usage")
+    usage_log.set_skill_usage_log(
+        usage_log.SkillUsageLog(db_path=root / "skill_usage.sqlite")
+    )
+    yield root
+    # Still a temp file, never None: a late background run must not create the
+    # real ledger after the test that caused it has finished.
+    usage_log.set_skill_usage_log(
+        usage_log.SkillUsageLog(
+            db_path=tmp_path_factory.getbasetemp() / "skill-usage-after-test.sqlite"
+        )
+    )
+
+
+@pytest.fixture(autouse=True)
 def _seat_health_in_memory():
     """Seat verdicts learned from real calls never leak between tests or into
     the developer's ``data/state``: every test starts with an empty, file-less record."""

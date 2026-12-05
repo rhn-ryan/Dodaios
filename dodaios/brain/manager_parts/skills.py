@@ -893,6 +893,25 @@ class _SkillsMixin(_HostBase):
             loop.create_task(self._bus.publish(event))
         except Exception:  # noqa: BLE001
             log.debug("SkillInvoked publish failed", exc_info=True)
+        # The durable ledger (the bus event above is process-local and hash-only).
+        # A turn-inline or mission dispatch never goes through SkillRunner, so
+        # this is the only place those invocations can be counted. It is recorded
+        # as a success because what this path owns — render and hand the
+        # instructions to the turn — did succeed; a render failure falls back to
+        # the steering hint and never reaches here. Whether the model then
+        # followed the instructions is not observable from this layer, so the
+        # ledger deliberately does not pretend to know it.
+        try:
+            from dodaios.skills.usage_log import record_invocation
+
+            record_invocation(
+                skill_name,
+                trigger_type=str(source),
+                caller="brain.turn",
+                success=True,
+            )
+        except Exception:  # noqa: BLE001 — observability must never break a turn
+            log.debug("skill usage not recorded for %s", skill_name, exc_info=True)
 
     async def _maybe_dispatch_skill_mission(
         self, user_text: str, *, trace_id: UUID | None = None

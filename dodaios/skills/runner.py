@@ -290,6 +290,33 @@ class SkillRunner:
         skill: Skill,
         args: dict[str, Any] | None = None,
     ) -> SkillResult:
+        """Run the skill (incl. tool calls) and record the outcome in the ledger.
+
+        The recording lives in this thin wrapper rather than inside the body so
+        it covers every exit — unparsed skill, risk-denied step, resolve failure
+        and success alike. A run the ledger does not see is a run the boost can
+        not learn from.
+        """
+        started_ms = int(time.time() * 1000)
+        result = await self._run(skill, args)
+        from dodaios.skills.usage_log import record_invocation
+
+        record_invocation(
+            skill.name,
+            trigger_type=str((args or {}).get("_trigger", "manual")),
+            caller="skills.runner",
+            started_at_ms=started_ms,
+            duration_ms=result.duration_ms,
+            success=result.success,
+            error=result.error,
+        )
+        return result
+
+    async def _run(
+        self,
+        skill: Skill,
+        args: dict[str, Any] | None = None,
+    ) -> SkillResult:
         """Runs the skill (incl. tool calls)."""
         args = args or {}
         trace_id = uuid4()
