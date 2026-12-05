@@ -127,7 +127,9 @@ class SkillUsageLog:
             last_used_at=int(last) if last is not None else None,
         )
 
-    def top_skills(self, *, since_ms: int | None = None, limit: int = 10) -> list[tuple[str, int, int]]:
+    def top_skills(
+        self, *, since_ms: int | None = None, limit: int = 10
+    ) -> list[tuple[str, int, int]]:
         where = ""
         params: list[Any] = []
         if since_ms is not None:
