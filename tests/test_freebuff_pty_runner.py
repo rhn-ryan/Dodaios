@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from dodaios.freebuff.pty_runner import (
+    FreebuffCrashError,
     FreebuffPtySession,
     FreebuffRunResult,
+    FreebuffSessionConflictError,
     FreebuffWaitingRoomError,
     _detect_conversation_id,
+    _detect_oom,
+    _detect_session_conflict,
     _detect_waiting_room,
     _wait_for_turn_completion,
     extract_cli_answer,
@@ -480,6 +484,314 @@ class TestRunFreebuffTurn:
             
             assert result.error == "No PTY backend"
             assert result.text == ""
+
+
+class _TakeoverFakePtyHandle:
+    """Fake PTY handle that shows a session-conflict modal and transitions on takeover."""
+
+    def __init__(
+        self,
+        conflict_output: str,
+        ready_output: str,
+        response_output: str = "",
+        *,
+        exit_after_ready: bool = False,
+    ) -> None:
+        self.conflict_output = conflict_output
+        self.ready_output = ready_output
+        self.response_output = response_output
+        self.exit_after_ready = exit_after_ready
+        self.phase = "conflict"
+        self.closed = False
+        self.written: list[str] = []
+
+    def read(self, size: int) -> str:
+        if self.phase == "conflict":
+            self.phase = "waiting_takeover"
+            return self.conflict_output
+        if self.phase == "takeover_done":
+            self.phase = "waiting_prompt"
+            return self.ready_output
+        if self.phase == "response":
+            self.phase = "final"
+            return self.response_output
+        if self.phase == "final" or (self.phase == "waiting_prompt" and self.exit_after_ready):
+            raise EOFError("Process exited")
+        return ""
+
+    def write(self, data: str) -> None:
+        self.written.append(data)
+        if self.phase == "waiting_takeover" and data in ("\r", "y\r", "\n"):
+            self.phase = "takeover_done"
+        elif self.phase == "waiting_prompt" and data.strip():
+            self.phase = "response"
+
+    def isalive(self) -> bool:
+        return not self.closed and self.phase not in ("final",)
+
+    def terminate(self, force: bool = False) -> None:
+        self.closed = True
+
+    @property
+    def exitstatus(self) -> int:
+        return 0
+
+    @property
+    def pid(self) -> int:
+        return 23456
+
+
+class TestConflictAndCrashDetection:
+    """Tests for active-session conflicts and OOM/EOF crash handling."""
+
+    def test_detect_session_conflict_and_oom(self):
+        conflict = "\x1b[33mAnother interactive Freebuff session is already active.\x1b[0m Press Enter to take over."
+        oom = "\x1b[31mFATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory\x1b[0m"
+        assert _detect_session_conflict(conflict) is True
+        assert _detect_oom(conflict) is False
+        assert _detect_oom(oom) is True
+        assert _detect_session_conflict("Normal coding output") is False
+
+    def test_spawn_raises_session_conflict_by_default(self):
+        conflict = "Another Freebuff session is already active. Press Enter to take over."
+        with patch("dodaios.terminal.backend.make_pty_backend") as mock_backend:
+            mock_backend.return_value.spawn.return_value = FakePtyHandle(
+                initial_output=conflict,
+                response_output="",
+                exit_after=False,
+            )
+            session = FreebuffPtySession(
+                cwd="/tmp",
+                initial_timeout_s=0.5,
+                _sleep=lambda _: None,
+            )
+            with pytest.raises(FreebuffSessionConflictError) as exc_info:
+                session.spawn()
+            assert "active" in str(exc_info.value).lower()
+
+    def test_spawn_takeover_on_callback_approval_and_fallback_none(self):
+        conflict = "Another interactive Freebuff session is running. Take over the active session? [y/n]"
+        ready = "Enter a coding task or / for commands"
+        response = "Starting your model session…\nRecovered answer\n\nEnter a coding task or / for commands"
+
+        for callback_decision in (True, None):
+            with patch("dodaios.terminal.backend.make_pty_backend") as mock_backend:
+                handle = _TakeoverFakePtyHandle(conflict, ready, response)
+                mock_backend.return_value.spawn.return_value = handle
+                session = FreebuffPtySession(
+                    cwd="/tmp",
+                    initial_timeout_s=1.0,
+                    _sleep=lambda _: None,
+                )
+                session.spawn(on_session_conflict=lambda _msg, d=callback_decision: d)
+                assert "y\r" in handle.written
+                result = session.send_prompt("hi", timeout_s=5.0)
+                assert "Recovered answer" in result.text
+
+    def test_spawn_declines_takeover_when_callback_returns_false(self):
+        conflict = "Another Freebuff session is already active. Take over the existing session?"
+        with patch("dodaios.terminal.backend.make_pty_backend") as mock_backend:
+            handle = _TakeoverFakePtyHandle(conflict, "Enter a coding task or / for commands")
+            mock_backend.return_value.spawn.return_value = handle
+            session = FreebuffPtySession(
+                cwd="/tmp",
+                initial_timeout_s=1.0,
+                _sleep=lambda _: None,
+            )
+            with pytest.raises(FreebuffSessionConflictError):
+                session.spawn(on_session_conflict=lambda _msg: False)
+            assert handle.written == [] or "\x03" in handle.written
+
+    def test_spawn_raises_crash_error_on_oom_and_eof(self):
+        oom = "FATAL ERROR: JavaScript heap out of memory"
+        with patch("dodaios.terminal.backend.make_pty_backend") as mock_backend:
+            mock_backend.return_value.spawn.return_value = FakePtyHandle(
+                initial_output=oom,
+                response_output="",
+                exit_after=True,
+            )
+            session = FreebuffPtySession(cwd="/tmp", initial_timeout_s=0.5, _sleep=lambda _: None)
+            with pytest.raises(FreebuffCrashError) as exc_info:
+                session.spawn()
+            assert exc_info.value.reason == "oom"
+
+        with patch("dodaios.terminal.backend.make_pty_backend") as mock_backend:
+            mock_backend.return_value.spawn.return_value = StreamingFakePtyHandle(
+                ["Booting Freebuff...\n"],
+                exit_after=True,
+            )
+            session = FreebuffPtySession(cwd="/tmp", initial_timeout_s=0.5, _sleep=lambda _: None)
+            with pytest.raises(FreebuffCrashError) as exc_info:
+                session.spawn()
+            assert exc_info.value.reason == "eof"
+
+    def test_send_prompt_raises_crash_error_on_oom_and_unexpected_eof(self):
+        initial = "Enter a coding task or / for commands"
+
+        with patch("dodaios.terminal.backend.make_pty_backend") as mock_backend:
+            mock_backend.return_value.spawn.return_value = FakePtyHandle(
+                initial_output=initial,
+                response_output="Starting your model session…\nJavaScript heap out of memory\n",
+                exit_after=True,
+            )
+            session = FreebuffPtySession(cwd="/tmp", initial_timeout_s=0.5, _sleep=lambda _: None)
+            session.spawn()
+            with pytest.raises(FreebuffCrashError) as exc_info:
+                session.send_prompt("run task", timeout_s=5.0)
+            assert exc_info.value.reason == "oom"
+
+        with patch("dodaios.terminal.backend.make_pty_backend") as mock_backend:
+            mock_backend.return_value.spawn.return_value = FakePtyHandle(
+                initial_output=initial,
+                response_output="Starting your model session…\nPartial",
+                exit_after=True,
+            )
+            session = FreebuffPtySession(cwd="/tmp", initial_timeout_s=0.5, _sleep=lambda _: None)
+            session.spawn()
+            with pytest.raises(FreebuffCrashError) as exc_info:
+                session.send_prompt("run task", timeout_s=5.0)
+            assert exc_info.value.reason == "eof"
+
+
+class TestDriveFreebuffIntegration:
+    """Tests for runner_cli/drive.py ask-first, takeover fallback, and crash handling."""
+
+    @staticmethod
+    def _make_handle(*, ask_questions=None):
+        from dodaios.agent_chat.runner_api import TurnHandle
+
+        handle = MagicMock(spec=TurnHandle)
+        handle.session = MagicMock()
+        handle.session.session_id = "sess-1"
+        handle.session.provider = "freebuff"
+        handle.session.model = "deepseek-v4.1-flash-efficient"
+        handle.session.effort = ""
+        handle.session.cwd = "/tmp"
+        handle.session.surface = "agent"
+        handle.session.permission_mode = ""
+        handle.session.vendor_session = None
+        handle.session.account_id = ""
+        handle.session.speed = ""
+        handle.turn_id = "turn-1"
+        handle.history = []
+        handle.cancel = MagicMock()
+        handle.cancel.is_set.return_value = False
+        handle.emit = AsyncMock()
+        handle.request_approval = AsyncMock()
+        if ask_questions is None:
+            handle.control_service = None
+        else:
+            handle.control_service = MagicMock()
+            handle.control_service.ask_questions = ask_questions
+        return handle
+
+    @pytest.mark.asyncio
+    async def test_drive_asks_user_then_takes_over_when_approved(self):
+        from dodaios.agent_chat.questions import PERSON, QuestionAnswer
+        from dodaios.agent_chat.runner_cli.drive import _run_cli_once
+
+        ask = AsyncMock(return_value=[QuestionAnswer(answer="Take over session", option_index=0, source=PERSON)])
+        handle = self._make_handle(ask_questions=ask)
+
+        first_pty = MagicMock()
+        first_pty.spawn.side_effect = FreebuffSessionConflictError("Active session")
+        first_pty.close.return_value = None
+
+        second_pty = MagicMock()
+        second_pty.send_prompt.return_value = FreebuffRunResult(
+            text="Done after takeover",
+            raw="",
+            conversation_id="conv-2",
+            exit_status=0,
+            timed_out=False,
+            error=None,
+            waiting_room=False,
+        )
+        second_pty.close.return_value = "conv-2"
+
+        with patch("dodaios.freebuff.pty_runner.FreebuffPtySession", side_effect=[first_pty, second_pty]):
+            with patch("dodaios.agent_chat.runner_cli.base._account_env", return_value={}):
+                with patch("dodaios.agent_chat.runner_cli.base._registry_env", return_value={}):
+                    outcome = await _run_cli_once(handle, "do work", "freebuff-cli", None)
+
+        ask.assert_awaited_once()
+        second_pty.spawn.assert_called_once_with(
+            model="deepseek-v4.1-flash-efficient", takeover_on_conflict=True
+        )
+        assert outcome.status == "done"
+        assert outcome.text == "Done after takeover"
+
+    @pytest.mark.asyncio
+    async def test_drive_respects_user_declining_takeover(self):
+        from dodaios.agent_chat.questions import PERSON, QuestionAnswer
+        from dodaios.agent_chat.runner_cli.drive import _run_cli_once
+
+        ask = AsyncMock(return_value=[QuestionAnswer(answer="Keep existing session", option_index=1, source=PERSON)])
+        handle = self._make_handle(ask_questions=ask)
+
+        first_pty = MagicMock()
+        first_pty.spawn.side_effect = FreebuffSessionConflictError("Active session")
+        first_pty.close.return_value = None
+
+        with patch("dodaios.freebuff.pty_runner.FreebuffPtySession", return_value=first_pty) as cls:
+            with patch("dodaios.agent_chat.runner_cli.base._account_env", return_value={}):
+                with patch("dodaios.agent_chat.runner_cli.base._registry_env", return_value={}):
+                    outcome = await _run_cli_once(handle, "do work", "freebuff-cli", None)
+
+        assert cls.call_count == 1
+        assert outcome.status == "error"
+        assert "active session" in (outcome.error or "").lower()
+
+    @pytest.mark.asyncio
+    async def test_drive_falls_back_to_takeover_when_prompting_infeasible(self):
+        from dodaios.agent_chat.runner_cli.drive import _run_cli_once
+
+        ask = AsyncMock(side_effect=RuntimeError("this chat has no running turn to ask in"))
+        handle = self._make_handle(ask_questions=ask)
+
+        first_pty = MagicMock()
+        first_pty.spawn.side_effect = FreebuffSessionConflictError("Active session")
+        first_pty.close.return_value = None
+
+        second_pty = MagicMock()
+        second_pty.send_prompt.return_value = FreebuffRunResult(
+            text="Fallback takeover succeeded",
+            raw="",
+            conversation_id=None,
+            exit_status=0,
+            timed_out=False,
+            error=None,
+            waiting_room=False,
+        )
+        second_pty.close.return_value = None
+
+        with patch("dodaios.freebuff.pty_runner.FreebuffPtySession", side_effect=[first_pty, second_pty]):
+            with patch("dodaios.agent_chat.runner_cli.base._account_env", return_value={}):
+                with patch("dodaios.agent_chat.runner_cli.base._registry_env", return_value={}):
+                    outcome = await _run_cli_once(handle, "do work", "freebuff-cli", None)
+
+        second_pty.spawn.assert_called_once_with(
+            model="deepseek-v4.1-flash-efficient", takeover_on_conflict=True
+        )
+        assert outcome.status == "done"
+        assert outcome.text == "Fallback takeover succeeded"
+
+    @pytest.mark.asyncio
+    async def test_drive_surfaces_crash_error(self):
+        from dodaios.agent_chat.runner_cli.drive import _run_cli_once
+
+        handle = self._make_handle(ask_questions=None)
+        pty = MagicMock()
+        pty.spawn.side_effect = FreebuffCrashError("Freebuff crashed (oom)", reason="oom")
+        pty.close.return_value = None
+
+        with patch("dodaios.freebuff.pty_runner.FreebuffPtySession", return_value=pty):
+            with patch("dodaios.agent_chat.runner_cli.base._account_env", return_value={}):
+                with patch("dodaios.agent_chat.runner_cli.base._registry_env", return_value={}):
+                    outcome = await _run_cli_once(handle, "do work", "freebuff-cli", None)
+
+        assert outcome.status == "error"
+        assert "oom" in (outcome.error or "").lower()
 
 
 if __name__ == "__main__":

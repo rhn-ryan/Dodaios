@@ -6,6 +6,7 @@ waiting for the input prompt to return, and handles session-limited model waitin
 """
 from __future__ import annotations
 
+import logging
 import queue
 import re
 import threading
@@ -13,6 +14,8 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
+
+log = logging.getLogger(__name__)
 
 from dodaios.google_cli.pty_runner import (
     PtyRunResult,
@@ -25,28 +28,100 @@ from dodaios.agent_chat.model_fallback import LimitSignal
 
 # Freebuff-specific ANSI patterns
 _FREEBUFF_INPUT_PROMPT_RE = re.compile(r"Enter a coding task or / for commands")
-_FREEBUFF_WAITING_ROOM_RE = re.compile(r"Not enough hours for .+? Choose another model or visit https://freebuff\.com/plans")
+_FREEBUFF_WAITING_ROOM_RE = re.compile(
+    r"Not enough hours for .+? Choose another model or visit https://freebuff\.com/plans"
+)
 _FREEBUFF_MODEL_SESSION_START_RE = re.compile(r"Starting your model session")
 _FREEBUFF_CONVERSATION_ID_RE = re.compile(r"freebuff --continue ([0-9TZ\-\.]+)")
+_FREEBUFF_SESSION_CONFLICT_RE = re.compile(
+    r"(?:"
+    r"another\s+(?:interactive\s+)?freebuff\s+session\s+is\s+(?:already\s+)?(?:active|running)"
+    r"|session\s+(?:is\s+)?already\s+(?:active|running)\s+(?:in\s+another|elsewhere|here)"
+    r"|active\s+(?:freebuff\s+)?session\s+(?:detected|found|exists)"
+    r"|take\s*over\s+(?:the\s+)?(?:existing|other|active)?\s*session"
+    r"|press\s+enter\s+to\s+take\s*over"
+    r"|would\s+you\s+like\s+to\s+take\s*over"
+    r"|end\s+(?:the\s+)?other\s+session(?:\s+and\s+continue)?"
+    r")",
+    re.IGNORECASE,
+)
+_FREEBUFF_OOM_RE = re.compile(
+    r"(?:"
+    r"out\s+of\s+memory"
+    r"|javascript\s+heap\s+out\s+of\s+memory"
+    r"|allocation\s+failed\s*-\s*javascript\s+heap"
+    r"|fatal\s+error:\s*.*(?:heap|memory|allocation)"
+    r"|cannot\s+allocate\s+memory"
+    r"|std::bad_alloc|\bbad_alloc\b"
+    r"|\boom(?:-?kill(?:ed)?)?\b"
+    r"|killed\s*\(sigkill\)"
+    r"|exit(?:ed)?\s+with\s+(?:status|code)\s+137"
+    r")",
+    re.IGNORECASE,
+)
+_FREEBUFF_YES_NO_RE = re.compile(r"\[y/n\]|\(y/n\)|press\s+y\b", re.IGNORECASE)
 
 # Default timeouts
 _DEFAULT_TURN_TIMEOUT_S = 120.0
 _DEFAULT_SESSION_START_TIMEOUT_S = 30.0
+_DEFAULT_INITIAL_TIMEOUT_S = 7.0
 _POLL_INTERVAL_S = 0.1
 
 
-class FreebuffWaitingRoomError(LimitSignal):
+class FreebuffWaitingRoomError(RuntimeError):
     """Raised when Freebuff shows the session-limit exhausted modal."""
-    
+
     def __init__(self, model: str, raw_output: str):
         self.model = model
         self.raw_output = raw_output
-        super().__init__(f"Freebuff session limit exhausted for model '{model}': waiting room modal displayed")
+        super().__init__(
+            f"Freebuff session limit exhausted for model '{model}': waiting room modal displayed"
+        )
+
+    def to_limit_signal(self) -> LimitSignal:
+        return LimitSignal(
+            rejected=True,
+            usage_limit=True,
+            limit_type=f"Freebuff session limit exhausted for model '{self.model}'",
+        )
 
 
 class FreebuffTurnTimeoutError(RuntimeError):
     """Raised when a turn doesn't complete within the timeout."""
+
     pass
+
+
+class FreebuffSessionConflictError(RuntimeError):
+    """Raised when another interactive Freebuff session blocks startup or a turn."""
+
+    def __init__(
+        self,
+        message: str = "Another interactive Freebuff session is already active.",
+        *,
+        raw_output: str = "",
+        prompt_text: str = "",
+    ) -> None:
+        self.raw_output = raw_output
+        self.prompt_text = prompt_text
+        super().__init__(message)
+
+
+class FreebuffCrashError(RuntimeError):
+    """Raised when Freebuff crashes (OOM, unexpected EOF, or startup failure)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        raw_output: str = "",
+        exit_status: Optional[int] = None,
+        reason: str = "crash",
+    ) -> None:
+        self.raw_output = raw_output
+        self.exit_status = exit_status
+        self.reason = reason
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -72,7 +147,22 @@ def _detect_conversation_id(raw: str) -> Optional[str]:
 
 def _detect_waiting_room(raw: str) -> bool:
     """Check if the waiting room modal is present in raw output."""
-    return bool(_FREEBUFF_WAITING_ROOM_RE.search(raw))
+    return bool(_FREEBUFF_WAITING_ROOM_RE.search(strip_terminal_noise(raw)))
+
+
+def _detect_session_conflict(raw: str) -> bool:
+    """Check if an active-session / takeover prompt is present in raw output."""
+    return bool(_FREEBUFF_SESSION_CONFLICT_RE.search(strip_terminal_noise(raw)))
+
+
+def _detect_oom(raw: str) -> bool:
+    """Check if an out-of-memory / fatal allocation error is present in raw output."""
+    return bool(_FREEBUFF_OOM_RE.search(strip_terminal_noise(raw)))
+
+
+def _takeover_sequence(cleaned: str) -> str:
+    """Choose the PTY input sequence needed to confirm session takeover."""
+    return "y\r" if _FREEBUFF_YES_NO_RE.search(cleaned) else "\r"
 
 
 class _PtyReader:
@@ -146,7 +236,7 @@ class _PtyReader:
         return "".join(chunks)
 
 
-def _wait_for_turn_completion(
+def _wait_for_turn_completion_detail(
     handle,
     *,
     timeout_s: float,
@@ -154,11 +244,10 @@ def _wait_for_turn_completion(
     _now: Callable[[], float] = time.monotonic,
     _sleep: Callable[[float], None] = time.sleep,
     reader: Optional[_PtyReader] = None,
-) -> tuple[str, bool, bool]:
-    """
-    Read PTY output until turn completes or times out.
-    
-    Returns: (raw_output, timed_out, waiting_room_detected)
+) -> tuple[str, bool, bool, bool, bool]:
+    """Read PTY output until turn completes, fails, or times out.
+
+    Returns: ``(raw_output, timed_out, waiting_room_detected, completed, eof_detected)``
     """
     owns_reader = reader is None
     active_reader = reader or _PtyReader(handle)
@@ -168,14 +257,16 @@ def _wait_for_turn_completion(
     session_started = False
     session_start_offset = 0
     waiting_room_detected = False
-    
+    completed = False
+    eof_detected = False
+
     try:
         while True:
             now = _now()
             if now >= deadline:
-                return "".join(chunks), True, waiting_room_detected
+                return "".join(chunks), True, waiting_room_detected, completed, eof_detected
             if not session_started and now >= session_start_deadline:
-                return "".join(chunks), True, waiting_room_detected
+                return "".join(chunks), True, waiting_room_detected, completed, eof_detected
 
             remaining = max(0.01, min(_POLL_INTERVAL_S, deadline - now))
             data, eof = active_reader.read_chunk(remaining)
@@ -183,6 +274,14 @@ def _wait_for_turn_completion(
             if data:
                 chunks.append(data)
                 raw_so_far = "".join(chunks)
+
+                # Stop early on fatal OOM or session-conflict modals
+                if _detect_oom(raw_so_far) or _detect_session_conflict(raw_so_far):
+                    _sleep(0.15)
+                    extra = active_reader.drain_nowait()
+                    if extra:
+                        chunks.append(extra)
+                    break
 
                 # Check for waiting room modal (can appear at any time) - return immediately
                 if _detect_waiting_room(raw_so_far):
@@ -203,13 +302,17 @@ def _wait_for_turn_completion(
                         deadline = _now() + timeout_s
 
                 # Check for turn completion ONLY in output after session_started
-                if session_started and _FREEBUFF_INPUT_PROMPT_RE.search(raw_so_far, session_start_offset):
+                if session_started and _FREEBUFF_INPUT_PROMPT_RE.search(
+                    raw_so_far, session_start_offset
+                ):
+                    completed = True
                     _sleep(0.3)
                     extra = active_reader.drain_nowait()
                     if extra:
                         chunks.append(extra)
                     break
             elif eof or not handle.isalive():
+                eof_detected = True
                 extra = active_reader.drain_nowait()
                 if extra:
                     chunks.append(extra)
@@ -218,7 +321,32 @@ def _wait_for_turn_completion(
         if owns_reader:
             active_reader.stop()
 
-    return "".join(chunks), False, waiting_room_detected
+    return "".join(chunks), False, waiting_room_detected, completed, eof_detected
+
+
+def _wait_for_turn_completion(
+    handle,
+    *,
+    timeout_s: float,
+    session_start_timeout_s: float,
+    _now: Callable[[], float] = time.monotonic,
+    _sleep: Callable[[float], None] = time.sleep,
+    reader: Optional[_PtyReader] = None,
+) -> tuple[str, bool, bool]:
+    """
+    Read PTY output until turn completes or times out.
+
+    Returns: (raw_output, timed_out, waiting_room_detected)
+    """
+    raw, timed_out, waiting_room, _, _ = _wait_for_turn_completion_detail(
+        handle,
+        timeout_s=timeout_s,
+        session_start_timeout_s=session_start_timeout_s,
+        _now=_now,
+        _sleep=_sleep,
+        reader=reader,
+    )
+    return raw, timed_out, waiting_room
 
 
 def run_freebuff_turn(
@@ -232,6 +360,8 @@ def run_freebuff_turn(
     env: Optional[Mapping[str, str]] = None,
     backend: Optional[object] = None,
     on_spawn: Optional[Callable[[int], None]] = None,
+    on_session_conflict: Optional[Callable[[str], Optional[bool]]] = None,
+    takeover_on_conflict: Optional[bool] = None,
     _now: Callable[[], float] = time.monotonic,
     _sleep: Callable[[float], None] = time.sleep,
 ) -> FreebuffRunResult:
@@ -251,17 +381,26 @@ def run_freebuff_turn(
         env: Environment variables
         backend: PTY backend (uses default if None)
         on_spawn: Callback with child PID after spawn
+        on_session_conflict: Optional callback deciding takeover when an active session conflicts
+        takeover_on_conflict: Explicit takeover override (defaults to True when prompting is unavailable)
         _now/_sleep: Time seams for testing
     
     Returns:
         FreebuffRunResult with answer text, raw transcript, conversation_id, etc.
     """
-    # Use a session for proper interactive driving
+    # Headless convenience runner cannot ask interactively unless a callback is supplied.
+    effective_takeover = (
+        True if (on_session_conflict is None and takeover_on_conflict is None) else bool(takeover_on_conflict)
+    )
     session = FreebuffPtySession(
         cwd=cwd or "/tmp",
         env=env,
         backend=backend,
         on_spawn=on_spawn,
+        on_session_conflict=on_session_conflict,
+        takeover_on_conflict=effective_takeover,
+        _now=_now,
+        _sleep=_sleep,
     )
     
     try:
@@ -286,9 +425,9 @@ def run_freebuff_turn(
     except Exception as e:
         return FreebuffRunResult(
             text="",
-            raw="",
+            raw=getattr(e, "raw_output", ""),
             conversation_id=None,
-            exit_status=None,
+            exit_status=getattr(e, "exit_status", None),
             timed_out=False,
             error=str(e),
             waiting_room=False,
@@ -310,20 +449,67 @@ class FreebuffPtySession:
         env: Optional[Mapping[str, str]] = None,
         backend: Optional[object] = None,
         on_spawn: Optional[Callable[[int], None]] = None,
+        on_session_conflict: Optional[Callable[[str], Optional[bool]]] = None,
+        takeover_on_conflict: bool = False,
+        initial_timeout_s: float = _DEFAULT_INITIAL_TIMEOUT_S,
+        _now: Callable[[], float] = time.monotonic,
+        _sleep: Callable[[float], None] = time.sleep,
     ):
         self.cwd = cwd
         self.env = env
         self.backend = backend
         self.on_spawn = on_spawn
+        self.on_session_conflict = on_session_conflict
+        self.takeover_on_conflict = takeover_on_conflict
+        self.initial_timeout_s = initial_timeout_s
+        self._now = _now
+        self._sleep = _sleep
         self.handle = None
         self._reader: Optional[_PtyReader] = None
         self._closed = False
         self.conversation_id: Optional[str] = None
         self._model_selected = False
         self._current_model: Optional[str] = None
+
+    def _exit_status(self) -> Optional[int]:
+        if self.handle is None:
+            return None
+        return getattr(self.handle, "exitstatus", None)
+
+    def _should_takeover_conflict(
+        self,
+        cleaned: str,
+        *,
+        takeover_on_conflict: Optional[bool] = None,
+        on_session_conflict: Optional[Callable[[str], Optional[bool]]] = None,
+    ) -> bool:
+        """Ask via callback when possible; take over when prompting is unavailable (None)."""
+        callback = on_session_conflict if on_session_conflict is not None else self.on_session_conflict
+        if callback is not None:
+            decision = callback(cleaned)
+            if decision is None:
+                return True
+            return bool(decision)
+        if takeover_on_conflict is not None:
+            return takeover_on_conflict
+        return self.takeover_on_conflict
+
+    def _abort_with_error(self, exc: BaseException) -> None:
+        try:
+            self.close()
+        except (OSError, RuntimeError) as close_exc:
+            log.debug("Freebuff PTY cleanup after error failed: %s", close_exc)
+        raise exc
     
-    def spawn(self, *, model: Optional[str] = None) -> None:
+    def spawn(
+        self,
+        *,
+        model: Optional[str] = None,
+        takeover_on_conflict: Optional[bool] = None,
+        on_session_conflict: Optional[Callable[[str], Optional[bool]]] = None,
+    ) -> None:
         """Spawn Freebuff PTY. Optionally select model on first spawn."""
+        self._closed = False
         if self.backend is None:
             from dodaios.terminal.backend import make_pty_backend
             self.backend = make_pty_backend()
@@ -345,8 +531,82 @@ class FreebuffPtySession:
             with suppress(Exception):
                 self.on_spawn(int(getattr(self.handle, "pid", 0) or 0))
         
-        # Wait for initial TUI to render (stop early once input prompt appears)
-        self._drain_initial_output()
+        # Wait for initial TUI to render (stop early on prompt, conflict, OOM, or EOF)
+        initial_raw, eof = self._drain_until_ready()
+        cleaned = strip_terminal_noise(initial_raw)
+
+        if _detect_oom(cleaned):
+            self._abort_with_error(
+                FreebuffCrashError(
+                    "Freebuff crashed with out-of-memory error during startup.",
+                    raw_output=initial_raw,
+                    exit_status=self._exit_status(),
+                    reason="oom",
+                )
+            )
+
+        if _detect_session_conflict(cleaned):
+            if not self._should_takeover_conflict(
+                cleaned,
+                takeover_on_conflict=takeover_on_conflict,
+                on_session_conflict=on_session_conflict,
+            ):
+                self._abort_with_error(
+                    FreebuffSessionConflictError(
+                        "Another interactive Freebuff session is already active.",
+                        raw_output=initial_raw,
+                        prompt_text=cleaned,
+                    )
+                )
+            self.handle.write(_takeover_sequence(cleaned))
+            after_raw, eof_after = self._drain_until_ready()
+            combined_raw = initial_raw + after_raw
+            after_cleaned = strip_terminal_noise(after_raw)
+            if _detect_oom(after_cleaned):
+                self._abort_with_error(
+                    FreebuffCrashError(
+                        "Freebuff crashed with out-of-memory error during session takeover.",
+                        raw_output=combined_raw,
+                        exit_status=self._exit_status(),
+                        reason="oom",
+                    )
+                )
+            if not _FREEBUFF_INPUT_PROMPT_RE.search(after_cleaned):
+                if eof_after or not self.handle.isalive():
+                    self._abort_with_error(
+                        FreebuffCrashError(
+                            f"Freebuff exited unexpectedly during session takeover (exit_status={self._exit_status()}).",
+                            raw_output=combined_raw,
+                            exit_status=self._exit_status(),
+                            reason="eof",
+                        )
+                    )
+                self._abort_with_error(
+                    FreebuffSessionConflictError(
+                        "Failed to take over the active Freebuff session.",
+                        raw_output=combined_raw,
+                        prompt_text=cleaned,
+                    )
+                )
+            cleaned = after_cleaned
+            initial_raw = combined_raw
+            eof = eof_after
+
+        if not _FREEBUFF_INPUT_PROMPT_RE.search(cleaned):
+            reason = "eof" if (eof or not self.handle.isalive()) else "startup_timeout"
+            msg = (
+                f"Freebuff exited unexpectedly during startup (exit_status={self._exit_status()})."
+                if reason == "eof"
+                else "Freebuff failed to reach the input prompt during startup."
+            )
+            self._abort_with_error(
+                FreebuffCrashError(
+                    msg,
+                    raw_output=initial_raw,
+                    exit_status=self._exit_status(),
+                    reason=reason,
+                )
+            )
         
         # Select model if requested and not already selected
         if model and not self._model_selected:
@@ -354,28 +614,51 @@ class FreebuffPtySession:
             self._model_selected = True
             self._current_model = model
     
-    def _drain_initial_output(self) -> str:
-        """Read initial TUI render output, returning early once the input prompt is ready."""
+    def _drain_until_ready(self) -> tuple[str, bool]:
+        """Read initial TUI output until prompt, conflict, OOM, EOF, or timeout."""
         if self._reader is None:
-            return self._drain_output(5.0)
+            return self._drain_output(5.0), False
         chunks: list[str] = []
-        deadline = time.monotonic() + 7.0
+        eof_seen = False
+        deadline = self._now() + self.initial_timeout_s
         while True:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - self._now()
             if remaining <= 0:
                 break
             data, eof = self._reader.read_chunk(min(0.1, remaining))
             if data:
                 chunks.append(data)
-                if _FREEBUFF_INPUT_PROMPT_RE.search("".join(chunks)):
-                    time.sleep(0.2)
+                joined = "".join(chunks)
+                cleaned = strip_terminal_noise(joined)
+                if _FREEBUFF_INPUT_PROMPT_RE.search(cleaned):
+                    self._sleep(0.2)
                     extra = self._reader.drain_nowait()
                     if extra:
                         chunks.append(extra)
                     break
-            if eof:
+                if _detect_oom(cleaned):
+                    extra = self._reader.drain_nowait()
+                    if extra:
+                        chunks.append(extra)
+                    break
+                if _detect_session_conflict(cleaned):
+                    self._sleep(0.15)
+                    extra = self._reader.drain_nowait()
+                    if extra:
+                        chunks.append(extra)
+                    break
+            if eof or (self.handle is not None and not self.handle.isalive()):
+                eof_seen = True
+                extra = self._reader.drain_nowait()
+                if extra:
+                    chunks.append(extra)
                 break
-        return "".join(chunks)
+        return "".join(chunks), eof_seen
+
+    def _drain_initial_output(self) -> str:
+        """Read initial TUI render output, returning early once the input prompt is ready."""
+        raw, _ = self._drain_until_ready()
+        return raw
     
     def select_model(self, model_id: str) -> None:
         """Send /model command and navigate to select model_id.
@@ -438,32 +721,117 @@ class FreebuffPtySession:
         finally:
             reader.stop()
     
+    def _resolve_turn_conflict(
+        self,
+        raw: str,
+        *,
+        timeout_s: float,
+        takeover_on_conflict: Optional[bool],
+        on_session_conflict: Optional[Callable[[str], Optional[bool]]],
+    ) -> tuple[str, bool, bool, bool, bool]:
+        cleaned = strip_terminal_noise(raw)
+        if not self._should_takeover_conflict(
+            cleaned,
+            takeover_on_conflict=takeover_on_conflict,
+            on_session_conflict=on_session_conflict,
+        ):
+            self._abort_with_error(
+                FreebuffSessionConflictError(
+                    "Another interactive Freebuff session blocked the turn.",
+                    raw_output=raw,
+                    prompt_text=cleaned,
+                )
+            )
+        self.handle.write(_takeover_sequence(cleaned))
+        after_raw, timed_out, waiting_room, completed, eof_detected = (
+            _wait_for_turn_completion_detail(
+                self.handle,
+                timeout_s=timeout_s,
+                session_start_timeout_s=_DEFAULT_SESSION_START_TIMEOUT_S,
+                _now=self._now,
+                _sleep=self._sleep,
+                reader=self._reader,
+            )
+        )
+        combined = raw + after_raw
+        if not self._closed and _detect_oom(combined):
+            self._abort_with_error(
+                FreebuffCrashError(
+                    "Freebuff crashed with out-of-memory error after session takeover.",
+                    raw_output=combined,
+                    exit_status=self._exit_status(),
+                    reason="oom",
+                )
+            )
+        if not self._closed and _detect_session_conflict(after_raw):
+            self._abort_with_error(
+                FreebuffSessionConflictError(
+                    "Failed to take over the active Freebuff session during turn.",
+                    raw_output=combined,
+                    prompt_text=cleaned,
+                )
+            )
+        return combined, timed_out, waiting_room, completed, eof_detected
+
     def send_prompt(
         self,
         prompt: str,
         *,
         timeout_s: float = _DEFAULT_TURN_TIMEOUT_S,
+        takeover_on_conflict: Optional[bool] = None,
+        on_session_conflict: Optional[Callable[[str], Optional[bool]]] = None,
     ) -> FreebuffRunResult:
         """Send a prompt and wait for turn completion."""
         if not self.handle:
             raise RuntimeError("Session not spawned")
-        
+
         # Send prompt (use \r to submit in OpenTUI; collapse embedded newlines so multi-line prompts don't prematurely submit)
         self.handle.write(prompt.replace("\r\n", " ").replace("\n", " ") + "\r")
-        
+
         # Wait for completion
-        raw, timed_out, waiting_room = _wait_for_turn_completion(
+        raw, timed_out, waiting_room, completed, eof_detected = _wait_for_turn_completion_detail(
             self.handle,
             timeout_s=timeout_s,
             session_start_timeout_s=_DEFAULT_SESSION_START_TIMEOUT_S,
+            _now=self._now,
+            _sleep=self._sleep,
             reader=self._reader,
         )
-        
+
+        if not self._closed and _detect_oom(raw):
+            self._abort_with_error(
+                FreebuffCrashError(
+                    "Freebuff crashed with out-of-memory error during turn.",
+                    raw_output=raw,
+                    exit_status=self._exit_status(),
+                    reason="oom",
+                )
+            )
+
+        if not self._closed and _detect_session_conflict(raw):
+            raw, timed_out, waiting_room, completed, eof_detected = self._resolve_turn_conflict(
+                raw,
+                timeout_s=timeout_s,
+                takeover_on_conflict=takeover_on_conflict,
+                on_session_conflict=on_session_conflict,
+            )
+
+        if not self._closed and not waiting_room and not timed_out and not completed:
+            if eof_detected or not self.handle.isalive():
+                self._abort_with_error(
+                    FreebuffCrashError(
+                        f"Freebuff exited unexpectedly before completing the turn (exit_status={self._exit_status()}).",
+                        raw_output=raw,
+                        exit_status=self._exit_status(),
+                        reason="eof",
+                    )
+                )
+
         # Extract conversation ID if present
         conv_id = _detect_conversation_id(raw)
         if conv_id:
             self.conversation_id = conv_id
-        
+
         error = None
         if self._closed:
             error = "Turn interrupted"
@@ -508,7 +876,9 @@ class FreebuffPtySession:
 
 
 __all__ = [
+    "FreebuffCrashError",
     "FreebuffRunResult",
+    "FreebuffSessionConflictError",
     "FreebuffWaitingRoomError",
     "FreebuffTurnTimeoutError",
     "FreebuffPtySession",

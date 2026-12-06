@@ -206,3 +206,181 @@ def test_changing_a_key_forgets_the_seat_verdict() -> None:
     assert sh.get_seat_health().verdict("openai", "") is not None
     ledger.forget_providers(["openai"])
     assert sh.get_seat_health().verdict("openai", "") is None
+
+
+def test_quota_snapshot_surfaces_all_five_providers_and_unlimited_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from dodaios.agent_chat import model_fallback as mf
+
+    state_file = tmp_path / "quota_state.json"
+    mf.set_state_path(state_file)
+    try:
+        health, clock = make()
+        monkeypatch.setattr(mf, "time", SimpleNamespace(time=lambda: clock.now))
+        reset_fb = clock.now + 3600.0
+        reset_codex = clock.now + 7200.0
+        reset_agy = clock.now + 1800.0
+        reset_grok = clock.now + 5400.0
+
+        # Freebuff limited models out -> degraded with unlimited fallback
+        mf.note_limited(
+            "freebuff-cli",
+            "",
+            "beam-1.0",
+            mf.LimitHit("usage", resets_at=reset_fb, message="Not enough hours for Beam 1.0", per_model=True),
+        )
+        mf.note_limited(
+            "freebuff-cli",
+            "",
+            "deepseek-v4.1-flash-efficient",
+            mf.LimitHit("usage", resets_at=reset_fb, message="Not enough hours", per_model=True),
+        )
+        # Seat-level quota cooldowns on Codex, Antigravity, Grok Build; FreeLLMApi stays ready
+        health.record_failure("codex", "", "usage limit reached, try again in 2h")
+        health.record_failure("antigravity", "", "usage limit reached, try again in 30m")
+        health.record_failure("grok-build", "", "usage limit reached, try again in 90m")
+
+        snap = sh.get_quota_snapshot(now=clock.now, health=health)
+        providers = snap["providers"]
+        assert set(["freebuff", "openai-codex", "antigravity", "grok-build", "freellmapi"]) <= set(
+            providers
+        )
+
+        fb = providers["freebuff"]
+        assert fb["status"] == "degraded"
+        assert fb["exhausted"] is False
+        assert fb["unlimited_fallback"] == "deepseek-v4.1-flash"
+        assert fb["has_unlimited_fallback"] is True
+        assert fb["resets_at"] == pytest.approx(reset_fb)
+
+        assert providers["openai-codex"]["exhausted"] is True
+        assert providers["openai-codex"]["resets_at"] == pytest.approx(reset_codex, abs=2)
+        assert providers["antigravity"]["exhausted"] is True
+        assert providers["antigravity"]["resets_at"] == pytest.approx(reset_agy, abs=2)
+        assert providers["grok-build"]["exhausted"] is True
+        assert providers["grok-build"]["resets_at"] == pytest.approx(reset_grok, abs=2)
+        assert providers["freellmapi"]["status"] == "ready"
+        assert providers["freellmapi"]["exhausted"] is False
+
+        ordered = sh.prefer_available_providers(
+            ["openai-codex", "freebuff", "antigravity", "freellmapi", "grok-build"],
+            now=clock.now,
+            snapshot=snap,
+        )
+        # Ready first (freellmapi), then unlimited-fallback (freebuff), then cooling by earliest reset
+        assert ordered == ["freellmapi", "freebuff", "antigravity", "grok-build", "openai-codex"]
+    finally:
+        mf.set_state_path(None)
+
+
+def test_team_thread_seats_and_default_team_use_quota_snapshot(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from dodaios.agent_chat import model_fallback as mf
+    from dodaios.brain.team_thread_tool import TeamThreadTool
+    from dodaios.ui.web.team_thread_routes import _seat_rows, default_team
+
+    state_file = tmp_path / "quota_state.json"
+    mf.set_state_path(state_file)
+    try:
+        now = mf.time.time()
+        reset_fb = now + 3600.0
+        mf.note_limited(
+            "freebuff-cli",
+            "",
+            "deepseek-v4.1-flash-efficient",
+            mf.LimitHit("usage", resets_at=reset_fb, per_model=True),
+        )
+        mf.note_limited(
+            "freebuff-cli",
+            "",
+            "beam-1.0",
+            mf.LimitHit("usage", resets_at=reset_fb, per_model=True),
+        )
+        health = sh.get_seat_health()
+        health.record_failure("openai-codex", "", "usage limit reached, try again in 2h")
+
+        catalog_rows = [
+            {
+                "id": "openai-codex",
+                "label": "OpenAI Codex",
+                "family": "openai",
+                "runner": "codex-cli",
+                "agent": "codex",
+                "default_model": "gpt-5.6-sol",
+                "curated_models": [],
+                "effort_levels": [],
+                "keyless": False,
+                "cli_installed": True,
+            },
+            {
+                "id": "freebuff",
+                "label": "Freebuff",
+                "family": "freebuff",
+                "runner": "freebuff-cli",
+                "agent": "freebuff",
+                "default_model": "deepseek-v4.1-flash-efficient",
+                "curated_models": [
+                    {"id": "deepseek-v4.1-flash-efficient", "label": "DeepSeek V4.1 Flash Efficient", "note": "STANDARD · 1x"},
+                    {"id": "beam-1.0", "label": "Beam 1.0", "note": "STANDARD · 3x"},
+                    {"id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash", "note": "UNLIMITED"},
+                ],
+                "effort_levels": [],
+                "keyless": False,
+                "cli_installed": True,
+            },
+            {
+                "id": "antigravity",
+                "label": "Antigravity",
+                "family": "antigravity",
+                "runner": "agy-cli",
+                "agent": "antigravity",
+                "default_model": "",
+                "curated_models": [],
+                "effort_levels": [],
+                "keyless": False,
+                "cli_installed": True,
+            },
+            {
+                "id": "grok-build",
+                "label": "Grok Build",
+                "family": "xai",
+                "runner": "grok-cli",
+                "agent": "grok-build",
+                "default_model": "",
+                "curated_models": [],
+                "effort_levels": [],
+                "keyless": False,
+                "cli_installed": True,
+            },
+        ]
+        with patch("dodaios.ui.web.agent_chat_routes._catalog_rows", return_value=catalog_rows):
+            seats = _seat_rows({})
+
+        by_provider = {s["provider"]: s for s in seats}
+        # Freebuff automatically picks unlimited fallback model when limited models are exhausted
+        assert by_provider["freebuff"]["model"] == "deepseek-v4.1-flash"
+        assert by_provider["freebuff"]["quota_status"] == "degraded"
+        assert by_provider["freebuff"]["exhausted"] is False
+        assert by_provider["freebuff"]["unlimited_fallback"] == "deepseek-v4.1-flash"
+        assert by_provider["openai-codex"]["exhausted"] is True
+        assert by_provider["openai-codex"]["resets_at"] is not None
+
+        # default_team skips exhausted openai-codex and picks non-exhausted seats
+        picked = [s["provider"] for s in default_team(seats)]
+        assert "openai-codex" not in picked
+        assert "freebuff" in picked
+
+        # TeamThreadTool._seats preserves quota fields for team_thread(action="seats")
+        shaped = TeamThreadTool._seats({"seats": seats, "default": [], "min_members": 2, "max_members": 4})
+        shaped_by_p = {s["provider"]: s for s in shaped["seats"]}
+        assert shaped_by_p["openai-codex"]["exhausted"] is True
+        assert shaped_by_p["openai-codex"]["resets_at"] is not None
+        assert shaped_by_p["freebuff"]["unlimited_fallback"] == "deepseek-v4.1-flash"
+    finally:
+        sh.set_seat_health(None)
+        mf.set_state_path(None)

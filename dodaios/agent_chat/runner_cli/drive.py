@@ -32,10 +32,13 @@ from dodaios.agent_chat.permissions import (
 )
 from dodaios.agent_chat.questions import (
     CANCELLED,
+    DECLINED,
     DEFAULTED,
     DELEGATOR,
     DELEGATOR_NOTE,
+    SKIPPED,
     UNATTENDED,
+    TooManyQuestions,
     as_line,
     parse_questions,
     recommended_answer,
@@ -315,6 +318,140 @@ async def _maybe_run_async_cloud_turn(
     return True, cloud_env, _Outcome(status, err, {}, sid, None)
 
 
+async def _ask_freebuff_takeover(handle: TurnHandle) -> bool:
+    """Ask the user whether to take over an active Freebuff session; take over when prompting isn't feasible."""
+    ask = getattr(handle.control_service, "ask_questions", None)
+    if not callable(ask):
+        return True
+    specs = parse_questions(
+        {
+            "questions": [
+                {
+                    "question": (
+                        "Another interactive Freebuff session is active. "
+                        "Take over that session for this turn?"
+                    ),
+                    "options": [
+                        {
+                            "label": "Take over session",
+                            "description": (
+                                "End the other interactive Freebuff session and continue here."
+                            ),
+                        },
+                        {
+                            "label": "Keep existing session",
+                            "description": (
+                                "Cancel this turn and keep the existing interactive session active."
+                            ),
+                        },
+                    ],
+                    "recommended": None,
+                }
+            ]
+        }
+    )
+    try:
+        answers = await ask(
+            handle.session.session_id,
+            specs,
+            timeout_s=None,
+            rationed=False,
+        )
+    except (RuntimeError, TooManyQuestions) as exc:
+        log.info("agent chat %s: Freebuff takeover prompt unavailable (%s)", handle.turn_id, exc)
+        return True
+    if not answers:
+        return False
+    ans = answers[0]
+    if ans.source == UNATTENDED:
+        return True
+    if ans.source in (CANCELLED, DECLINED, SKIPPED):
+        return False
+    return "take over" in as_line(ans.answer).lower()
+
+
+async def _run_freebuff_cli_once(
+    handle: TurnHandle,
+    user_text: str,
+    cwd: Path,
+    resume: str | None,
+) -> _Outcome:
+    """Drive Freebuff's interactive TUI over PTY with conflict ask/takeover and crash handling."""
+    from dodaios.freebuff.pty_runner import (
+        FreebuffCrashError,
+        FreebuffPtySession,
+        FreebuffSessionConflictError,
+        FreebuffWaitingRoomError,
+    )
+
+    from dodaios.agent_chat.runner_cli.base import _account_env, _registry_env
+
+    session = handle.session
+    env = _registry_env("freebuff", _account_env("freebuff"))
+    vendor_session: str | None = resume
+
+    for attempt in range(2):
+        takeover = attempt > 0
+        pty_session = FreebuffPtySession(cwd=str(cwd), env=env)
+        if resume:
+            pty_session.conversation_id = resume
+        try:
+            if takeover:
+                pty_session.spawn(model=session.model, takeover_on_conflict=True)
+                result = pty_session.send_prompt(
+                    user_text,
+                    timeout_s=120.0,
+                    takeover_on_conflict=True,
+                )
+            else:
+                pty_session.spawn(model=session.model)
+                result = pty_session.send_prompt(user_text, timeout_s=120.0)
+            if result.conversation_id:
+                vendor_session = result.conversation_id
+            if result.waiting_room:
+                return _Outcome(
+                    "error",
+                    f"Freebuff session limit exhausted for model '{session.model}'",
+                    {},
+                    None,
+                    vendor_session,
+                    limit=LimitSignal(
+                        rejected=True,
+                        usage_limit=True,
+                        limit_type=f"Freebuff session limit exhausted for model '{session.model}'",
+                    ),
+                )
+            if result.timed_out:
+                return _Outcome("timeout", "Freebuff turn timed out", {}, None, vendor_session)
+            if result.error:
+                return _Outcome("error", result.error, {}, None, vendor_session)
+            return _Outcome("done", None, {}, None, vendor_session, text=result.text or "")
+        except FreebuffSessionConflictError as exc:
+            if not takeover and await _ask_freebuff_takeover(handle):
+                continue
+            return _Outcome("error", str(exc), {}, None, vendor_session)
+        except FreebuffWaitingRoomError as exc:
+            return _Outcome(
+                "error",
+                str(exc),
+                {},
+                None,
+                vendor_session,
+                limit=LimitSignal(
+                    rejected=True,
+                    usage_limit=True,
+                    limit_type=f"Freebuff session limit exhausted for model '{session.model}'",
+                ),
+            )
+        except FreebuffCrashError as exc:
+            return _Outcome("error", str(exc), {}, None, vendor_session)
+        finally:
+            final_conv_id = pty_session.close()
+            if final_conv_id and not vendor_session:
+                vendor_session = final_conv_id
+    return _Outcome("error", "Freebuff session conflict unresolved", {}, None, vendor_session)
+
+
 async def _run_cli_once(
     handle: TurnHandle,
     user_text: str,
@@ -330,39 +467,7 @@ async def _run_cli_once(
         return _Outcome("cancelled", None, {}, None, None)
     cwd = _resolved_cwd(session.cwd or Path.home())
     if runner == "freebuff-cli":
-        # Freebuff uses the PTY runner directly - no subprocess spawn.
-        from dodaios.freebuff.pty_runner import FreebuffPtySession
-
-        from dodaios.agent_chat.runner_cli.base import _account_env, _registry_env
-
-        env = _registry_env("freebuff", _account_env("freebuff"))
-        pty_session = FreebuffPtySession(cwd=str(cwd), env=env)
-        if resume:
-            pty_session.conversation_id = resume
-        try:
-            pty_session.spawn(model=session.model)
-            result = pty_session.send_prompt(user_text, timeout_s=120.0)
-            vendor_session = result.conversation_id or resume
-            if result.waiting_room:
-                from dodaios.agent_chat.model_fallback import LimitSignal
-
-                return _Outcome(
-                    "error",
-                    f"Freebuff session limit exhausted for model '{session.model}'",
-                    {},
-                    None,
-                    vendor_session,
-                    limit=LimitSignal(f"Freebuff session limit exhausted for model '{session.model}'"),
-                )
-            if result.timed_out:
-                return _Outcome("timeout", "Freebuff turn timed out", {}, None, vendor_session)
-            if result.error:
-                return _Outcome("error", result.error, {}, None, vendor_session)
-            return _Outcome("done", None, {}, None, vendor_session, text=result.text or "")
-        finally:
-            final_conv_id = pty_session.close()
-            if final_conv_id and not vendor_session:
-                vendor_session = final_conv_id
+        return await _run_freebuff_cli_once(handle, user_text, cwd, resume)
     effort = normalize_effort(session.provider, session.effort)
     # The picked model's own levels when the catalog knows them (``None`` =
     # the provider ladder applies); see ``effort_for_model``.

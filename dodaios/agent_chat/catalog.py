@@ -102,6 +102,15 @@ class CuratedModel:
     #: The model's family on a CLI that offers several vendors' models; the
     #: picker ranks each family on its own.
     vendor: str = ""
+    #: Structured quota/capability metadata for model selection and fallback:
+    #: ``"limited"``, ``"unlimited"``, ``"paid"``, or ``""`` when unspecified.
+    tier: str = ""
+    #: Quota burn multiplier for limited models (e.g. ``1`` for 1x, ``3`` for 3x).
+    multiplier: int | float | None = None
+    #: Human-readable quota reset window (e.g. ``"5 hrs/day"``).
+    reset_window: str = ""
+    #: Task archetypes this model fits best (used for task-aware selection).
+    best_for: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"id": self.id, "label": self.label}
@@ -111,6 +120,14 @@ class CuratedModel:
             d["note"] = self.note
         if self.vendor:
             d["vendor"] = self.vendor
+        if self.tier:
+            d["tier"] = self.tier
+        if self.multiplier is not None:
+            d["multiplier"] = self.multiplier
+        if self.reset_window:
+            d["reset_window"] = self.reset_window
+        if self.best_for:
+            d["best_for"] = list(self.best_for)
         if self.fast:
             from dodaios.agent_chat.speed import claude_speeds
 
@@ -404,9 +421,32 @@ PROVIDER_ROWS: Final[tuple[ProviderRow, ...]] = (
         runner="freebuff-cli",
         models_source="curated",
         curated_models=(
-            CuratedModel("deepseek-v4.1-flash-efficient", "DeepSeek V4.1 Flash Efficient • low", note="STANDARD · 1x usage (5 hrs/day), Promotional, Recommended"),
-            CuratedModel("beam-1.0", "Beam 1.0 • high", note="STANDARD · 3x usage (5 hrs/day), Reflection, coding, New"),
-            CuratedModel("deepseek-v4.1-flash", "DeepSeek V4.1 Flash • high", note="UNLIMITED · Free, no session limits"),
+            CuratedModel(
+                "deepseek-v4.1-flash-efficient",
+                "DeepSeek V4.1 Flash Efficient • low",
+                note="STANDARD · 1x usage (5 hrs/day), Promotional, Recommended",
+                tier="limited",
+                multiplier=1,
+                reset_window="5 hrs/day",
+                best_for=("general_coding", "balanced", "review"),
+            ),
+            CuratedModel(
+                "beam-1.0",
+                "Beam 1.0 • high",
+                note="STANDARD · 3x usage (5 hrs/day), Reflection, coding, New",
+                tier="limited",
+                multiplier=3,
+                reset_window="5 hrs/day",
+                best_for=("planning", "reflection", "complex_coding"),
+            ),
+            CuratedModel(
+                "deepseek-v4.1-flash",
+                "DeepSeek V4.1 Flash • high",
+                note="UNLIMITED · Free, no session limits",
+                tier="unlimited",
+                multiplier=0,
+                best_for=("heavy_lifting", "fallback"),
+            ),
         ),
         default_model="deepseek-v4.1-flash-efficient",
         native_resume=True,

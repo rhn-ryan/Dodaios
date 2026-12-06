@@ -55,6 +55,16 @@ class TestFreebuffTeamThreadSeat:
         # Check for unlimited models
         unlimited = [m for m in models if "UNLIMITED" in m.note]
         assert len(unlimited) >= 1
+
+        by_id = {m.id: m for m in models}
+        assert by_id["beam-1.0"].tier == "limited"
+        assert by_id["beam-1.0"].multiplier == 3
+        assert by_id["deepseek-v4.1-flash-efficient"].tier == "limited"
+        assert by_id["deepseek-v4.1-flash-efficient"].multiplier == 1
+        assert by_id["deepseek-v4.1-flash"].tier == "unlimited"
+        assert by_id["deepseek-v4.1-flash"].multiplier == 0
+        assert by_id["beam-1.0"].to_dict()["tier"] == "limited"
+        assert by_id["beam-1.0"].to_dict()["multiplier"] == 3
     
     def test_freebuff_cli_installed_check(self):
         """cli_installed should work for freebuff-cli."""

@@ -221,7 +221,19 @@ class TeamThreadTool:
             "seats": [
                 {
                     key: row.get(key)
-                    for key in ("provider", "label", "model", "ready", "family")
+                    for key in (
+                        "provider",
+                        "label",
+                        "model",
+                        "ready",
+                        "family",
+                        "quota_status",
+                        "exhausted",
+                        "resets_at",
+                        "resets_iso",
+                        "unlimited_fallback",
+                        "health_line",
+                    )
                     if key in row
                 }
                 for row in data.get("seats") or []

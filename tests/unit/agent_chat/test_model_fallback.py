@@ -597,3 +597,101 @@ def test_the_notice_names_the_reset_time_with_two_digit_hours() -> None:
     )
     moment = datetime.fromtimestamp(RESET)
     assert f"until {moment:%b} {moment.day}, {moment:%H:%M} – " in notice["text"]
+
+
+# ------------------------------------------- freebuff & persistent quota state
+
+
+def test_freebuff_chain_and_labels() -> None:
+    assert mf.DEFAULT_CHAINS["freebuff-cli"] == (
+        "beam-1.0",
+        "deepseek-v4.1-flash-efficient",
+        "deepseek-v4.1-flash",
+    )
+    assert mf.model_label("beam-1.0") == "Beam 1.0"
+    assert mf.model_label("deepseek-v4.1-flash-efficient") == "DeepSeek V4.1 Flash Efficient"
+    assert mf.model_label("deepseek-v4.1-flash") == "DeepSeek V4.1 Flash"
+
+
+def test_freebuff_waiting_room_falls_back_to_balanced_then_unlimited() -> None:
+    waiting_msg = (
+        "Not enough hours for Beam 1.0: an hour on it takes 3 hours. "
+        "Choose another model or visit https://freebuff.com/plans"
+    )
+    hit = mf.detect(waiting_msg, mf.LimitSignal(rejected=True, usage_limit=True), model="beam-1.0")
+    assert hit is not None
+    assert hit.kind == "usage" and mf.switch_helps(hit)
+    assert mf.candidates("freebuff-cli", "beam-1.0", hit=hit) == [
+        "deepseek-v4.1-flash-efficient",
+        "deepseek-v4.1-flash",
+    ]
+    mf.note_limited("freebuff-cli", "", "deepseek-v4.1-flash-efficient", hit)
+    assert mf.candidates("freebuff-cli", "beam-1.0", hit=hit) == ["deepseek-v4.1-flash"]
+
+
+def test_freebuff_task_aware_selection_and_unlimited_fallback() -> None:
+    assert (
+        mf.select_model("freebuff-cli", task="Architect and refactor the multi-file state machine")
+        == "beam-1.0"
+    )
+    assert mf.select_model("freebuff-cli", task="Add a unit test for helper") == (
+        "deepseek-v4.1-flash-efficient"
+    )
+    assert mf.select_model("freebuff-cli", complexity="high") == "beam-1.0"
+    assert mf.select_model("freebuff-cli", complexity="balanced") == "deepseek-v4.1-flash-efficient"
+
+    # Exhaust high-end limited -> high-complexity falls back to 1x limited
+    mf.note_limited(
+        "freebuff-cli", "", "beam-1.0", mf.LimitHit("usage", resets_at=RESET, per_model=True)
+    )
+    assert mf.select_model("freebuff-cli", complexity="high") == "deepseek-v4.1-flash-efficient"
+
+    # Exhaust balanced limited too -> both fall back to unlimited
+    mf.note_limited(
+        "freebuff-cli",
+        "",
+        "deepseek-v4.1-flash-efficient",
+        mf.LimitHit("usage", resets_at=RESET, per_model=True),
+    )
+    assert mf.select_model("freebuff-cli", complexity="high") == "deepseek-v4.1-flash"
+    assert mf.select_model("freebuff-cli", complexity="balanced") == "deepseek-v4.1-flash"
+
+
+def test_quota_state_persists_across_reloads_and_surfaces_snapshot(tmp_path: Any) -> None:
+    state_file = tmp_path / "state" / "quota_state.json"
+    mf.set_state_path(state_file)
+    try:
+        hit = mf.LimitHit("usage", resets_at=RESET, message="Not enough hours", per_model=True)
+        mf.note_limited("freebuff-cli", "", "beam-1.0", hit)
+        assert state_file.is_file()
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+        assert raw["version"] == 1
+        assert raw["limited"][0]["runner"] == "freebuff-cli"
+        assert raw["limited"][0]["model"] == "beam-1.0"
+        assert raw["limited"][0]["resets_at"] == RESET
+
+        # Simulated server restart: drop in-memory cache and reload from disk
+        mf.reload()
+        assert mf.limited_until("freebuff-cli", "", "beam-1.0") == RESET
+        assert mf.is_available("freebuff-cli", "", "beam-1.0") is False
+        assert mf.is_available("freebuff-cli", "", "deepseek-v4.1-flash") is True
+        assert mf.has_unlimited_fallback("freebuff-cli") is True
+
+        snap = mf.get_quota_snapshot(now=NOW)
+        assert len(snap["cooldowns"]) == 1
+        cd = snap["cooldowns"][0]
+        assert cd["runner"] == "freebuff-cli"
+        assert cd["model"] == "beam-1.0"
+        assert cd["resets_at"] == RESET
+        assert cd["remaining_s"] == pytest.approx(3 * 3600)
+        fb = snap["runners"]["freebuff-cli"]
+        assert fb["limited_models"] == ["beam-1.0"]
+        assert fb["unlimited_fallback"] == "deepseek-v4.1-flash"
+        assert fb["has_unlimited_fallback"] is True
+        assert fb["next_reset_at"] == RESET
+
+        # Expired entries prune cleanly on snapshot
+        expired_snap = mf.get_quota_snapshot(now=RESET + 10)
+        assert expired_snap["cooldowns"] == []
+    finally:
+        mf.set_state_path(None)
