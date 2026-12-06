@@ -230,8 +230,14 @@ def test_quota_snapshot_surfaces_all_five_providers_and_unlimited_fallback(
         mf.note_limited(
             "freebuff-cli",
             "",
-            "beam-1.0",
-            mf.LimitHit("usage", resets_at=reset_fb, message="Not enough hours for Beam 1.0", per_model=True),
+            "deepseek-v4.1-flash",
+            mf.LimitHit("usage", resets_at=reset_fb, message="Not enough hours for DeepSeek V4.1 Flash", per_model=True),
+        )
+        mf.note_limited(
+            "freebuff-cli",
+            "",
+            "deepseek-v4.1-flash-fast",
+            mf.LimitHit("usage", resets_at=reset_fb, message="Not enough hours for DeepSeek V4.1 Flash Fast", per_model=True),
         )
         mf.note_limited(
             "freebuff-cli",
@@ -253,7 +259,7 @@ def test_quota_snapshot_surfaces_all_five_providers_and_unlimited_fallback(
         fb = providers["freebuff"]
         assert fb["status"] == "degraded"
         assert fb["exhausted"] is False
-        assert fb["unlimited_fallback"] == "deepseek-v4.1-flash"
+        assert fb["unlimited_fallback"] == "beam-1.0"
         assert fb["has_unlimited_fallback"] is True
         assert fb["resets_at"] == pytest.approx(reset_fb)
 
@@ -298,7 +304,13 @@ def test_team_thread_seats_and_default_team_use_quota_snapshot(tmp_path: Path) -
         mf.note_limited(
             "freebuff-cli",
             "",
-            "beam-1.0",
+            "deepseek-v4.1-flash",
+            mf.LimitHit("usage", resets_at=reset_fb, per_model=True),
+        )
+        mf.note_limited(
+            "freebuff-cli",
+            "",
+            "deepseek-v4.1-flash-fast",
             mf.LimitHit("usage", resets_at=reset_fb, per_model=True),
         )
         health = sh.get_seat_health()
@@ -325,9 +337,15 @@ def test_team_thread_seats_and_default_team_use_quota_snapshot(tmp_path: Path) -
                 "agent": "freebuff",
                 "default_model": "deepseek-v4.1-flash-efficient",
                 "curated_models": [
-                    {"id": "deepseek-v4.1-flash-efficient", "label": "DeepSeek V4.1 Flash Efficient", "note": "STANDARD · 1x"},
-                    {"id": "beam-1.0", "label": "Beam 1.0", "note": "STANDARD · 3x"},
-                    {"id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash", "note": "UNLIMITED"},
+                    {"id": "deepseek-v4.1-flash-efficient", "label": "DeepSeek V4.1 Flash Efficient", "note": "STANDARD · 1x", "tier": "limited", "multiplier": 1},
+                    {"id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash", "note": "PREMIUM · 2x", "tier": "limited", "multiplier": 2},
+                    {"id": "deepseek-v4.1-flash-fast", "label": "DeepSeek V4.1 Flash Fast", "note": "POWERFUL · 3x", "tier": "limited", "multiplier": 3},
+                    {"id": "beam-1.0", "label": "Beam 1.0", "note": "UNLIMITED", "tier": "unlimited", "multiplier": 0},
+                    {"id": "solar-pro-4", "label": "Solar Pro 4", "note": "UNLIMITED", "tier": "unlimited", "multiplier": 0},
+                    {"id": "solar-mini-4.5", "label": "Solar Mini 4.5", "note": "UNLIMITED", "tier": "unlimited", "multiplier": 0},
+                    {"id": "nemotron-3.5-lightning", "label": "Nemotron 3.5 Lightning", "note": "UNLIMITED", "tier": "unlimited", "multiplier": 0},
+                    {"id": "glyph-cluster", "label": "Glyph Cluster", "note": "UNLIMITED", "tier": "unlimited", "multiplier": 0},
+                    {"id": "flint-1.1", "label": "Flint 1.1", "note": "UNLIMITED", "tier": "unlimited", "multiplier": 0},
                 ],
                 "effort_levels": [],
                 "keyless": False,
@@ -363,10 +381,10 @@ def test_team_thread_seats_and_default_team_use_quota_snapshot(tmp_path: Path) -
 
         by_provider = {s["provider"]: s for s in seats}
         # Freebuff automatically picks unlimited fallback model when limited models are exhausted
-        assert by_provider["freebuff"]["model"] == "deepseek-v4.1-flash"
+        assert by_provider["freebuff"]["model"] == "beam-1.0"
         assert by_provider["freebuff"]["quota_status"] == "degraded"
         assert by_provider["freebuff"]["exhausted"] is False
-        assert by_provider["freebuff"]["unlimited_fallback"] == "deepseek-v4.1-flash"
+        assert by_provider["freebuff"]["unlimited_fallback"] == "beam-1.0"
         assert by_provider["openai-codex"]["exhausted"] is True
         assert by_provider["openai-codex"]["resets_at"] is not None
 
@@ -380,7 +398,53 @@ def test_team_thread_seats_and_default_team_use_quota_snapshot(tmp_path: Path) -
         shaped_by_p = {s["provider"]: s for s in shaped["seats"]}
         assert shaped_by_p["openai-codex"]["exhausted"] is True
         assert shaped_by_p["openai-codex"]["resets_at"] is not None
-        assert shaped_by_p["freebuff"]["unlimited_fallback"] == "deepseek-v4.1-flash"
+        assert shaped_by_p["freebuff"]["unlimited_fallback"] == "beam-1.0"
+    finally:
+        sh.set_seat_health(None)
+        mf.set_state_path(None)
+
+
+def test_quota_snapshot_advances_through_solar_nemotron_glyph_fallbacks(tmp_path: Path) -> None:
+    from dodaios.agent_chat import model_fallback as mf
+
+    state_file = tmp_path / "quota_state.json"
+    mf.set_state_path(state_file)
+    try:
+        reset_fb = mf.time.time() + 3600.0
+        for limited_id in (
+            "deepseek-v4.1-flash-efficient",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-fast",
+        ):
+            mf.note_limited(
+                "freebuff-cli",
+                "",
+                limited_id,
+                mf.LimitHit("usage", resets_at=reset_fb, per_model=True),
+            )
+
+        expected_sequence = (
+            "beam-1.0",
+            "solar-pro-4",
+            "solar-mini-4.5",
+            "nemotron-3.5-lightning",
+            "glyph-cluster",
+            "flint-1.1",
+        )
+        for index, expected in enumerate(expected_sequence):
+            snap = sh.get_quota_snapshot()
+            fb = snap["providers"]["freebuff"]
+            assert fb["status"] == "degraded"
+            assert fb["exhausted"] is False
+            assert fb["has_unlimited_fallback"] is True
+            assert fb["unlimited_fallback"] == expected
+            if index + 1 < len(expected_sequence):
+                mf.note_limited(
+                    "freebuff-cli",
+                    "",
+                    expected,
+                    mf.LimitHit("usage", resets_at=reset_fb, per_model=True),
+                )
     finally:
         sh.set_seat_health(None)
         mf.set_state_path(None)

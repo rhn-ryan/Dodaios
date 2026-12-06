@@ -51,7 +51,17 @@ EXHAUSTED_KIND: Final[str] = "model_fallback_exhausted"
 DEFAULT_CHAINS: Final[dict[str, tuple[str, ...]]] = {
     "claude-cli": ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"),
     "codex-cli": ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"),
-    "freebuff-cli": ("beam-1.0", "deepseek-v4.1-flash-efficient", "deepseek-v4.1-flash"),
+    "freebuff-cli": (
+        "deepseek-v4.1-flash-efficient",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+        "beam-1.0",
+        "solar-pro-4",
+        "solar-mini-4.5",
+        "nemotron-3.5-lightning",
+        "glyph-cluster",
+        "flint-1.1",
+    ),
 }
 
 #: What a resumed thread is told after the switch. The CLI has the whole
@@ -318,7 +328,11 @@ def _is_freebuff_limited_model(model: str) -> bool:
                     return item.tier == "limited"
     except (ImportError, AttributeError) as exc:
         log.debug("Model fallback: catalog lookup failed (%s)", exc)
-    return low in {"beam-1.0", "deepseek-v4.1-flash-efficient"}
+    return low in {
+        "deepseek-v4.1-flash-efficient",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+    }
 
 
 def _is_freebuff_limit_hit(text: str, signal: LimitSignal | None, model: str) -> bool:
@@ -627,17 +641,29 @@ def is_available(runner: str, seat: str = "", model: str = "") -> bool:
 def _unlimited_models_for(runner: str) -> tuple[str, ...]:
     if runner != "freebuff-cli":
         return ()
+    fallback = (
+        "beam-1.0",
+        "solar-pro-4",
+        "solar-mini-4.5",
+        "nemotron-3.5-lightning",
+        "glyph-cluster",
+        "flint-1.1",
+    )
     try:
         from dodaios.agent_chat import catalog
 
         row = catalog.provider_row("freebuff")
         if row is not None:
-            found = tuple(m.id for m in row.curated_models if m.tier == "unlimited")
-            if found:
-                return found
+            unlimited_ids = {m.id for m in row.curated_models if m.tier == "unlimited"}
+            if unlimited_ids:
+                chain_order = [m for m in chain_for(runner) if m in unlimited_ids]
+                catalog_rest = [
+                    m.id for m in row.curated_models if m.id in unlimited_ids and m.id not in chain_order
+                ]
+                return tuple([*chain_order, *catalog_rest])
     except (ImportError, AttributeError) as exc:
         log.debug("Model fallback: catalog unavailable for unlimited models (%s)", exc)
-    return ("deepseek-v4.1-flash",)
+    return fallback
 
 
 def has_unlimited_fallback(runner: str, seat: str = "") -> bool:
@@ -669,10 +695,11 @@ def select_model(
 ) -> str:
     """Choose the best available model for ``runner`` given task complexity and quota state.
 
-    For ``freebuff-cli``: picks high-end limited (``beam-1.0``) for high-complexity
-    tasks or balanced limited (``deepseek-v4.1-flash-efficient``) for general tasks
-    while quota is available, and falls back to ``deepseek-v4.1-flash`` (unlimited)
-    when limited models are exhausted.
+    For ``freebuff-cli``: picks limited DeepSeek models according to task
+    complexity while quota is available, and falls back through the ranked
+    unlimited models (``beam-1.0`` -> ``solar-pro-4`` -> ``solar-mini-4.5`` ->
+    ``nemotron-3.5-lightning`` -> ``glyph-cluster`` -> ``flint-1.1``) when
+    limited models are exhausted.
     """
     chain = chain_for(runner)
     if not chain:
@@ -680,21 +707,29 @@ def select_model(
     picked = (preferred or "").strip()
     if picked and picked.lower() != "auto" and is_available(runner, seat, picked):
         return picked
+    unlimited = _unlimited_models_for(runner)
     if runner == "freebuff-cli":
         tier_level = _task_complexity(task=task, complexity=complexity)
         if tier_level == "high":
             ordered: tuple[str, ...] = (
-                "beam-1.0",
-                "deepseek-v4.1-flash-efficient",
                 "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-fast",
+                "deepseek-v4.1-flash-efficient",
+                *unlimited,
             )
         elif tier_level == "low":
-            ordered = ("deepseek-v4.1-flash", "deepseek-v4.1-flash-efficient", "beam-1.0")
+            ordered = (
+                *unlimited,
+                "deepseek-v4.1-flash-efficient",
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-fast",
+            )
         else:
             ordered = (
                 "deepseek-v4.1-flash-efficient",
-                "beam-1.0",
                 "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-fast",
+                *unlimited,
             )
         candidates_order = tuple(dict.fromkeys([*ordered, *chain]))
     else:
@@ -702,7 +737,6 @@ def select_model(
     for model in candidates_order:
         if model in chain and is_available(runner, seat, model):
             return model
-    unlimited = _unlimited_models_for(runner)
     if unlimited:
         return unlimited[0]
     return chain[-1]
@@ -762,8 +796,11 @@ def get_quota_snapshot(*, now: float | None = None) -> dict[str, Any]:
             },
         )
         unlimited = _unlimited_models_for(runner)
+        cooled_models = {
+            str(c["model"]).lower() for c in cooldowns if c["runner"] == runner and c.get("model")
+        }
         available_unlimited = next(
-            (m for m in unlimited if not any(c["runner"] == runner and c["model"] == m for c in cooldowns)),
+            (m for m in unlimited if m.lower() not in cooled_models),
             None,
         )
         entry["unlimited_fallback"] = available_unlimited

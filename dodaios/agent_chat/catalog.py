@@ -105,7 +105,7 @@ class CuratedModel:
     #: Structured quota/capability metadata for model selection and fallback:
     #: ``"limited"``, ``"unlimited"``, ``"paid"``, or ``""`` when unspecified.
     tier: str = ""
-    #: Quota burn multiplier for limited models (e.g. ``1`` for 1x, ``3`` for 3x).
+    #: Quota burn multiplier for limited models (e.g. ``1`` for 1x, ``2`` for 2x).
     multiplier: int | float | None = None
     #: Human-readable quota reset window (e.g. ``"5 hrs/day"``).
     reset_window: str = ""
@@ -424,28 +424,77 @@ PROVIDER_ROWS: Final[tuple[ProviderRow, ...]] = (
             CuratedModel(
                 "deepseek-v4.1-flash-efficient",
                 "DeepSeek V4.1 Flash Efficient • low",
-                note="STANDARD · 1x usage (5 hrs/day), Promotional, Recommended",
+                note="STANDARD · 1x usage (5 hrs/day), Cheapest, Images, Promotional, Recommended",
                 tier="limited",
                 multiplier=1,
                 reset_window="5 hrs/day",
                 best_for=("general_coding", "balanced", "review"),
             ),
             CuratedModel(
-                "beam-1.0",
-                "Beam 1.0 • high",
-                note="STANDARD · 3x usage (5 hrs/day), Reflection, coding, New",
-                tier="limited",
-                multiplier=3,
-                reset_window="5 hrs/day",
-                best_for=("planning", "reflection", "complex_coding"),
-            ),
-            CuratedModel(
                 "deepseek-v4.1-flash",
                 "DeepSeek V4.1 Flash • high",
-                note="UNLIMITED · Free, no session limits",
+                note="PREMIUM · 2x usage (1–2 hrs/day), Steady speed, Images",
+                tier="limited",
+                multiplier=2,
+                reset_window="1-2 hrs/day",
+                best_for=("heavy_lifting", "complex_coding", "reasoning"),
+            ),
+            CuratedModel(
+                "deepseek-v4.1-flash-fast",
+                "DeepSeek V4.1 Flash Fast • high",
+                note="POWERFUL · 3x usage, Fastest, Images",
+                tier="limited",
+                multiplier=3,
+                reset_window="1-2 hrs/day",
+                best_for=("fast", "heavy_lifting", "complex_coding"),
+            ),
+            CuratedModel(
+                "beam-1.0",
+                "Beam 1.0 • high",
+                note="UNLIMITED · Free, Reflection, coding, New",
                 tier="unlimited",
                 multiplier=0,
-                best_for=("heavy_lifting", "fallback"),
+                best_for=("planning", "reflection", "complex_coding", "fallback"),
+            ),
+            CuratedModel(
+                "solar-pro-4",
+                "Solar Pro 4",
+                note="UNLIMITED · Upstage flagship, Promotional",
+                tier="unlimited",
+                multiplier=0,
+                best_for=("complex_coding", "general_coding", "fallback"),
+            ),
+            CuratedModel(
+                "solar-mini-4.5",
+                "Solar Mini 4.5",
+                note="UNLIMITED · Fast and light, Promotional",
+                tier="unlimited",
+                multiplier=0,
+                best_for=("balanced", "fast", "fallback"),
+            ),
+            CuratedModel(
+                "nemotron-3.5-lightning",
+                "Nemotron 3.5 Lightning • high",
+                note="UNLIMITED · Fast",
+                tier="unlimited",
+                multiplier=0,
+                best_for=("fast", "general_coding", "fallback"),
+            ),
+            CuratedModel(
+                "glyph-cluster",
+                "Glyph Cluster • high",
+                note="UNLIMITED · Stealth preview",
+                tier="unlimited",
+                multiplier=0,
+                best_for=("general_coding", "fallback"),
+            ),
+            CuratedModel(
+                "flint-1.1",
+                "Flint 1.1 • high",
+                note="UNLIMITED · Recursive, coding",
+                tier="unlimited",
+                multiplier=0,
+                best_for=("complex_coding", "general_coding", "fallback"),
             ),
         ),
         default_model="deepseek-v4.1-flash-efficient",

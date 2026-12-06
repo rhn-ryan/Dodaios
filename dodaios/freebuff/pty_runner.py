@@ -676,11 +676,17 @@ class FreebuffPtySession:
         # Read model list output
         self._drain_output(3.0)
         
-        # Map model_id to display name for selection
+        # Map model_id to display name for selection (verified via freebuff /model PTY menu)
         model_display_names = {
             "deepseek-v4.1-flash-efficient": "DeepSeek V4.1 Flash Efficient",
-            "beam-1.0": "Beam 1.0",
             "deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
+            "deepseek-v4.1-flash-fast": "DeepSeek V4.1 Flash Fast",
+            "beam-1.0": "Beam 1.0",
+            "solar-pro-4": "Solar Pro 4",
+            "solar-mini-4.5": "Solar Mini 4.5",
+            "nemotron-3.5-lightning": "Nemotron 3.5 Lightning",
+            "flint-1.1": "Flint 1.1",
+            "glyph-cluster": "Glyph Cluster",
         }
         
         target_name = model_display_names.get(model_id, model_id)
@@ -696,8 +702,10 @@ class FreebuffPtySession:
                 lines = current_output.split("\n")
                 for line in lines:
                     if "›" in line and target_name in line:
-                        # Avoid matching "DeepSeek V4.1 Flash Efficient" when targeting "DeepSeek V4.1 Flash"
-                        if target_name == "DeepSeek V4.1 Flash" and "Efficient" in line:
+                        # Avoid matching Efficient/Fast variants when targeting DeepSeek V4.1 Flash
+                        if target_name == "DeepSeek V4.1 Flash" and (
+                            "Efficient" in line or "Fast" in line
+                        ):
                             continue
                         # Target is selected, press Enter
                         self.handle.write("\r")
