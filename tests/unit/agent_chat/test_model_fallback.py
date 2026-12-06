@@ -597,3 +597,195 @@ def test_the_notice_names_the_reset_time_with_two_digit_hours() -> None:
     )
     moment = datetime.fromtimestamp(RESET)
     assert f"until {moment:%b} {moment.day}, {moment:%H:%M} – " in notice["text"]
+
+
+# ------------------------------------------- freebuff & persistent quota state
+
+
+def test_freebuff_chain_and_labels() -> None:
+    assert mf.DEFAULT_CHAINS["freebuff-cli"] == (
+        "deepseek-v4.1-flash-efficient",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+        "beam-1.0",
+        "solar-pro-4",
+        "solar-mini-4.5",
+        "nemotron-3.5-lightning",
+        "glyph-cluster",
+        "flint-1.1",
+    )
+    assert mf.model_label("beam-1.0") == "Beam 1.0"
+    assert mf.model_label("deepseek-v4.1-flash-efficient") == "DeepSeek V4.1 Flash Efficient"
+    assert mf.model_label("deepseek-v4.1-flash") == "DeepSeek V4.1 Flash"
+    assert mf.model_label("deepseek-v4.1-flash-fast") == "DeepSeek V4.1 Flash Fast"
+    assert mf.model_label("solar-pro-4") == "Solar Pro 4"
+    assert mf.model_label("solar-mini-4.5") == "Solar Mini 4.5"
+    assert mf.model_label("nemotron-3.5-lightning") == "Nemotron 3.5 Lightning"
+    assert mf.model_label("glyph-cluster") == "Glyph Cluster"
+    assert mf.model_label("flint-1.1") == "Flint 1.1"
+
+
+def test_freebuff_waiting_room_falls_back_to_balanced_then_unlimited() -> None:
+    waiting_msg = (
+        "Not enough hours for DeepSeek V4.1 Flash Efficient: an hour on it takes 1 hour. "
+        "Choose another model or visit https://freebuff.com/plans"
+    )
+    hit = mf.detect(
+        waiting_msg,
+        mf.LimitSignal(rejected=True, usage_limit=True),
+        model="deepseek-v4.1-flash-efficient",
+    )
+    assert hit is not None
+    assert hit.kind == "usage" and mf.switch_helps(hit)
+    assert mf.candidates("freebuff-cli", "deepseek-v4.1-flash-efficient", hit=hit) == [
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+        "beam-1.0",
+        "solar-pro-4",
+        "solar-mini-4.5",
+        "nemotron-3.5-lightning",
+        "glyph-cluster",
+        "flint-1.1",
+    ]
+    mf.note_limited("freebuff-cli", "", "deepseek-v4.1-flash", hit)
+    mf.note_limited("freebuff-cli", "", "deepseek-v4.1-flash-fast", hit)
+    assert mf.candidates("freebuff-cli", "deepseek-v4.1-flash-efficient", hit=hit) == [
+        "beam-1.0",
+        "solar-pro-4",
+        "solar-mini-4.5",
+        "nemotron-3.5-lightning",
+        "glyph-cluster",
+        "flint-1.1",
+    ]
+
+
+def test_freebuff_task_aware_selection_and_unlimited_fallback() -> None:
+    assert (
+        mf.select_model("freebuff-cli", task="Architect and refactor the multi-file state machine")
+        == "deepseek-v4.1-flash"
+    )
+    assert mf.select_model("freebuff-cli", task="Add a unit test for helper") == (
+        "deepseek-v4.1-flash-efficient"
+    )
+    assert mf.select_model("freebuff-cli", complexity="high") == "deepseek-v4.1-flash"
+    assert mf.select_model("freebuff-cli", complexity="balanced") == "deepseek-v4.1-flash-efficient"
+    assert mf.select_model("freebuff-cli", complexity="low") == "beam-1.0"
+
+    # Exhaust 2x/3x limited -> high-complexity falls back to 1x limited
+    mf.note_limited(
+        "freebuff-cli",
+        "",
+        "deepseek-v4.1-flash",
+        mf.LimitHit("usage", resets_at=RESET, per_model=True),
+    )
+    assert mf.select_model("freebuff-cli", complexity="high") == "deepseek-v4.1-flash-fast"
+    mf.note_limited(
+        "freebuff-cli",
+        "",
+        "deepseek-v4.1-flash-fast",
+        mf.LimitHit("usage", resets_at=RESET, per_model=True),
+    )
+    assert mf.select_model("freebuff-cli", complexity="high") == "deepseek-v4.1-flash-efficient"
+
+    # Exhaust 1x limited too -> both fall back to unlimited
+    mf.note_limited(
+        "freebuff-cli",
+        "",
+        "deepseek-v4.1-flash-efficient",
+        mf.LimitHit("usage", resets_at=RESET, per_model=True),
+    )
+    assert mf.select_model("freebuff-cli", complexity="high") == "beam-1.0"
+    assert mf.select_model("freebuff-cli", complexity="balanced") == "beam-1.0"
+
+
+def test_quota_state_persists_across_reloads_and_surfaces_snapshot(tmp_path: Any) -> None:
+    state_file = tmp_path / "state" / "quota_state.json"
+    mf.set_state_path(state_file)
+    try:
+        hit = mf.LimitHit("usage", resets_at=RESET, message="Not enough hours", per_model=True)
+        mf.note_limited("freebuff-cli", "", "deepseek-v4.1-flash-efficient", hit)
+        assert state_file.is_file()
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+        assert raw["version"] == 1
+        assert raw["limited"][0]["runner"] == "freebuff-cli"
+        assert raw["limited"][0]["model"] == "deepseek-v4.1-flash-efficient"
+        assert raw["limited"][0]["resets_at"] == RESET
+
+        # Simulated server restart: drop in-memory cache and reload from disk
+        mf.reload()
+        assert mf.limited_until("freebuff-cli", "", "deepseek-v4.1-flash-efficient") == RESET
+        assert mf.is_available("freebuff-cli", "", "deepseek-v4.1-flash-efficient") is False
+        assert mf.is_available("freebuff-cli", "", "beam-1.0") is True
+        assert mf.has_unlimited_fallback("freebuff-cli") is True
+
+        snap = mf.get_quota_snapshot(now=NOW)
+        assert len(snap["cooldowns"]) == 1
+        cd = snap["cooldowns"][0]
+        assert cd["runner"] == "freebuff-cli"
+        assert cd["model"] == "deepseek-v4.1-flash-efficient"
+        assert cd["resets_at"] == RESET
+        assert cd["remaining_s"] == pytest.approx(3 * 3600)
+        fb = snap["runners"]["freebuff-cli"]
+        assert fb["limited_models"] == ["deepseek-v4.1-flash-efficient"]
+        assert fb["unlimited_fallback"] == "beam-1.0"
+        assert fb["has_unlimited_fallback"] is True
+        assert fb["next_reset_at"] == RESET
+
+        # Expired entries prune cleanly on snapshot
+        expired_snap = mf.get_quota_snapshot(now=RESET + 10)
+        assert expired_snap["cooldowns"] == []
+    finally:
+        mf.set_state_path(None)
+
+
+def test_freebuff_solar_nemotron_glyph_fallback_chain() -> None:
+    hit = mf.LimitHit("usage", resets_at=RESET, message="Not enough hours", per_model=True)
+    # Starting from any limited DeepSeek model falls through remaining limited models
+    # and then the full ranked unlimited tail.
+    assert mf.candidates("freebuff-cli", "deepseek-v4.1-flash-efficient", hit=hit) == [
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+        "beam-1.0",
+        "solar-pro-4",
+        "solar-mini-4.5",
+        "nemotron-3.5-lightning",
+        "glyph-cluster",
+        "flint-1.1",
+    ]
+    assert mf.candidates("freebuff-cli", "deepseek-v4.1-flash", hit=hit) == [
+        "deepseek-v4.1-flash-fast",
+        "beam-1.0",
+        "solar-pro-4",
+        "solar-mini-4.5",
+        "nemotron-3.5-lightning",
+        "glyph-cluster",
+        "flint-1.1",
+    ]
+
+    for limited_model in (
+        "deepseek-v4.1-flash-efficient",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+    ):
+        mf.note_limited("freebuff-cli", "", limited_model, hit)
+
+    expected_unlimited_order = [
+        "beam-1.0",
+        "solar-pro-4",
+        "solar-mini-4.5",
+        "nemotron-3.5-lightning",
+        "glyph-cluster",
+        "flint-1.1",
+    ]
+    assert mf.candidates("freebuff-cli", "deepseek-v4.1-flash-efficient", hit=hit) == (
+        expected_unlimited_order
+    )
+    assert mf.candidates("freebuff-cli", "deepseek-v4.1-flash", hit=hit) == (
+        expected_unlimited_order
+    )
+
+    for index, model in enumerate(expected_unlimited_order):
+        assert mf.select_model("freebuff-cli", complexity="balanced") == model
+        assert mf.select_model("freebuff-cli", complexity="high") == model
+        if index + 1 < len(expected_unlimited_order):
+            mf.note_limited("freebuff-cli", "", model, hit)

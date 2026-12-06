@@ -185,10 +185,18 @@ async def _seats() -> list[dict[str, Any]]:
 
 
 def _seat_rows(live: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    from dodaios.agent_chat import model_fallback as mf
+    from dodaios.brain import seat_health as sh
     from dodaios.core.config import get_secret
     from dodaios.ui.web.provider_spec import get_spec
 
     from .agent_chat_routes import _catalog_rows
+
+    try:
+        quota_snap = sh.get_quota_snapshot()
+    except (ImportError, OSError, ValueError, RuntimeError):
+        log.debug("team threads: quota snapshot unavailable", exc_info=True)
+        quota_snap = {}
 
     seats = []
     for row in _catalog_rows("agent", live):
@@ -201,20 +209,42 @@ def _seat_rows(live: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
         else:
             ready = bool(installed)
         options = _model_options(row)
+        quota = sh.provider_quota_status(row["id"], snapshot=quota_snap) if quota_snap else {}
+        limited_models = set(quota.get("limited_models") or ())
+        model_resets = {
+            str(cd.get("model") or ""): cd.get("resets_at")
+            for cd in quota.get("cooldowns") or ()
+            if cd.get("model")
+        }
+        for option in options:
+            if option["id"] in limited_models:
+                option["exhausted"] = True
+                option["resets_at"] = model_resets.get(option["id"])
+        default_model = str(row.get("default_model", "") or "")
+        runner = str(row.get("runner") or "")
+        if runner and default_model in limited_models:
+            default_model = mf.select_model(runner, preferred=default_model)
         seats.append(
             {
                 "provider": row["id"],
                 "label": row["label"],
                 "family": row["family"],
-                "runner": row["runner"],
+                "runner": runner,
                 "agent": row.get("agent", ""),
-                "model": row.get("default_model", ""),
+                "model": default_model,
                 "fallback": _seat_fallback(row, live),
                 "models": [option["id"] for option in options],
                 "model_options": options,
                 "efforts": _efforts(row.get("effort_levels")),
                 "ready": ready,
                 "local": bool(row.get("keyless")),
+                "quota_status": quota.get("status", "ready"),
+                "exhausted": bool(quota.get("exhausted", False)),
+                "resets_at": quota.get("resets_at"),
+                "remaining_s": quota.get("remaining_s"),
+                "resets_iso": quota.get("resets_iso", ""),
+                "unlimited_fallback": quota.get("unlimited_fallback"),
+                "health_line": quota.get("reason", ""),
             }
         )
     return seats
@@ -287,15 +317,29 @@ def _efforts_for(row: dict[str, Any], model: str) -> list[str]:
     return list(row.get("efforts") or [])
 
 
+def _seat_quota_rank(seat: dict[str, Any]) -> int:
+    status = str(seat.get("quota_status") or "ready")
+    if seat.get("exhausted") or status in {"exhausted", "blocked"}:
+        return 2
+    if status == "degraded" and not seat.get("unlimited_fallback"):
+        return 1
+    return 0
+
+
 def default_team(seats: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Up to three ready seats from different families; a coding CLI before an API row.
 
     With fewer families ready, the team fills up with what there is: a second
     row of one family, then the same seat twice. One ready seat is still a
-    team of two; none is an empty list.
+    team of two; none is an empty list. Non-exhausted and unlimited-fallback
+    seats are preferred ahead of seats in quota cooldown.
     """
     ready = [s for s in seats if s["ready"] and not s["local"]] or [s for s in seats if s["ready"]]
-    ready.sort(key=lambda s: 0 if s["agent"] else 1)
+    ready.sort(key=lambda s: (_seat_quota_rank(s), 0 if s["agent"] else 1))
+    pools = (
+        [s for s in ready if _seat_quota_rank(s) == 0],
+        ready,
+    )
     team: list[dict[str, Any]] = []
     used_families: set[str] = set()
 
@@ -305,17 +349,23 @@ def default_team(seats: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 return families[0]
         return family
 
-    for families in _PREFERRED_FAMILIES:
-        seat = next((s for s in ready if s["family"] in families), None)
-        if seat is not None:
-            team.append(seat)
-            used_families.add(group(seat["family"]))
-    for seat in ready:
-        if len(team) >= _DEFAULT_TEAM_SIZE:
-            break
-        if group(seat["family"]) not in used_families:
-            team.append(seat)
-            used_families.add(group(seat["family"]))
+    for pool in pools:
+        for families in _PREFERRED_FAMILIES:
+            if len(team) >= _DEFAULT_TEAM_SIZE:
+                break
+            seat = next(
+                (s for s in pool if s["family"] in families and group(s["family"]) not in used_families),
+                None,
+            )
+            if seat is not None:
+                team.append(seat)
+                used_families.add(group(seat["family"]))
+        for seat in pool:
+            if len(team) >= _DEFAULT_TEAM_SIZE:
+                break
+            if group(seat["family"]) not in used_families:
+                team.append(seat)
+                used_families.add(group(seat["family"]))
     for seat in ready:
         if len(team) >= MIN_MEMBERS:
             break

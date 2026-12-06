@@ -56,8 +56,11 @@ __all__ = [
     "SeatHealth",
     "SeatVerdict",
     "classify_seat_failure",
+    "get_quota_snapshot",
     "get_seat_health",
     "parse_reset_time",
+    "prefer_available_providers",
+    "provider_quota_status",
     "set_seat_health",
 ]
 
@@ -99,7 +102,8 @@ _AUTH_EXTRA_RE = re.compile(
 )
 _QUOTA_EXTRA_RE = re.compile(
     r"(limit reached|usage limit|you(?:'|’)ve hit your|hit your (?:limit|usage)|"
-    r"5[- ]hour limit|weekly limit|out of (?:usage|credits|messages))",
+    r"5[- ]hour limit|weekly limit|out of (?:usage|credits|messages)|"
+    r"not enough hours for|session limit exhausted)",
     re.I,
 )
 
@@ -435,6 +439,31 @@ class SeatHealth:
                 seat.until_class == CLASS_AUTH,
             )
 
+    def active_verdicts(self, *, now: float | None = None) -> list[SeatVerdict]:
+        """Every live verdict at ``now`` (without mutating the clock)."""
+        current = self._clock() if now is None else now
+        out: list[SeatVerdict] = []
+        with self._lock:
+            self._ensure_loaded()
+            for key in sorted(self._seats):
+                seat = self._seats[key]
+                for model, until in sorted(seat.model_blocks.items()):
+                    if until > current:
+                        out.append(
+                            SeatVerdict(seat.provider, seat.account, CLASS_MODEL, until, True)
+                        )
+                if seat.until > current:
+                    out.append(
+                        SeatVerdict(
+                            seat.provider,
+                            seat.account,
+                            seat.until_class,
+                            seat.until,
+                            seat.until_class == CLASS_AUTH,
+                        )
+                    )
+        return out
+
     def troubled(self) -> list[SeatVerdict]:
         """Every seat with a live verdict, for a glance at which logins are in trouble."""
         with self._lock:
@@ -591,3 +620,292 @@ def wait_out_cooling_seats(
         code="seat_cooldown",
         provider=first.provider,
     )
+
+
+_TRACKED_QUOTA_PROVIDERS: Final[tuple[str, ...]] = (
+    "freebuff",
+    "openai-codex",
+    "antigravity",
+    "grok-build",
+    "freellmapi",
+)
+
+_PROVIDER_CANONICAL: Final[dict[str, str]] = {
+    "freebuff": "freebuff",
+    "freebuff-cli": "freebuff",
+    "openai-codex": "openai-codex",
+    "codex": "openai-codex",
+    "codex-cli": "openai-codex",
+    "antigravity": "antigravity",
+    "agy": "antigravity",
+    "agy-cli": "antigravity",
+    "grok-build": "grok-build",
+    "grok": "grok-build",
+    "grok-cli": "grok-build",
+    "freellmapi": "freellmapi",
+    "claude-api": "claude-api",
+    "claude": "claude-api",
+    "claude-cli": "claude-api",
+}
+
+_PROVIDER_RUNNERS: Final[dict[str, str]] = {
+    "freebuff": "freebuff-cli",
+    "openai-codex": "codex-cli",
+    "antigravity": "agy-cli",
+    "grok-build": "grok-cli",
+    "claude-api": "claude-cli",
+    "freellmapi": "api",
+}
+
+
+def _canonical_provider(name: str | None) -> str:
+    low = str(name or "").strip().casefold()
+    return _PROVIDER_CANONICAL.get(low, low)
+
+
+def _format_iso_utc(epoch: float | None) -> str:
+    if not epoch:
+        return ""
+    from datetime import UTC
+
+    return datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y-%m-%dT%H:%MZ")
+
+
+def _seat_cooldown_entries(
+    pid: str,
+    runner: str,
+    seat_verdicts: list[SeatVerdict],
+    current: float,
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "provider": pid,
+            "raw_provider": v.provider,
+            "account": v.account,
+            "runner": runner,
+            "scope": "seat",
+            "cls": v.cls,
+            "blocked": v.blocked,
+            "resets_at": v.until,
+            "remaining_s": max(0.0, v.until - current),
+            "resets_iso": _format_iso_utc(v.until),
+            "reason": v.reason(now=current),
+        }
+        for v in seat_verdicts
+    ]
+
+
+def _model_cooldown_entries(
+    pid: str,
+    runner: str,
+    model_cds: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "provider": pid,
+            "runner": runner,
+            "scope": "model",
+            "model": cd.get("model", ""),
+            "cls": CLASS_QUOTA if cd.get("kind") == "usage" else CLASS_RATE,
+            "blocked": False,
+            "resets_at": cd.get("resets_at"),
+            "remaining_s": cd.get("remaining_s"),
+            "resets_iso": cd.get("resets_iso") or _format_iso_utc(cd.get("resets_at")),
+            "reason": cd.get("message") or "",
+        }
+        for cd in model_cds
+    ]
+
+
+def _resolve_provider_status(
+    seat_verdicts: list[SeatVerdict],
+    model_cds: list[dict[str, Any]],
+    *,
+    has_unlimited: bool,
+    all_chain_limited: bool,
+) -> tuple[str, bool]:
+    if any(v.blocked for v in seat_verdicts):
+        return "blocked", True
+    seat_quota = any(v.cls == CLASS_QUOTA for v in seat_verdicts)
+    seat_rate = any(v.cls == CLASS_RATE for v in seat_verdicts)
+    if (seat_quota or all_chain_limited) and not has_unlimited:
+        return "exhausted", True
+    if seat_rate and not has_unlimited:
+        return "rate_limited", True
+    if model_cds or seat_quota or seat_rate:
+        return "degraded", False
+    return "ready", False
+
+
+def _build_provider_quota(
+    pid: str,
+    *,
+    seat_verdicts: list[SeatVerdict],
+    model_cds: list[dict[str, Any]],
+    runner_info: dict[str, Any],
+    chain: tuple[str, ...],
+    current: float,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    runner = _PROVIDER_RUNNERS.get(pid, "")
+    limited_models = list(runner_info.get("limited_models") or [])
+    unlimited_fallback = runner_info.get("unlimited_fallback")
+    has_unlimited = bool(runner_info.get("has_unlimited_fallback", False))
+    seat_entries = _seat_cooldown_entries(pid, runner, seat_verdicts, current)
+    model_entries = _model_cooldown_entries(pid, runner, model_cds)
+    all_chain_limited = bool(chain) and all(m in limited_models for m in chain)
+    status, exhausted = _resolve_provider_status(
+        seat_verdicts,
+        model_cds,
+        has_unlimited=has_unlimited,
+        all_chain_limited=all_chain_limited,
+    )
+    reset_times = [
+        float(t)
+        for t in (
+            *(v.until for v in seat_verdicts),
+            *(cd.get("resets_at") for cd in model_cds if cd.get("resets_at") is not None),
+        )
+        if t is not None
+    ]
+    resets_at = min(reset_times) if reset_times else None
+    remaining_s = max(0.0, resets_at - current) if resets_at is not None else None
+    reason = ""
+    if seat_verdicts:
+        reason = seat_verdicts[0].reason(now=current)
+    elif limited_models:
+        when = _clock(resets_at) if resets_at else "later"
+        reason = f"{', '.join(limited_models)} limited until {when}"
+        if unlimited_fallback:
+            reason += f"; fallback: {unlimited_fallback}"
+    entry = {
+        "provider": pid,
+        "runner": runner,
+        "status": status,
+        "exhausted": exhausted,
+        "resets_at": resets_at,
+        "remaining_s": remaining_s,
+        "resets_iso": _format_iso_utc(resets_at),
+        "limited_models": limited_models,
+        "unlimited_fallback": unlimited_fallback,
+        "has_unlimited_fallback": has_unlimited,
+        "cooldowns": [*seat_entries, *model_cds],
+        "reason": reason,
+    }
+    return entry, [*seat_entries, *model_entries]
+
+
+def get_quota_snapshot(
+    *,
+    now: float | None = None,
+    health: SeatHealth | None = None,
+) -> dict[str, Any]:
+    """Return cross-provider quota cooldowns, reset times, and unlimited fallback state.
+
+    Combines seat-level verdicts from :class:`SeatHealth` with model-level
+    cooldowns persisted by :mod:`dodaios.agent_chat.model_fallback`.
+    """
+    current = time.time() if now is None else now
+    sh = health or get_seat_health()
+    verdicts = sh.active_verdicts(now=current)
+
+    mf_cooldowns: list[dict[str, Any]] = []
+    mf_runners: dict[str, dict[str, Any]] = {}
+    mf_chains: dict[str, tuple[str, ...]] = {}
+    try:
+        from dodaios.agent_chat import model_fallback as mf
+
+        mf_snap = mf.get_quota_snapshot(now=current)
+        mf_cooldowns = list(mf_snap.get("cooldowns") or [])
+        mf_runners = dict(mf_snap.get("runners") or {})
+        mf_chains = {r: mf.chain_for(r) for r in set(_PROVIDER_RUNNERS.values()) | set(mf_runners)}
+    except (ImportError, OSError, ValueError, RuntimeError):
+        log.debug("seat health: model_fallback quota snapshot unavailable", exc_info=True)
+
+    verdicts_by_provider: dict[str, list[SeatVerdict]] = {}
+    for verdict in verdicts:
+        verdicts_by_provider.setdefault(_canonical_provider(verdict.provider), []).append(verdict)
+
+    model_cd_by_provider: dict[str, list[dict[str, Any]]] = {}
+    for cd in mf_cooldowns:
+        model_cd_by_provider.setdefault(_canonical_provider(str(cd.get("runner") or "")), []).append(cd)
+
+    all_providers = list(
+        dict.fromkeys([*_TRACKED_QUOTA_PROVIDERS, *verdicts_by_provider, *model_cd_by_provider])
+    )
+    providers_out: dict[str, dict[str, Any]] = {}
+    combined_cooldowns: list[dict[str, Any]] = []
+
+    for pid in all_providers:
+        runner = _PROVIDER_RUNNERS.get(pid, "")
+        provider_entry, cd_entries = _build_provider_quota(
+            pid,
+            seat_verdicts=verdicts_by_provider.get(pid, []),
+            model_cds=model_cd_by_provider.get(pid, []),
+            runner_info=mf_runners.get(runner) or {},
+            chain=mf_chains.get(runner, ()),
+            current=current,
+        )
+        providers_out[pid] = provider_entry
+        combined_cooldowns.extend(cd_entries)
+
+    combined_cooldowns.sort(key=lambda item: float(item.get("resets_at") or float("inf")))
+    return {
+        "generated_at": current,
+        "providers": providers_out,
+        "cooldowns": combined_cooldowns,
+    }
+
+
+def provider_quota_status(
+    provider: str,
+    *,
+    now: float | None = None,
+    snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the quota status dict for ``provider`` (resolving CLI/API aliases)."""
+    snap = snapshot if snapshot is not None else get_quota_snapshot(now=now)
+    pid = _canonical_provider(provider)
+    providers = snap.get("providers") or {}
+    if pid in providers:
+        return dict(providers[pid])
+    return {
+        "provider": pid,
+        "runner": _PROVIDER_RUNNERS.get(pid, ""),
+        "status": "ready",
+        "exhausted": False,
+        "resets_at": None,
+        "remaining_s": None,
+        "resets_iso": "",
+        "limited_models": [],
+        "unlimited_fallback": None,
+        "has_unlimited_fallback": False,
+        "cooldowns": [],
+        "reason": "",
+    }
+
+
+def prefer_available_providers(
+    providers: list[str] | tuple[str, ...],
+    *,
+    now: float | None = None,
+    snapshot: dict[str, Any] | None = None,
+) -> list[str]:
+    """Order ``providers`` preferring healthy seats, then unlimited fallbacks, then cooling seats."""
+    snap = snapshot if snapshot is not None else get_quota_snapshot(now=now)
+
+    def _sort_key(index_and_name: tuple[int, str]) -> tuple[int, float, int]:
+        idx, name = index_and_name
+        info = provider_quota_status(name, now=now, snapshot=snap)
+        status = str(info.get("status") or "ready")
+        if status == "ready":
+            tier = 0
+        elif status == "degraded" or info.get("has_unlimited_fallback"):
+            tier = 1
+        elif status in {"rate_limited", "exhausted"}:
+            tier = 2
+        else:
+            tier = 3
+        reset = float(info.get("resets_at") or float("inf")) if tier == 2 else 0.0
+        return (tier, reset, idx)
+
+    return [name for _, name in sorted(enumerate(providers), key=_sort_key)]

@@ -23,12 +23,17 @@ This module holds the parts that need no CLI process:
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
+import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Final
 
 log = logging.getLogger(__name__)
@@ -46,6 +51,17 @@ EXHAUSTED_KIND: Final[str] = "model_fallback_exhausted"
 DEFAULT_CHAINS: Final[dict[str, tuple[str, ...]]] = {
     "claude-cli": ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"),
     "codex-cli": ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"),
+    "freebuff-cli": (
+        "deepseek-v4.1-flash-efficient",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+        "beam-1.0",
+        "solar-pro-4",
+        "solar-mini-4.5",
+        "nemotron-3.5-lightning",
+        "glyph-cluster",
+        "flint-1.1",
+    ),
 }
 
 #: What a resumed thread is told after the switch. The CLI has the whole
@@ -73,6 +89,16 @@ _FAMILY_LIMIT = re.compile(
 _UNUSABLE_MODEL = re.compile(
     r"issue with the selected model|model_not_found|not_found_error|"
     r"(?:oauth )?token has expired|invalid api key|please run /login",
+    re.IGNORECASE,
+)
+_FREEBUFF_WAITING_ROOM_TEXT = re.compile(
+    r"(?:not enough hours for|freebuff session limit exhausted)",
+    re.IGNORECASE,
+)
+_HIGH_COMPLEXITY_RE = re.compile(
+    r"\b(?:architect(?:ure)?|refactor|plan(?:ning)?|design|migration|security|audit|"
+    r"debug|investigate|root[- ]cause|multi[- ]file|complex|concurrency|distributed|"
+    r"state machine|reflection)\b",
     re.IGNORECASE,
 )
 _MONTHS: Final[dict[str, int]] = {
@@ -128,6 +154,8 @@ class LimitHit:
     source: str = "text"
     #: The CLI's own sentence, for the log and the report.
     message: str = ""
+    #: ``True`` when the allowance is scoped to the specific model (e.g. Freebuff tiers).
+    per_model: bool = False
 
 
 @dataclass(slots=True)
@@ -286,6 +314,35 @@ def parse_reset(text: str | None, *, now: float | None = None) -> float | None:
         return None
 
 
+def _is_freebuff_limited_model(model: str) -> bool:
+    low = (model or "").strip().lower()
+    if not low:
+        return False
+    try:
+        from dodaios.agent_chat import catalog
+
+        row = catalog.provider_row("freebuff")
+        if row is not None:
+            for item in row.curated_models:
+                if item.id.lower() == low:
+                    return item.tier == "limited"
+    except (ImportError, AttributeError) as exc:
+        log.debug("Model fallback: catalog lookup failed (%s)", exc)
+    return low in {
+        "deepseek-v4.1-flash-efficient",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+    }
+
+
+def _is_freebuff_limit_hit(text: str, signal: LimitSignal | None, model: str) -> bool:
+    if _FREEBUFF_WAITING_ROOM_TEXT.search(text):
+        return True
+    return _is_freebuff_limited_model(model) and signal is not None and (
+        signal.usage_limit or signal.rejected
+    )
+
+
 def detect(
     error: str | None, signal: LimitSignal | None = None, *, model: str = ""
 ) -> LimitHit | None:
@@ -303,6 +360,7 @@ def detect(
         # Claude Code's ``rateLimitType`` names a model's own window
         # ("seven_day_opus") where the sentence does not.
         family = family_of(signal.limit_type)
+    is_freebuff_limit = _is_freebuff_limit_hit(text, signal, model)
     if signal is not None and signal.hit:
         long_wait = (
             signal.resets_at is not None and signal.resets_at - time.time() > _RATE_DEFAULT_S
@@ -314,34 +372,47 @@ def detect(
             resets_at=signal.resets_at or parse_reset(text),
             source="stream",
             message=text,
+            per_model=is_freebuff_limit,
         )
     if not text:
         return None
+    if _FREEBUFF_WAITING_ROOM_TEXT.search(text):
+        return LimitHit(
+            kind="usage",
+            family=family,
+            resets_at=parse_reset(text),
+            message=text,
+            per_model=True,
+        )
     try:
         from dodaios.brain import seat_health
 
         verdict = seat_health.classify_seat_failure(text)
     except Exception:  # noqa: BLE001 — no classifier: no fallback, the error stands
         return None
-    if verdict == seat_health.CLASS_QUOTA:
-        kind = "usage"
-    elif verdict == seat_health.CLASS_RATE:
-        kind = "rate"
-    else:
+    if verdict not in {seat_health.CLASS_QUOTA, seat_health.CLASS_RATE}:
         return None
-    return LimitHit(kind=kind, family=family, resets_at=parse_reset(text), message=text)
+    kind = "usage" if verdict == seat_health.CLASS_QUOTA else "rate"
+    return LimitHit(
+        kind=kind,
+        family=family,
+        resets_at=parse_reset(text),
+        message=text,
+        per_model=is_freebuff_limit,
+    )
 
 
 def switch_helps(hit: LimitHit) -> bool:
     """Whether another model can carry on past ``hit``.
 
     Only a spent allowance of one model family ("You've hit your Fable
-    limit") is left behind by switching. A limit that names no family is the
-    whole account's (every model of the chain shares it), and a rate limit is
-    a burst that passes in a minute or two: switching would only walk the
-    chain and leave the thread on a lesser model for nothing.
+    limit") or a per-model quota tier (e.g. Freebuff limited models) is left
+    behind by switching. A limit that names no family is the whole account's
+    (every model of the chain shares it), and a rate limit is a burst that
+    passes in a minute or two: switching would only walk the chain and leave
+    the thread on a lesser model for nothing.
     """
-    return hit.kind == "usage" and bool(hit.family)
+    return hit.kind == "usage" and (bool(hit.family) or hit.per_model)
 
 
 def model_unusable(error: str | None) -> bool:
@@ -414,9 +485,107 @@ def effective_chains() -> dict[str, list[str]]:
 
 # ------------------------------------------------- models known to be spent
 
+QUOTA_STATE_FILE: Final[str] = "quota_state.json"
+_STATE_VERSION: Final[int] = 1
+
 _LOCK = threading.Lock()
 #: (runner, seat, family-or-model) -> epoch second it is usable again.
 _LIMITED: dict[tuple[str, str, str], float] = {}
+#: Metadata for each active cooldown entry (for quota_state.json & snapshots).
+_LIMITED_META: dict[tuple[str, str, str], dict[str, Any]] = {}
+_STATE_PATH_OVERRIDE: Path | None = None
+_LOADED = False
+
+
+def _state_path() -> Path:
+    if _STATE_PATH_OVERRIDE is not None:
+        return _STATE_PATH_OVERRIDE
+    from dodaios.core import config as cfg_mod  # lazy: tests redirect DATA_DIR
+
+    return Path(cfg_mod.DATA_DIR) / "state" / QUOTA_STATE_FILE
+
+
+def set_state_path(path: Path | None) -> None:
+    """Override the quota state JSON path (tests; ``None`` restores DATA_DIR)."""
+    global _STATE_PATH_OVERRIDE, _LOADED
+    with _LOCK:
+        _STATE_PATH_OVERRIDE = path
+        _LIMITED.clear()
+        _LIMITED_META.clear()
+        _LOADED = False
+
+
+def _prune_expired_locked(now: float) -> bool:
+    stale = [k for k, v in _LIMITED.items() if v <= now]
+    for k in stale:
+        _LIMITED.pop(k, None)
+        _LIMITED_META.pop(k, None)
+    return bool(stale)
+
+
+def _ensure_loaded_locked() -> None:
+    global _LOADED
+    if _LOADED:
+        return
+    _LOADED = True
+    path = _state_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        log.warning("model fallback: unreadable quota state at %s, starting empty", path)
+        return
+    rows = raw.get("limited") if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        return
+    now = time.time()
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        runner = str(item.get("runner") or "")
+        seat = str(item.get("seat") or "")
+        key_name = str(item.get("key") or item.get("model") or "").lower()
+        resets_at = _epoch(item.get("resets_at"))
+        if not runner or not key_name or resets_at is None or resets_at <= now:
+            continue
+        k = (runner, seat, key_name)
+        _LIMITED[k] = resets_at
+        _LIMITED_META[k] = {
+            "resets_at": resets_at,
+            "kind": str(item.get("kind") or "usage"),
+            "message": str(item.get("message") or ""),
+            "hit_at": _epoch(item.get("hit_at")) or now,
+            "model": str(item.get("model") or key_name),
+        }
+
+
+def _save_locked() -> None:
+    path = _state_path()
+    rows = []
+    for (runner, seat, key_name), until in sorted(_LIMITED.items()):
+        meta = _LIMITED_META.get((runner, seat, key_name)) or {}
+        rows.append(
+            {
+                "runner": runner,
+                "seat": seat,
+                "key": key_name,
+                "model": meta.get("model") or key_name,
+                "resets_at": until,
+                "kind": meta.get("kind") or "usage",
+                "message": meta.get("message") or "",
+                "hit_at": meta.get("hit_at") or until,
+            }
+        )
+    payload = {"version": _STATE_VERSION, "limited": rows}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".quota_state.")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+        os.replace(tmp, path)
+    except OSError:
+        log.warning("model fallback: could not persist quota state", exc_info=True)
 
 
 def _key(runner: str, seat: str, model: str) -> tuple[str, str, str]:
@@ -430,25 +599,239 @@ def note_limited(runner: str, seat: str, model: str, hit: LimitHit) -> float:
     if until is None:
         until = now + (_USAGE_DEFAULT_S if hit.kind == "usage" else _RATE_DEFAULT_S)
     with _LOCK:
-        for stale in [k for k, v in _LIMITED.items() if v <= now]:
-            _LIMITED.pop(stale, None)
+        _ensure_loaded_locked()
+        _prune_expired_locked(now)
         for name in {model, hit.family}:
             if name:
-                _LIMITED[_key(runner, seat, name)] = until
+                k = _key(runner, seat, name)
+                _LIMITED[k] = until
+                _LIMITED_META[k] = {
+                    "resets_at": until,
+                    "kind": hit.kind,
+                    "message": hit.message,
+                    "hit_at": now,
+                    "model": model or name,
+                }
+        _save_locked()
     return until
 
 
 def limited_until(runner: str, seat: str, model: str) -> float | None:
     """When ``model`` is usable again on ``seat``, if it is known to be out now."""
+    now = time.time()
     with _LOCK:
-        until = _LIMITED.get(_key(runner, seat, model))
-    return until if until is not None and until > time.time() else None
+        _ensure_loaded_locked()
+        k = _key(runner, seat, model)
+        until = _LIMITED.get(k)
+        if until is not None and until <= now:
+            _LIMITED.pop(k, None)
+            _LIMITED_META.pop(k, None)
+            _save_locked()
+            return None
+    return until if until is not None and until > now else None
 
 
-def reset() -> None:
-    """Forget every remembered limit (tests)."""
+def is_available(runner: str, seat: str = "", model: str = "") -> bool:
+    """Whether ``model`` on ``runner``/``seat`` is currently free of recorded limits."""
+    if not model:
+        return True
+    return limited_until(runner, seat, model) is None
+
+
+def _unlimited_models_for(runner: str) -> tuple[str, ...]:
+    if runner != "freebuff-cli":
+        return ()
+    fallback = (
+        "beam-1.0",
+        "solar-pro-4",
+        "solar-mini-4.5",
+        "nemotron-3.5-lightning",
+        "glyph-cluster",
+        "flint-1.1",
+    )
+    try:
+        from dodaios.agent_chat import catalog
+
+        row = catalog.provider_row("freebuff")
+        if row is not None:
+            unlimited_ids = {m.id for m in row.curated_models if m.tier == "unlimited"}
+            if unlimited_ids:
+                chain_order = [m for m in chain_for(runner) if m in unlimited_ids]
+                catalog_rest = [
+                    m.id for m in row.curated_models if m.id in unlimited_ids and m.id not in chain_order
+                ]
+                return tuple([*chain_order, *catalog_rest])
+    except (ImportError, AttributeError) as exc:
+        log.debug("Model fallback: catalog unavailable for unlimited models (%s)", exc)
+    return fallback
+
+
+def has_unlimited_fallback(runner: str, seat: str = "") -> bool:
+    """Whether ``runner`` has an unlimited fallback model currently available."""
+    return any(is_available(runner, seat, model) for model in _unlimited_models_for(runner))
+
+
+def _task_complexity(*, task: str = "", complexity: str = "") -> str:
+    explicit = (complexity or "").strip().lower()
+    if explicit in {"high", "complex", "planning", "reflection", "hard"}:
+        return "high"
+    if explicit in {"low", "simple", "unlimited", "fallback"}:
+        return "low"
+    if explicit in {"balanced", "medium", "normal", "review", "general"}:
+        return "balanced"
+    prompt = (task or "").strip()
+    if len(prompt) >= 400 or _HIGH_COMPLEXITY_RE.search(prompt):
+        return "high"
+    return "balanced"
+
+
+def select_model(
+    runner: str,
+    *,
+    task: str = "",
+    complexity: str = "",
+    seat: str = "",
+    preferred: str = "",
+) -> str:
+    """Choose the best available model for ``runner`` given task complexity and quota state.
+
+    For ``freebuff-cli``: picks limited DeepSeek models according to task
+    complexity while quota is available, and falls back through the ranked
+    unlimited models (``beam-1.0`` -> ``solar-pro-4`` -> ``solar-mini-4.5`` ->
+    ``nemotron-3.5-lightning`` -> ``glyph-cluster`` -> ``flint-1.1``) when
+    limited models are exhausted.
+    """
+    chain = chain_for(runner)
+    if not chain:
+        return preferred
+    picked = (preferred or "").strip()
+    if picked and picked.lower() != "auto" and is_available(runner, seat, picked):
+        return picked
+    unlimited = _unlimited_models_for(runner)
+    if runner == "freebuff-cli":
+        tier_level = _task_complexity(task=task, complexity=complexity)
+        if tier_level == "high":
+            ordered: tuple[str, ...] = (
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-fast",
+                "deepseek-v4.1-flash-efficient",
+                *unlimited,
+            )
+        elif tier_level == "low":
+            ordered = (
+                *unlimited,
+                "deepseek-v4.1-flash-efficient",
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-fast",
+            )
+        else:
+            ordered = (
+                "deepseek-v4.1-flash-efficient",
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-fast",
+                *unlimited,
+            )
+        candidates_order = tuple(dict.fromkeys([*ordered, *chain]))
+    else:
+        candidates_order = chain
+    for model in candidates_order:
+        if model in chain and is_available(runner, seat, model):
+            return model
+    if unlimited:
+        return unlimited[0]
+    return chain[-1]
+
+
+def get_quota_snapshot(*, now: float | None = None) -> dict[str, Any]:
+    """Return active model-level cooldowns, remaining time, and unlimited fallback state."""
+    current = time.time() if now is None else now
+    with _LOCK:
+        _ensure_loaded_locked()
+        if _prune_expired_locked(current):
+            _save_locked()
+        items = sorted(_LIMITED.items(), key=lambda entry: entry[1])
+        meta_copy = {k: dict(v) for k, v in _LIMITED_META.items()}
+
+    cooldowns: list[dict[str, Any]] = []
+    runners: dict[str, dict[str, Any]] = {}
+    for (runner, seat, key_name), until in items:
+        meta = meta_copy.get((runner, seat, key_name)) or {}
+        model_id = str(meta.get("model") or key_name)
+        cooldowns.append(
+            {
+                "runner": runner,
+                "seat": seat,
+                "key": key_name,
+                "model": model_id,
+                "kind": str(meta.get("kind") or "usage"),
+                "resets_at": until,
+                "remaining_s": max(0.0, until - current),
+                "resets_iso": iso_utc(until),
+                "hit_at": meta.get("hit_at"),
+                "message": str(meta.get("message") or ""),
+            }
+        )
+        entry = runners.setdefault(
+            runner,
+            {
+                "limited_models": [],
+                "unlimited_fallback": None,
+                "has_unlimited_fallback": False,
+                "next_reset_at": None,
+            },
+        )
+        if model_id not in entry["limited_models"]:
+            entry["limited_models"].append(model_id)
+        if entry["next_reset_at"] is None or until < entry["next_reset_at"]:
+            entry["next_reset_at"] = until
+
+    for runner in set(DEFAULT_CHAINS) | set(runners):
+        entry = runners.setdefault(
+            runner,
+            {
+                "limited_models": [],
+                "unlimited_fallback": None,
+                "has_unlimited_fallback": False,
+                "next_reset_at": None,
+            },
+        )
+        unlimited = _unlimited_models_for(runner)
+        cooled_models = {
+            str(c["model"]).lower() for c in cooldowns if c["runner"] == runner and c.get("model")
+        }
+        available_unlimited = next(
+            (m for m in unlimited if m.lower() not in cooled_models),
+            None,
+        )
+        entry["unlimited_fallback"] = available_unlimited
+        entry["has_unlimited_fallback"] = available_unlimited is not None
+
+    return {
+        "generated_at": current,
+        "cooldowns": cooldowns,
+        "runners": runners,
+    }
+
+
+def reload() -> None:
+    """Drop in-memory cache so the next read reloads from ``quota_state.json``."""
+    global _LOADED
     with _LOCK:
         _LIMITED.clear()
+        _LIMITED_META.clear()
+        _LOADED = False
+
+
+def reset(*, clear_disk: bool = True) -> None:
+    """Forget every remembered limit (tests)."""
+    global _LOADED
+    with _LOCK:
+        _LIMITED.clear()
+        _LIMITED_META.clear()
+        _LOADED = False
+        if clear_disk:
+            with suppress(OSError):
+                _state_path().unlink()
 
 
 def candidates(
@@ -514,10 +897,16 @@ def model_label(model: str) -> str:
     try:
         from dodaios.agent_chat import catalog
 
-        rows = (*catalog.claude_code_models(), *catalog.CODEX_FALLBACK_MODELS)
+        freebuff_row = catalog.provider_row("freebuff")
+        freebuff_models = freebuff_row.curated_models if freebuff_row is not None else ()
+        rows = (
+            *catalog.claude_code_models(),
+            *catalog.CODEX_FALLBACK_MODELS,
+            *freebuff_models,
+        )
         for row in rows:
             if row.id == picked and row.label:
-                return row.label.removeprefix("Claude ").strip()
+                return row.label.split(" • ", 1)[0].removeprefix("Claude ").strip()
     except Exception:  # noqa: BLE001 — the id below is still a name
         log.debug("Model fallback: catalog unavailable for labels")
     match = re.fullmatch(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?", picked)
@@ -637,6 +1026,7 @@ __all__ = [
     "DEFAULT_CHAINS",
     "EXHAUSTED_KIND",
     "NOTICE_KIND",
+    "QUOTA_STATE_FILE",
     "LimitHit",
     "LimitSignal",
     "Spent",
@@ -648,6 +1038,9 @@ __all__ = [
     "exhausted_error",
     "exhausted_notice",
     "family_of",
+    "get_quota_snapshot",
+    "has_unlimited_fallback",
+    "is_available",
     "limit_from_claude_line",
     "limit_from_codex_error",
     "limit_label",
@@ -656,8 +1049,11 @@ __all__ = [
     "model_unusable",
     "note_limited",
     "parse_reset",
+    "reload",
     "report_line",
     "reset",
+    "select_model",
+    "set_state_path",
     "switch_helps",
     "switch_notice",
 ]

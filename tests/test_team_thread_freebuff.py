@@ -49,12 +49,38 @@ class TestFreebuffTeamThreadSeat:
         assert len(models) >= 3
         
         # Check for session-limited models
-        session_limited = [m for m in models if "STANDARD" in m.note]
+        session_limited = [
+            m
+            for m in models
+            if any(tag in m.note for tag in ("STANDARD", "PREMIUM", "POWERFUL"))
+        ]
         assert len(session_limited) >= 2
         
         # Check for unlimited models
         unlimited = [m for m in models if "UNLIMITED" in m.note]
         assert len(unlimited) >= 1
+
+        by_id = {m.id: m for m in models}
+        assert by_id["deepseek-v4.1-flash-efficient"].tier == "limited"
+        assert by_id["deepseek-v4.1-flash-efficient"].multiplier == 1
+        assert by_id["deepseek-v4.1-flash"].tier == "limited"
+        assert by_id["deepseek-v4.1-flash"].multiplier == 2
+        assert by_id["deepseek-v4.1-flash-fast"].tier == "limited"
+        assert by_id["deepseek-v4.1-flash-fast"].multiplier == 3
+        for uid in (
+            "beam-1.0",
+            "solar-pro-4",
+            "solar-mini-4.5",
+            "nemotron-3.5-lightning",
+            "glyph-cluster",
+            "flint-1.1",
+        ):
+            assert by_id[uid].tier == "unlimited"
+            assert by_id[uid].multiplier == 0
+        assert by_id["beam-1.0"].to_dict()["tier"] == "unlimited"
+        assert by_id["beam-1.0"].to_dict()["multiplier"] == 0
+        assert by_id["deepseek-v4.1-flash"].to_dict()["tier"] == "limited"
+        assert by_id["deepseek-v4.1-flash"].to_dict()["multiplier"] == 2
     
     def test_freebuff_cli_installed_check(self):
         """cli_installed should work for freebuff-cli."""
