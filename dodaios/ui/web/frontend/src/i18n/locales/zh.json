@@ -3461,6 +3461,29 @@
         "speak_louder": "请大声一点，或提高输入增益。",
         "allow_mic_dialog": "按下测试按钮，并在 macOS 对话框中选择“允许”。",
         "allow_mic_settings": "请在 {path} 中允许麦克风访问，然后重试。"
+      },
+      "activations": {
+        "title": "近期激活记录",
+        "description": "最近的唤醒词检测记录，按时间倒序排列。标记误触发后，系统会在需要时建议开启严格模式。",
+        "refresh": "刷新",
+        "loading": "正在加载近期激活记录…",
+        "error": "无法加载近期激活记录。",
+        "empty": "暂无激活记录。",
+        "diag": "RMS {rms} · SNR {snr} · 语音 {speech} ms",
+        "marked_me": "已标记为是你",
+        "marked_not_me": "已标记为不是你",
+        "me": "是我",
+        "not_me": "不是我",
+        "suggest_strict": "已标记一次误触发。开启严格模式后，检测到唤醒词时会短暂等待你继续说话，再开启会话。",
+        "enable_strict": "开启严格模式",
+        "decision": {
+          "fired": "已唤醒",
+          "suppressed_silence": "已忽略（声音过小）",
+          "suppressed_echo": "已忽略（回声）",
+          "suppressed_no_speech": "已忽略（无语音）",
+          "suppressed_room_noise": "已忽略（环境噪音）",
+          "suppressed_no_followup": "已忽略（无后续语音）"
+        }
       }
     },
     "onboarding": {

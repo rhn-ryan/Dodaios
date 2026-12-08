@@ -3461,6 +3461,29 @@
         "speak_louder": "Habla más alto o sube la ganancia de entrada.",
         "allow_mic_dialog": "Pulsa el botón de prueba y elige Permitir en el diálogo de macOS.",
         "allow_mic_settings": "Permite el acceso al micrófono en {path} y vuelve a intentarlo."
+      },
+      "activations": {
+        "title": "Activaciones recientes",
+        "description": "Las últimas comprobaciones de la palabra de activación, las más recientes primero. Marca cualquier activación falsa para poder ofrecer el modo estricto cuando haga falta.",
+        "refresh": "Actualizar",
+        "loading": "Cargando activaciones recientes…",
+        "error": "No se pudieron cargar las activaciones recientes.",
+        "empty": "Todavía no hay activaciones.",
+        "diag": "RMS {rms} · SNR {snr} · habla {speech} ms",
+        "marked_me": "Marcado como tú",
+        "marked_not_me": "Marcado como que no eras tú",
+        "me": "Fui yo",
+        "not_me": "No fui yo",
+        "suggest_strict": "Se marcó una activación falsa. El modo estricto espera brevemente a que hables después de la palabra de activación antes de abrir una sesión.",
+        "enable_strict": "Activar modo estricto",
+        "decision": {
+          "fired": "Activado",
+          "suppressed_silence": "Ignorado (demasiado bajo)",
+          "suppressed_echo": "Ignorado (eco)",
+          "suppressed_no_speech": "Ignorado (sin habla)",
+          "suppressed_room_noise": "Ignorado (ruido ambiente)",
+          "suppressed_no_followup": "Ignorado (sin habla posterior)"
+        }
       }
     },
     "onboarding": {

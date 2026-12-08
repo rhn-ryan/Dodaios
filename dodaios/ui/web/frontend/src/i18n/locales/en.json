@@ -3461,6 +3461,29 @@
         "speak_louder": "Speak louder or raise input gain.",
         "allow_mic_dialog": "Press the test button and choose Allow in the macOS dialog.",
         "allow_mic_settings": "Allow Microphone access in {path}, then retry."
+      },
+      "activations": {
+        "title": "Recent activations",
+        "description": "The last wake-word checks, newest first. Mark any false trigger so Strict mode can be offered when needed.",
+        "refresh": "Refresh",
+        "loading": "Loading recent activations…",
+        "error": "Could not load the recent activations.",
+        "empty": "No activations yet.",
+        "diag": "rms {rms} · snr {snr} · speech {speech} ms",
+        "marked_me": "Marked as you",
+        "marked_not_me": "Marked as not you",
+        "me": "That was me",
+        "not_me": "That wasn't me",
+        "suggest_strict": "A false activation was marked. Strict mode waits briefly for you to speak after the wake word before opening a session.",
+        "enable_strict": "Turn on Strict mode",
+        "decision": {
+          "fired": "Woke up",
+          "suppressed_silence": "Ignored (too quiet)",
+          "suppressed_echo": "Ignored (echo)",
+          "suppressed_no_speech": "Ignored (no speech)",
+          "suppressed_room_noise": "Ignored (room noise)",
+          "suppressed_no_followup": "Ignored (no follow-up speech)"
+        }
       }
     },
     "onboarding": {
