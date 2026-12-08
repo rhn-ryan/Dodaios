@@ -100,7 +100,7 @@ export function KeyField({
       <div className="relative min-w-0 flex-1 sm:w-72 sm:flex-none">
         <Input
           type={reveal ? "text" : "password"}
-          autoComplete="off"
+          autoComplete="new-password"
           spellCheck={false}
           data-testid={`${testId}-input`}
           aria-label={title ?? t("providers_page.key_label")}

@@ -61,6 +61,9 @@ APP_ID = "com.dodaios.Launcher"
 APP_NAME = "Dodaios Launcher"
 DEFAULT_PORT = 47821
 
+LAUNCH_MODES = ("native", "browser", "background")
+DEFAULT_LAUNCH_MODE = "native"
+
 # FreeLLMApi — the local OpenAI-compatible router Dodaios can use as a brain.
 # The launcher manages its server too, so one click brings up both halves.
 FLA_PORT = 3001
@@ -96,6 +99,10 @@ def log_path() -> Path:
 
 def state_path() -> Path:
     return state_dir() / "launcher.json"
+
+
+def native_window_pid_path() -> Path:
+    return state_dir() / "native-window.pid"
 
 
 def frontend_built() -> bool:
@@ -266,6 +273,18 @@ class Controller:
             return data if isinstance(data, dict) else {}
         except Exception:  # noqa: BLE001 — absent/corrupt state is simply "unknown"
             return {}
+
+    def get_launch_mode(self) -> str:
+        """Return persisted launch mode, defaulting to 'native'."""
+        mode = self.read_state().get("launch_mode")
+        return mode if mode in LAUNCH_MODES else DEFAULT_LAUNCH_MODE
+
+    def set_launch_mode(self, mode: str) -> str:
+        """Validate and persist launch mode."""
+        if mode not in LAUNCH_MODES:
+            raise ValueError(f"Unsupported launch mode: {mode!r}")
+        self._write_state(launch_mode=mode)
+        return mode
 
     # -- FreeLLMApi router -------------------------------------------------
 
@@ -883,6 +902,143 @@ class Controller:
         except OSError:
             return False
 
+    @staticmethod
+    def pid_is_native_window(pid: int) -> bool:
+        """Guard against signalling a recycled pid instead of the native window."""
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return pid > 0
+        cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+        return "dodaios_native_window.py" in cmdline
+
+    def _read_native_window_pid(self) -> int | None:
+        pid_file = native_window_pid_path()
+        try:
+            if pid_file.is_file():
+                raw = pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    return int(raw)
+        except OSError:
+            pass
+        state_pid = self.read_state().get("native_window_pid")
+        return int(state_pid) if isinstance(state_pid, int) else None
+
+    def _write_native_window_pid(self, pid: int | None, url: str | None = None) -> None:
+        pid_file = native_window_pid_path()
+        try:
+            if pid is None:
+                pid_file.unlink(missing_ok=True)
+            else:
+                pid_file.write_text(f"{pid}\n", encoding="utf-8")
+        except OSError:
+            pass
+        updates: dict[str, object] = {"native_window_pid": pid}
+        if url is not None or pid is None:
+            updates["native_window_url"] = url
+        self._write_state(**updates)
+
+    @staticmethod
+    def _native_window_python() -> Path:
+        """System Python owns PyGObject/WebKit2; avoid a gi-less virtualenv."""
+        current = Path(sys.executable)
+        venv_root = PROJECT_ROOT / ".venv"
+        try:
+            in_venv = current.resolve().is_relative_to(venv_root.resolve())
+        except OSError:
+            in_venv = False
+        if not in_venv and current.is_file():
+            return current
+        sys_py = Path("/usr/bin/python3")
+        return sys_py if sys_py.is_file() else current
+
+    def _focus_or_reload_native_window(self, pid: int, *, reload: bool) -> tuple[bool, str]:
+        if reload:
+            try:
+                os.kill(pid, signal.SIGUSR1)
+            except ProcessLookupError:
+                return False, "Native window exited"
+            except OSError as exc:
+                return False, f"Could not signal native window: {exc}"
+        try:
+            subprocess.run(
+                ["wmctrl", "-a", "Dodaios"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            pass  # wmctrl is optional (X11 helper); SIGUSR1 already calls window.present()
+        return True, (
+            "Native window reloaded and focused" if reload else "Native window focused"
+        )
+
+    def launch_native_window(self, *, reload: bool = False) -> tuple[bool, str]:
+        """Launch or reuse the single WebKit2 4.1 native window subprocess."""
+        url = f"http://127.0.0.1:{self.port}"
+        state = self.read_state()
+        native_pid = self._read_native_window_pid()
+
+        if (
+            native_pid is not None
+            and self.pid_alive(native_pid)
+            and self.pid_is_native_window(native_pid)
+        ):
+            recorded_url = state.get("native_window_url")
+            if not recorded_url or recorded_url == url:
+                ok, msg = self._focus_or_reload_native_window(native_pid, reload=reload)
+                if ok:
+                    return True, msg
+            else:
+                self._signal(native_pid, signal.SIGTERM, False)
+
+        self._write_native_window_pid(None)
+
+        native_script = PROJECT_ROOT / "tools" / "dodaios_native_window.py"
+        if not native_script.is_file():
+            return False, f"Native window script not found at {native_script}"
+
+        python = self._native_window_python()
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+
+        try:
+            proc = subprocess.Popen(
+                [
+                    str(python),
+                    str(native_script),
+                    url,
+                    "--pid-file",
+                    str(native_window_pid_path()),
+                ],
+                cwd=str(PROJECT_ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            self._write_native_window_pid(proc.pid, url=url)
+            return True, f"Native window launched (pid {proc.pid})"
+        except OSError as exc:
+            return False, f"Could not launch native window: {exc}"
+
+    def open_for_launch_mode(
+        self, *, reload: bool = False, open_browser: bool = True
+    ) -> tuple[bool, str]:
+        """Open or update the UI according to the configured launch mode."""
+        mode = self.get_launch_mode()
+        if mode == "native":
+            return self.launch_native_window(reload=reload)
+        if mode == "browser":
+            if not open_browser:
+                return True, "Browser auto-open disabled"
+            ok = self.open_url()
+            return ok, "Opened in browser" if ok else "Could not open browser"
+        return True, "Running in background"
+
 
 # ---------------------------------------------------------------------------
 # Desktop-entry install (so the app is clickable, not just runnable)
@@ -1161,10 +1317,27 @@ class LauncherWindow:
         options = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=22)
         self.auto_restart_switch = Gtk.CheckButton(label="Restart if it crashes")
         self.auto_restart_switch.set_active(True)
+
+        # Launch mode selector (persisted; defaults to Native Window).
+        saved_mode = self.controller.get_launch_mode()
+        mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        mode_label = Gtk.Label(label="Launch mode:")
+        mode_label.set_valign(Gtk.Align.CENTER)
+        self.launch_mode_combo = Gtk.ComboBoxText()
+        self.launch_mode_combo.append("native", "Native Window (default)")
+        self.launch_mode_combo.append("browser", "Browser")
+        self.launch_mode_combo.append("background", "Background")
+        self.launch_mode_combo.set_active_id(saved_mode)
+        self.launch_mode_combo.connect("changed", self._on_launch_mode_changed)
+        mode_box.append(mode_label)
+        mode_box.append(self.launch_mode_combo)
+
         self.open_browser_switch = Gtk.CheckButton(label="Open browser when ready")
         self.open_browser_switch.set_active(True)
         options.append(self.auto_restart_switch)
+        options.append(mode_box)
         options.append(self.open_browser_switch)
+        self._sync_launch_mode_ui(saved_mode)
         root.append(options)
 
         # Log
@@ -1440,8 +1613,7 @@ class LauncherWindow:
                 # so a slow FLA boot can never delay or fail a Dodaios launch.
                 if self.fla_auto_switch.get_active():
                     self.controller.fla_start()
-                if self.open_browser_switch.get_active():
-                    self.controller.open_url()
+                self._open_after_start(reload=False)
                 self.detail_label.set_text(message)
             else:
                 self.detail_label.set_text(message)
@@ -1529,6 +1701,26 @@ class LauncherWindow:
     def _on_fla_auto_toggled(self, switch) -> None:
         self.controller._write_state(auto_start_fla=bool(switch.get_active()))
 
+    def _sync_launch_mode_ui(self, mode: str) -> None:
+        is_browser = mode == "browser"
+        self.open_browser_switch.set_visible(is_browser)
+        self.open_browser_switch.set_sensitive(is_browser)
+
+    def _on_launch_mode_changed(self, combo) -> None:
+        mode = combo.get_active_id()
+        if mode in LAUNCH_MODES:
+            self.controller.set_launch_mode(mode)
+            self._sync_launch_mode_ui(mode)
+
+    def _open_after_start(self, *, reload: bool) -> None:
+        open_browser = bool(self.open_browser_switch.get_active())
+        result = self.controller.open_for_launch_mode(
+            reload=reload, open_browser=open_browser
+        )
+        ok = result[0] if isinstance(result, tuple) else bool(result)
+        if ok:
+            self.window.minimize()
+
     def _on_stop(self, _button=None) -> None:
         if self.busy:
             return
@@ -1564,8 +1756,7 @@ class LauncherWindow:
             self._end_busy()
             if ok:
                 self._notify("Dodaios restarted", self.controller.status().url)
-                if self.open_browser_switch.get_active():
-                    self.controller.open_url()
+                self._open_after_start(reload=True)
             else:
                 self.detail_label.set_text(message)
                 self._show_error("Restart failed", message)

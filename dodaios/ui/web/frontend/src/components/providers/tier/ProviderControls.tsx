@@ -287,6 +287,7 @@ export function BaseUrlField({
           type="url"
           aria-label={t("apikeys_base_url.label")}
           data-testid="provider-base-url-input"
+          autoComplete="off"
           value={value}
           onChange={(e) => setValue(e.target.value)}
           placeholder={

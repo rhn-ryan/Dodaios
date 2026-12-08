@@ -125,7 +125,7 @@ export function KeyField({
       <div className="flex items-center gap-row">
         <Input
           type="password"
-          autoComplete="off"
+          autoComplete="new-password"
           spellCheck={false}
           value={value}
           onChange={(event) => {
