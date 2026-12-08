@@ -3461,6 +3461,29 @@
         "speak_louder": "Sprich lauter oder erhöhe die Eingangsverstärkung.",
         "allow_mic_dialog": "Drück die Test-Schaltfläche und wähle im macOS-Dialog „Erlauben“.",
         "allow_mic_settings": "Erlaube den Mikrofonzugriff unter {path} und versuch es dann erneut."
+      },
+      "activations": {
+        "title": "Letzte Aktivierungen",
+        "description": "Die letzten Wake-Word-Prüfungen, neueste zuerst. Markiere Fehlauslösungen, damit bei Bedarf der strenge Modus angeboten werden kann.",
+        "refresh": "Aktualisieren",
+        "loading": "Letzte Aktivierungen werden geladen…",
+        "error": "Die letzten Aktivierungen konnten nicht geladen werden.",
+        "empty": "Noch keine Aktivierungen.",
+        "diag": "RMS {rms} · SNR {snr} · Sprache {speech} ms",
+        "marked_me": "Als du markiert",
+        "marked_not_me": "Als nicht du markiert",
+        "me": "Das war ich",
+        "not_me": "Das war ich nicht",
+        "suggest_strict": "Eine Fehlauslösung wurde markiert. Der strenge Modus wartet nach dem Wake-Word kurz darauf, dass du weitersprichst, bevor eine Sitzung geöffnet wird.",
+        "enable_strict": "Strengen Modus aktivieren",
+        "decision": {
+          "fired": "Aufgewacht",
+          "suppressed_silence": "Ignoriert (zu leise)",
+          "suppressed_echo": "Ignoriert (Echo)",
+          "suppressed_no_speech": "Ignoriert (keine Sprache)",
+          "suppressed_room_noise": "Ignoriert (Raumgeräusch)",
+          "suppressed_no_followup": "Ignoriert (keine nachfolgende Sprache)"
+        }
       }
     },
     "onboarding": {
