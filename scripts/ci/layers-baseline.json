@@ -92,6 +92,7 @@
   "dodaios.plugins.brain.codex -> dodaios.codex_app_server [B: a plugin may import only core/platform/i18n]",
   "dodaios.plugins.brain.codex -> dodaios.codex_auth [B: a plugin may import only core/platform/i18n]",
   "dodaios.plugins.brain.deepseek -> dodaios.brain [B: a plugin may import only core/platform/i18n]",
+  "dodaios.plugins.brain.freellmapi -> dodaios.brain [B: a plugin may import only core/platform/i18n]",
   "dodaios.plugins.brain.litellm -> dodaios.brain [B: a plugin may import only core/platform/i18n]",
   "dodaios.plugins.brain.local_openai -> dodaios.brain [B: a plugin may import only core/platform/i18n]",
   "dodaios.plugins.brain.ollama -> dodaios.brain [B: a plugin may import only core/platform/i18n]",
