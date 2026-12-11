@@ -146,7 +146,7 @@ The user's open pull requests on GitHub across their repositories, and the ones 
 Switch the ACTIVE main brain (LLM) provider, e.g. from openai to claude-api. Reversible; validated against the provider catalog and stored credentials.
 
 - **Endpoint:** `POST /api/brain/switch`
-- **Arguments:** `provider` (one of: chatgpt-web, claude-api, deepseek, freellmapi, gemini, grok, litellm, local-openai, nvidia, ollama, openai, openrouter, vertex; required); `persist` (boolean; optional)
+- **Arguments:** `provider` (one of: claude-api, deepseek, freellmapi, gemini, grok, litellm, local-openai, nvidia, ollama, openai, openrouter, vertex; required); `persist` (boolean; optional)
 - **Requires confirmation:** no
 - **Desktop UI section:** `apikeys`
 - **Voice example (EN):** "switch the brain provider to claude"
@@ -196,7 +196,7 @@ Select the Ollama brain and speech model for the managed local realtime server, 
 Switch the dedicated Computer-Use planner provider (screen control), decoupled from the main brain.
 
 - **Endpoint:** `POST /api/computer-use/switch`
-- **Arguments:** `provider` (one of: antigravity, chatgpt-web, claude-api, claude-cli, codex, deepseek, freellmapi, gemini, grok, grok-build, litellm, local-openai, nvidia, ollama, openai, opencode, openrouter, vertex; required); `persist` (boolean; optional)
+- **Arguments:** `provider` (one of: antigravity, claude-api, claude-cli, codex, deepseek, freellmapi, gemini, grok, grok-build, litellm, local-openai, nvidia, ollama, openai, opencode, openrouter, vertex; required); `persist` (boolean; optional)
 - **Requires confirmation:** no
 - **Desktop UI section:** `apikeys`
 - **Voice example (EN):** "switch the computer use provider to gemini"
@@ -206,7 +206,7 @@ Switch the dedicated Computer-Use planner provider (screen control), decoupled f
 Switch the provider used for new missions (e.g. codex to openai). The next mission uses the new provider.
 
 - **Endpoint:** `POST /api/jarvis-agent/switch`
-- **Arguments:** `provider` (one of: antigravity, chatgpt-web, claude-api, claude-cli, codex, deepseek, freellmapi, gemini, grok, grok-build, litellm, local-openai, nvidia, ollama, openai, opencode, openrouter, vertex; required); `persist` (boolean; optional)
+- **Arguments:** `provider` (one of: antigravity, claude-api, claude-cli, codex, deepseek, freellmapi, gemini, grok, grok-build, litellm, local-openai, nvidia, ollama, openai, opencode, openrouter, vertex; required); `persist` (boolean; optional)
 - **Requires confirmation:** no
 - **Desktop UI section:** `agents`
 - **Voice example (EN):** "switch the agent provider to openai"
@@ -226,7 +226,7 @@ List all configured providers and which ones are active.
 Test connectivity and authentication for one provider.
 
 - **Endpoint:** `POST /api/providers/{provider_id}/test`
-- **Arguments:** `provider_id` (one of: antigravity, cartesia, chatgpt-web, claude-api, claude-cli, codex, deepseek, elevenlabs, faster-whisper, freellmapi, gemini, gemini-api, gemini-flash-tts, gemini-live, gemini-polish, grok, grok-build, grok-realtime, grok-voice, groq-api, groq-polish, inworld, litellm, local-openai, local-realtime, local-voice, nemotron-local, nvidia, ollama, ollama-polish, openai, openai-api, openai-live, openai-live-subscription, openai-polish, opencode, openrouter, openrouter-polish, openrouter-stt, openrouter-tts, parakeet-local, piper-local, vertex, vertex-live, vertex-stt, vertex-tts; required)
+- **Arguments:** `provider_id` (one of: antigravity, cartesia, claude-api, claude-cli, codex, deepseek, elevenlabs, faster-whisper, freellmapi, gemini, gemini-api, gemini-flash-tts, gemini-live, gemini-polish, grok, grok-build, grok-realtime, grok-voice, groq-api, groq-polish, inworld, litellm, local-openai, local-realtime, local-voice, nemotron-local, nvidia, ollama, ollama-polish, openai, openai-api, openai-live, openai-live-subscription, openai-polish, opencode, openrouter, openrouter-polish, openrouter-stt, openrouter-tts, parakeet-local, piper-local, vertex, vertex-live, vertex-stt, vertex-tts; required)
 - **Requires confirmation:** no
 - **Desktop UI section:** `apikeys`
 - **Voice example (EN):** "test the openai provider"
@@ -586,7 +586,7 @@ Give ONE task to coding terminals — existing ones, brand-new ones, or both —
 Open bare coding terminal panes in the open workspace, without work: only when the user asks for terminals ('open two more Codex terminals'). A new agent meant to do something is workspace-orchestrate create instead. Pass count, and agent only when the user named one; omitted, the panes run what the last pane runs. Call-signs (T1, T2, ...) are assigned by the workspace: address the panes by the reply's names. If 'capped' is true the workspace maximum cut the request short: say how many opened.
 
 - **Endpoint:** `POST /api/agentic-ide/terminals/batch`
-- **Arguments:** `count` (integer; required); `agent` (one of: antigravity, claude, codex, cursor, deepseek-harness, devin, glm, grok-build, kimi, opencode; optional)
+- **Arguments:** `count` (integer; required); `agent` (one of: antigravity, claude, codex, cursor, deepseek-harness, devin, freebuff, glm, grok-build, kimi, opencode; optional)
 - **Requires confirmation:** no
 - **Desktop UI section:** `agentic-ide`
 - **Voice example (EN):** "spawn five new claude code terminals"
@@ -616,7 +616,7 @@ Rearrange the grid: put one open terminal at another's place; nothing starts or 
 Stop and remove every terminal of one coding CLI in the front workspace. Use only when the user explicitly asks to close all Claude Code or all Codex terminals; this is destructive and requires confirmation.
 
 - **Endpoint:** `DELETE /api/agentic-ide/terminals/agent/{agent}`
-- **Arguments:** `agent` (one of: antigravity, claude, codex, cursor, deepseek-harness, devin, glm, grok-build, kimi, opencode; required)
+- **Arguments:** `agent` (one of: antigravity, claude, codex, cursor, deepseek-harness, devin, freebuff, glm, grok-build, kimi, opencode; required)
 - **Requires confirmation:** yes
 - **Desktop UI section:** `agentic-ide`
 - **Voice example (EN):** "close all codex terminals"

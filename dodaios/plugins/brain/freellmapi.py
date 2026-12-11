@@ -68,7 +68,7 @@ class FreeLLMAPIBrain(LocalOpenAIBrain):
                 self.supports_vision = (
                     model_capabilities(self.name, self._model)["vision"] is True
                 )
-            except Exception:  # noqa: BLE001 — a probe must never break construction
+            except Exception:  # broad-except: a probe must never break construction
                 log.debug("freellmapi: vision capability probe failed — staying blind")
 
     def _resolve_root(self) -> str:
