@@ -42,8 +42,9 @@ _NO_BASE_URL_HELP = (
 )
 
 _NO_KEY_HELP = (
-    "FreeLLMApi needs its unified API key — open the FreeLLMApi dashboard, copy "
-    "the key from the Keys page header, and paste it on this card."
+    "FreeLLMApi needs its unified API key — open the FreeLLMApi dashboard (http://127.0.0.1:3001), "
+    "copy the key from the Keys page header, and paste it on this card. "
+    "The key must be the UNIFIED API KEY (not a provider-specific key). Regenerate it in the dashboard if it stopped working."
 )
 
 
@@ -85,6 +86,13 @@ class FreeLLMAPIBrain(LocalOpenAIBrain):
             )
             if not self._credential:
                 raise RuntimeError(_NO_KEY_HELP)
+            # Validate key format — FLA unified keys typically start with "fla-" or "sk-"
+            if self._credential and not self._credential.startswith(("fla-", "sk-")):
+                log.warning(
+                    "freellmapi: key doesn't look like a standard FLA unified key "
+                    "(expected prefix 'fla-' or 'sk-'). If you get 401, regenerate the "
+                    "key in the FLA dashboard (http://127.0.0.1:3001) → Keys page."
+                )
         return self._server_root
 
 
