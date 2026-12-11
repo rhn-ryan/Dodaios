@@ -29,7 +29,7 @@ router = APIRouter()
 
 @router.put("/selection", summary="Remember the model for new Dodaios chats and agents")
 def save_chat_selection(body: ChatSelectionBody, request: Request) -> dict[str, str]:
-    from dodaios.agent_chat.store import ChatSelection, SmartMode, _smart_mode_from
+    from dodaios.agent_chat.store import ChatSelection, smart_mode_from
 
     provider = body.provider.strip().lower()
     if not offers("jarvis", provider):
@@ -42,7 +42,7 @@ def save_chat_selection(body: ChatSelectionBody, request: Request) -> dict[str, 
         row = provider_row(provider)
         if account is None or row is None or account.platform != row.agent:
             raise HTTPException(400, "This subscription account does not belong to the provider")
-    smart_mode = _smart_mode_from(body.smart_mode)
+    smart_mode = smart_mode_from(body.smart_mode)
     selection = ChatSelection(
         provider,
         body.model.strip(),

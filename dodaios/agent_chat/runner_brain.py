@@ -204,6 +204,32 @@ def _tool_record(calls: list[dict[str, str]], result_chars: int) -> str:
 # ----------------------------------------------------------------- override
 
 
+async def _saved_smart_mode(handle: Any, session: AgentChatSession, turn_id: str) -> Any:
+    """The Jarvis chat's saved smart mode, or ``None`` for the manual pick.
+
+    One small SQLite read, off the loop. Only a non-manual mode comes back —
+    ``None`` means "use the session's explicit model", which is every turn on
+    the other surfaces and every chat that never asked for smart selection.
+    """
+    if session.surface != "jarvis":
+        return None
+    from dodaios.agent_chat.store import SmartMode
+
+    try:
+        chat_service = getattr(handle, "control_service", None)
+        saved = (
+            await asyncio.to_thread(chat_service.store.chat_selection)
+            if chat_service is not None
+            else None
+        )
+    except Exception:  # noqa: BLE001 — a failed read keeps the manual pick
+        log.debug("brain chat turn %s: smart mode read failed", turn_id, exc_info=True)
+        return None
+    if saved is not None and saved.smart_mode is not SmartMode.MANUAL:
+        return saved.smart_mode
+    return None
+
+
 def build_override(
     session: AgentChatSession,
     brain: Any,
@@ -670,23 +696,6 @@ async def run_brain_turn(
         except ValueError as exc:
             await finish("error", {}, str(exc))
             return
-    # Smart model selection: read the Jarvis chat's saved mode (one small
-    # SQLite read, off the loop) and let it pick this turn's model.
-    smart_mode = None
-    if session.surface == "jarvis":
-        from dodaios.agent_chat.store import SmartMode
-
-        try:
-            chat_service = getattr(handle, "control_service", None)
-            saved = (
-                await asyncio.to_thread(chat_service.store.chat_selection)
-                if chat_service is not None
-                else None
-            )
-            if saved is not None and saved.smart_mode is not SmartMode.MANUAL:
-                smart_mode = saved.smart_mode
-        except Exception:  # noqa: BLE001 — a failed read keeps the manual pick
-            log.debug("brain chat turn %s: smart mode read failed", turn_id, exc_info=True)
     override = build_override(
         session,
         brain,
@@ -695,7 +704,7 @@ async def run_brain_turn(
         ref=ref,
         kit_tools=kit_tools,
         system_extra=system_extra,
-        smart_mode=smart_mode,
+        smart_mode=await _saved_smart_mode(handle, session, turn_id),
         task_text=text,
     )
     if session.surface == "jarvis" and _speaks_as_lead(session.session_id):

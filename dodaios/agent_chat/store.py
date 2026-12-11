@@ -64,13 +64,16 @@ class SmartMode(Enum):
         }[self]
 
 
-def _smart_mode_from(value: Any) -> SmartMode:
+def smart_mode_from(value: Any) -> SmartMode:
     """The persisted mode string as a :class:`SmartMode`; anything unknown is MANUAL."""
     if isinstance(value, SmartMode):
         return value
     try:
         return SmartMode(str(value or "").strip().lower())
     except ValueError:
+        # smart-model-selection: an unreadable persisted mode degrades to the
+        # pre-smart-mode behaviour (explicit pick), never fails the read.
+        log.warning("chat selection: unknown smart_mode %r — using manual", value)
         return SmartMode.MANUAL
 
 _SCHEMA = """
@@ -470,7 +473,7 @@ class AgentChatStore:
         keys = ("provider", "model", "effort", "account_id")
         return ChatSelection(
             **{key: row[key] for key in keys},
-            smart_mode=_smart_mode_from(row["smart_mode"] if "smart_mode" in row.keys() else ""),
+            smart_mode=smart_mode_from(row["smart_mode"] if "smart_mode" in row.keys() else ""),
         )
 
     def save_chat_selection(self, selection: ChatSelection) -> None:
