@@ -18,6 +18,10 @@ class ChatSelectionBody(BaseModel):
     model: str = ""
     effort: str = ""
     account_id: str = ""
+    #: How the model is picked: "manual" = this exact model, "intelligent" /
+    #: "fastest" / "balanced" = the runner auto-selects per turn. The default
+    #: keeps the pre-smart-mode behaviour byte-identical.
+    smart_mode: Literal["manual", "intelligent", "fastest", "balanced"] = "manual"
 
 
 class VoiceChatBody(BaseModel):

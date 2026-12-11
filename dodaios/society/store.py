@@ -139,6 +139,13 @@ class SocietyStore:
                 "ALTER TABLE society_agents ADD COLUMN account_id TEXT NOT NULL DEFAULT ''"
             )
             log.info("society store: migration applied — added account_id")
+        if "smart_mode" not in existing:
+            # How the agent's model is picked: 'manual' = the saved model id,
+            # which is every agent from before the column.
+            await self.conn.execute(
+                "ALTER TABLE society_agents ADD COLUMN smart_mode TEXT NOT NULL DEFAULT 'manual'"
+            )
+            log.info("society store: migration applied — added smart_mode")
         if "browser_mode" not in existing:
             await self.conn.execute(
                 "ALTER TABLE society_agents ADD COLUMN browser_mode TEXT NOT NULL "

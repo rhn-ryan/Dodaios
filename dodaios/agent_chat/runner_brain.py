@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     from dodaios.agent_chat.runner_api import TurnHandle
-    from dodaios.agent_chat.store import AgentChatSession
+    from dodaios.agent_chat.store import AgentChatSession, ChatSelection, SmartMode
 
 log = logging.getLogger(__name__)
 
@@ -204,6 +204,32 @@ def _tool_record(calls: list[dict[str, str]], result_chars: int) -> str:
 # ----------------------------------------------------------------- override
 
 
+async def _saved_smart_mode(handle: Any, session: AgentChatSession, turn_id: str) -> Any:
+    """The Jarvis chat's saved smart mode, or ``None`` for the manual pick.
+
+    One small SQLite read, off the loop. Only a non-manual mode comes back —
+    ``None`` means "use the session's explicit model", which is every turn on
+    the other surfaces and every chat that never asked for smart selection.
+    """
+    if session.surface != "jarvis":
+        return None
+    from dodaios.agent_chat.store import SmartMode
+
+    try:
+        chat_service = getattr(handle, "control_service", None)
+        saved = (
+            await asyncio.to_thread(chat_service.store.chat_selection)
+            if chat_service is not None
+            else None
+        )
+    except Exception:  # broad-except: a failed read keeps the manual pick
+        log.debug("brain chat turn %s: smart mode read failed", turn_id, exc_info=True)
+        return None
+    if saved is not None and saved.smart_mode is not SmartMode.MANUAL:
+        return saved.smart_mode
+    return None
+
+
 def build_override(
     session: AgentChatSession,
     brain: Any,
@@ -213,6 +239,9 @@ def build_override(
     ref: str,
     kit_tools: Mapping[str, Tool] | None = None,
     system_extra: str = "",
+    # Smart selection context (optional, only for Jarvis surface with non-manual smart_mode):
+    smart_mode: "SmartMode | None" = None,
+    task_text: str = "",
 ) -> TurnOverride:
     """The pick for this turn: the session's provider / model / effort, the
     surface's hands (its kit's tools, else the folder's), and the tool context
@@ -220,6 +249,23 @@ def build_override(
     kit = kit_for(session.surface)
     provider = session.provider
     model = (session.model or "").strip() or _default_model(brain, provider)
+
+    # Smart model selection for Jarvis surface with a non-manual mode
+    if smart_mode is not None and smart_mode is not SmartMode.MANUAL and provider:
+        from dodaios.agent_chat.smart_selection import resolve_model
+
+        resolved = resolve_model(
+            ChatSelection(
+                provider=provider,
+                model=model,
+                effort=session.effort,
+                account_id=session.account_id,
+                smart_mode=smart_mode,
+            ),
+            task=task_text,
+        )
+        if resolved:
+            model = resolved
     effort = normalize_effort(provider, session.effort)
     reasoning_effort: ReasoningEffort | None = (
         effort if effort in _EFFORTS else None  # type: ignore[assignment]
@@ -658,6 +704,8 @@ async def run_brain_turn(
         ref=ref,
         kit_tools=kit_tools,
         system_extra=system_extra,
+        smart_mode=await _saved_smart_mode(handle, session, turn_id),
+        task_text=text,
     )
     if session.surface == "jarvis" and _speaks_as_lead(session.session_id):
         # The lead conversation, and a side thread of it, get the lead doctrine
