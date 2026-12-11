@@ -37,6 +37,7 @@ import threading
 import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any, Final
 
@@ -44,6 +45,33 @@ from dodaios.agent_chat.events import CLEARED_KIND, is_transient, now_ms, shown_
 from dodaios.agent_chat.permissions import PLAN_MODES as _PLAN_MODES
 
 log = logging.getLogger(__name__)
+
+
+class SmartMode(Enum):
+    """How the chat model is selected."""
+
+    MANUAL = "manual"          # Explicit provider/model picked by user
+    INTELLIGENT = "intelligent"  # Auto-pick best model for task type
+    FASTEST = "fastest"        # Prefer router-tier (lowest latency)
+    BALANCED = "balanced"      # Auto with fallback chain (current behavior)
+
+    def label(self) -> str:
+        return {
+            SmartMode.MANUAL: "Manual",
+            SmartMode.INTELLIGENT: "Intelligent",
+            SmartMode.FASTEST: "Fastest",
+            SmartMode.BALANCED: "Balanced",
+        }[self]
+
+
+def _smart_mode_from(value: Any) -> SmartMode:
+    """The persisted mode string as a :class:`SmartMode`; anything unknown is MANUAL."""
+    if isinstance(value, SmartMode):
+        return value
+    try:
+        return SmartMode(str(value or "").strip().lower())
+    except ValueError:
+        return SmartMode.MANUAL
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS agent_chat_sessions (
@@ -96,7 +124,8 @@ CREATE TABLE IF NOT EXISTS jarvis_chat_selection (
     provider    TEXT NOT NULL,
     model       TEXT NOT NULL DEFAULT '',
     effort      TEXT NOT NULL DEFAULT '',
-    account_id  TEXT NOT NULL DEFAULT ''
+    account_id  TEXT NOT NULL DEFAULT '',
+    smart_mode  TEXT NOT NULL DEFAULT 'manual'
 );
 -- Restart durability: what the person decided or is waiting for must outlive
 -- the process. "Always allow" choices and narrow rules, per chat and per kind
@@ -216,9 +245,12 @@ class ChatSelection:
     model: str = ""
     effort: str = ""
     account_id: str = ""
+    smart_mode: SmartMode = SmartMode.MANUAL
 
-    def to_dict(self) -> dict[str, str]:
-        return asdict(self)
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["smart_mode"] = self.smart_mode.value
+        return d
 
 
 @dataclass(slots=True)
@@ -398,6 +430,17 @@ class AgentChatStore:
             self._conn.execute(
                 "ALTER TABLE agent_chat_sessions ADD COLUMN cleared_seq INTEGER NOT NULL DEFAULT 0"
             )
+        selection_have = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(jarvis_chat_selection)").fetchall()
+        }
+        if selection_have and "smart_mode" not in selection_have:
+            # How the chat model is picked; 'manual' = an explicit pick, which is
+            # every selection from before the column.
+            self._conn.execute(
+                "ALTER TABLE jarvis_chat_selection ADD COLUMN smart_mode "
+                "TEXT NOT NULL DEFAULT 'manual'"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -424,8 +467,10 @@ class AgentChatStore:
                         break
         if row is None:
             return None
+        keys = ("provider", "model", "effort", "account_id")
         return ChatSelection(
-            **{key: row[key] for key in ("provider", "model", "effort", "account_id")}
+            **{key: row[key] for key in keys},
+            smart_mode=_smart_mode_from(row["smart_mode"] if "smart_mode" in row.keys() else ""),
         )
 
     def save_chat_selection(self, selection: ChatSelection) -> None:
@@ -433,11 +478,18 @@ class AgentChatStore:
             raise ValueError("A chat selection needs a provider")
         with self._lock:
             self._conn.execute(
-                "INSERT INTO jarvis_chat_selection (id, provider, model, effort, account_id) "
-                "VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                "INSERT INTO jarvis_chat_selection (id, provider, model, effort, account_id, "
+                "smart_mode) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
                 "provider=excluded.provider, model=excluded.model, "
-                "effort=excluded.effort, account_id=excluded.account_id",
-                (selection.provider, selection.model, selection.effort, selection.account_id),
+                "effort=excluded.effort, account_id=excluded.account_id, "
+                "smart_mode=excluded.smart_mode",
+                (
+                    selection.provider,
+                    selection.model,
+                    selection.effort,
+                    selection.account_id,
+                    selection.smart_mode.value,
+                ),
             )
             self._conn.commit()
 

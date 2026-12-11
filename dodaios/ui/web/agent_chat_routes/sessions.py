@@ -228,10 +228,16 @@ def create_session(body: CreateSessionBody, request: Request) -> dict[str, Any]:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if lead is not None:
-            from dodaios.agent_chat.store import ChatSelection
+            from dodaios.agent_chat.store import ChatSelection, SmartMode
 
             svc.store.save_chat_selection(
-                ChatSelection(lead.provider, lead.model, lead.effort, lead.account_id)
+                ChatSelection(
+                    lead.provider,
+                    lead.model,
+                    lead.effort,
+                    lead.account_id,
+                    smart_mode=SmartMode.MANUAL,
+                )
             )
             d = lead.to_dict()
             d["running"] = svc.is_running(lead.session_id)
@@ -279,10 +285,16 @@ def create_session(body: CreateSessionBody, request: Request) -> dict[str, Any]:
     if vendor:
         session = svc.store.update_session(session.session_id, vendor_session=vendor) or session
     if session.surface == "jarvis":
-        from dodaios.agent_chat.store import ChatSelection
+        from dodaios.agent_chat.store import ChatSelection, SmartMode
 
         svc.store.save_chat_selection(
-            ChatSelection(session.provider, session.model, session.effort, session.account_id)
+            ChatSelection(
+                session.provider,
+                session.model,
+                session.effort,
+                session.account_id,
+                smart_mode=SmartMode.MANUAL,
+            )
         )
     d = session.to_dict()
     d["running"] = False
