@@ -72,7 +72,7 @@ def _available(model: str) -> bool:
         from dodaios.agent_chat import model_fallback
 
         return model_fallback.is_available("api", "", model)
-    except Exception:  # noqa: BLE001 — a health read never breaks a turn
+    except Exception:  # broad-except: a health read never breaks a turn
         return True
 
 
@@ -86,7 +86,7 @@ def _catalog_models(provider: str) -> tuple[str, ...]:
 
         models = filter_brain_models(asyncio.get_event_loop().run_until_complete(result).models)
         return tuple(m.id for m in sort_models(provider, models))
-    except Exception:  # noqa: BLE001 — no catalog means "no alternatives known"
+    except Exception:  # broad-except: no catalog means "no alternatives known"
         log.debug("smart_selection: no cached catalog for %s", provider)
         return ()
 

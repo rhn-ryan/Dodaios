@@ -222,7 +222,7 @@ async def _saved_smart_mode(handle: Any, session: AgentChatSession, turn_id: str
             if chat_service is not None
             else None
         )
-    except Exception:  # noqa: BLE001 — a failed read keeps the manual pick
+    except Exception:  # broad-except: a failed read keeps the manual pick
         log.debug("brain chat turn %s: smart mode read failed", turn_id, exc_info=True)
         return None
     if saved is not None and saved.smart_mode is not SmartMode.MANUAL:
