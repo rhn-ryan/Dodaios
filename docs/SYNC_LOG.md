@@ -4,13 +4,14 @@ This fork (`rhn-ryan/Dodaios`) tracks the original project (`Dodaios/Dodaios`)
 as `upstream`. Each row records one sync: the upstream range pulled, conflicts
 resolved, and decisions made. Keep entries short; link to commits/tags.
 
-## How to sync (see docs/PROJECT_PLAN.md / AGENTS.md)
-1. `git fetch upstream`
-2. Review: `git log upstream/main --oneline -20`
-3. `git checkout -b sync/upstream-YYYYMMDD main`
-4. `git merge upstream/main` — resolve conflicts, prefer keeping BOTH sides
-5. Run tests + `npm run build`
-6. Merge to main, push, tag `sync-YYYYMMDD`
+## How to sync (see docs/FORK_CONTEXT.md and AGENTS.md)
+1. Read `docs/FORK_CONTEXT.md` first so all fork features, changed files, and invariants are known.
+2. `git fetch upstream`
+3. Review: `git log upstream/main --oneline -20`
+4. `git checkout -b sync/upstream-YYYYMMDD main`
+5. `git merge upstream/main` — resolve conflicts, prefer keeping BOTH sides and preserving invariants in `docs/FORK_CONTEXT.md`
+6. Run tests + `npm run build`
+7. Update `docs/FORK_CONTEXT.md` and this log, merge to main, push, tag `sync-YYYYMMDD`
 
 ## Log
 
