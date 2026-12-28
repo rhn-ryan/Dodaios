@@ -7,10 +7,11 @@ import { useEventStore } from "@/store/events";
 /**
  * Whether the running call's microphone is off, shared by every control
  * that shows it (the composer's switch, the call window's status line).
- * `flipped` marks a flip made during this call: its answer wins over a read
- * that started earlier and lands later.
+ * `seq` orders reads and flips so an earlier answer never overwrites a
+ * newer toggle made during rapid mute/unmute clicks.
  */
-const useMuteStore = create<{ muted: boolean; flipped: boolean }>(() => ({ muted: false, flipped: false }));
+const useMuteStore = create<{ muted: boolean; seq: number }>(() => ({ muted: false, seq: 0 }));
+let pendingToggle: Promise<void> = Promise.resolve();
 
 /**
  * The running call's microphone switch (GET/POST /api/voice/mic-mute).
@@ -24,14 +25,13 @@ export function useCallMute(live: boolean): { muted: boolean; toggleMute: () => 
 
   useEffect(() => {
     if (!live) return;
-    // A call (or a control showing up during one) starts from the host's word.
-    useMuteStore.setState({ flipped: false });
+    const readSeq = useMuteStore.getState().seq;
     let alive = true;
     void fetch("/api/voice/mic-mute")
       .then((r) => (r.ok ? r.json() : null))
       .then(
         (body: { muted?: boolean } | null) => {
-          if (alive && !useMuteStore.getState().flipped && typeof body?.muted === "boolean") {
+          if (alive && useMuteStore.getState().seq === readSeq && typeof body?.muted === "boolean") {
             useMuteStore.setState({ muted: body.muted });
           }
         },
@@ -43,14 +43,20 @@ export function useCallMute(live: boolean): { muted: boolean; toggleMute: () => 
   }, [live]);
 
   const toggleMute = useCallback(() => {
-    useMuteStore.setState({ flipped: true });
-    void fetch("/api/voice/mic-mute", { method: "POST" })
-      .then(async (r) => {
+    const seq = useMuteStore.getState().seq + 1;
+    useMuteStore.setState({ seq });
+    pendingToggle = pendingToggle.then(async () => {
+      try {
+        const r = await fetch("/api/voice/mic-mute", { method: "POST" });
         if (!r.ok) throw new Error(String(r.status));
         const body = (await r.json()) as { muted?: boolean };
-        useMuteStore.setState({ muted: Boolean(body.muted) });
-      })
-      .catch(() => pushToast("error", t("home.call.mute_failed")));
+        if (typeof body?.muted === "boolean" && useMuteStore.getState().seq === seq) {
+          useMuteStore.setState({ muted: body.muted });
+        }
+      } catch {
+        pushToast("error", t("home.call.mute_failed"));
+      }
+    });
   }, [pushToast, t]);
 
   return { muted, toggleMute };

@@ -735,3 +735,174 @@ async def test_realtime_socket_drop_flushes_pending_turn_to_session_store(
         assert provider.session is not None and provider.session.closed is True
     finally:
         store.close()
+
+
+async def test_failure_sends_provider_error_before_end_and_skips_send_after_close() -> None:
+    events: list[str] = []
+
+    class _SendingOnEndSession(_RecSession):
+        is_realtime = True
+        failed = True
+        failure_detail = "provider stream ended"
+
+        def __init__(self, send_json) -> None:
+            super().__init__()
+            self._send_json = send_json
+
+        async def end(self, reason: str = "") -> None:
+            events.append("session.end")
+            self.ended = True
+            await self._send_json({"type": "audio_closed"})
+
+    class _StrictWS(_FakeWS):
+        async def send_json(self, m) -> None:
+            if self.closed is not None:
+                raise RuntimeError(
+                    "Unexpected ASGI message 'websocket.send', after sending 'websocket.close'"
+                )
+            events.append(f"send:{m.get('type')}")
+            self.sent_json.append(m)
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            if self.closed is not None:
+                raise RuntimeError(
+                    "Unexpected ASGI message 'websocket.close', after sending 'websocket.close'"
+                )
+            events.append(f"close:{code}")
+            self.closed = (code, reason)
+
+    holder: list[_SendingOnEndSession] = []
+    state = _state(None)
+    state.test_session_factory = lambda **kw: (
+        holder.append(_SendingOnEndSession(kw["send_json"])) or holder[0]
+    )
+    ws = _StrictWS(
+        [
+            {"type": "websocket.receive", "bytes": b"\x01\x00"},
+            {"type": "websocket.disconnect", "code": 1000},
+        ],
+        state=state,
+    )
+
+    await browser_voice_ws(ws)
+
+    assert holder[0].ended is True
+    assert ws.closed == (1011, "realtime voice failed")
+    assert events.index("send:provider_error") < events.index("session.end")
+    assert events.count("close:1011") == 1
+
+
+async def test_sender_failure_drains_queue_without_waiting_full_timeout(
+    monkeypatch, caplog
+) -> None:
+    monkeypatch.setattr(route_mod, "_AUDIO_QUEUE_MAX_FRAMES", 4)
+    monkeypatch.setattr(route_mod, "_AUDIO_DRAIN_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(route_mod, "_TRANSPORT_SEND_TIMEOUT_S", 0.1)
+
+    class _TimeoutSession(_RecSession):
+        async def handle_audio_frame(self, data: bytes) -> None:
+            await asyncio.sleep(5.0)
+
+    session = _TimeoutSession()
+    ws = _FakeWS(
+        [{"type": "websocket.receive", "bytes": bytes([i, 0])} for i in range(6)]
+        + [{"type": "websocket.disconnect", "code": 1000}],
+        state=_state(session),
+    )
+
+    with caplog.at_level("WARNING", logger="dodaios.browser_voice.route"):
+        await asyncio.wait_for(browser_voice_ws(ws), timeout=1.0)
+
+    assert session.ended is True
+    # Peer already sent websocket.disconnect, so close() is skipped cleanly.
+    assert ws.closed is None
+    assert "TimeoutError" in caplog.text
+    assert "dropped 3 queued frames after sender stopped" in caplog.text
+
+
+async def test_sender_timeout_on_open_socket_closes_with_1011(monkeypatch) -> None:
+    monkeypatch.setattr(route_mod, "_AUDIO_QUEUE_MAX_FRAMES", 4)
+    monkeypatch.setattr(route_mod, "_AUDIO_DRAIN_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(route_mod, "_TRANSPORT_SEND_TIMEOUT_S", 0.1)
+
+    class _TimeoutSession(_RecSession):
+        async def handle_audio_frame(self, data: bytes) -> None:
+            await asyncio.sleep(5.0)
+
+    session = _TimeoutSession()
+    ws = _QueueWS(
+        [{"type": "websocket.receive", "bytes": bytes([i, 0])} for i in range(2)],
+        state=_state(session),
+    )
+    route_task = asyncio.create_task(browser_voice_ws(ws))
+    await _wait_for_json(ws, "provider_error")
+    ws.feed({"type": "websocket.disconnect", "code": 1000})
+    await asyncio.wait_for(route_task, timeout=1.0)
+
+    assert session.ended is True
+    assert ws.closed == (1011, "realtime voice failed")
+
+
+async def test_disconnect_skips_session_end_send_on_closed_socket() -> None:
+    class _EndSendsClosed(_RecSession):
+        def __init__(self, send_json) -> None:
+            super().__init__()
+            self._send_json = send_json
+
+        async def end(self, reason: str = "") -> None:
+            self.ended = True
+            await self._send_json({"type": "audio_closed"})
+
+    class _NoSendAfterDisconnectWS(_FakeWS):
+        async def send_json(self, m) -> None:
+            if not self._incoming and m.get("type") == "audio_closed":
+                raise RuntimeError(
+                    "Unexpected ASGI message 'websocket.send', after sending 'websocket.close'"
+                )
+            self.sent_json.append(m)
+
+    holder: list[_EndSendsClosed] = []
+    state = _state(None)
+    state.test_session_factory = lambda **kw: (
+        holder.append(_EndSendsClosed(kw["send_json"])) or holder[0]
+    )
+    ws = _NoSendAfterDisconnectWS(
+        [{"type": "websocket.disconnect", "code": 1000}],
+        state=state,
+    )
+
+    await browser_voice_ws(ws)
+
+    assert holder[0].ended is True
+    assert not any(m.get("type") == "audio_closed" for m in ws.sent_json)
+
+
+async def test_speaker_mute_events_during_live_call_and_closed_teardown() -> None:
+    from dodaios.core.events import VoiceSpeakerMuteChanged
+
+    bus = EventBus()
+    rec = _RecSession()
+    state = SimpleNamespace(
+        config=SimpleNamespace(),
+        bus=bus,
+        test_session_factory=lambda **kw: rec,
+        realtime_transport_broker_token=_BROKER_TOKEN,
+    )
+    ws = _QueueWS([], state=state)
+    route_task = asyncio.create_task(browser_voice_ws(ws))
+    await _wait_for_json(ws, "output_state")
+
+    await bus.publish(VoiceSpeakerMuteChanged(muted=True, volume=0.8, revision=1))
+    await bus.publish(VoiceSpeakerMuteChanged(muted=False, volume=0.8, revision=2))
+    ws.feed({"type": "websocket.disconnect", "code": 1000})
+    await asyncio.wait_for(route_task, timeout=1.0)
+
+    count_after_close = len(ws.sent_json)
+    await bus.publish(VoiceSpeakerMuteChanged(muted=True, volume=0.8, revision=3))
+    assert len(ws.sent_json) == count_after_close
+    assert [m.get("muted") for m in ws.sent_json if m.get("type") == "output_state"] == [
+        False,
+        True,
+        False,
+    ]
+    assert rec.ended is True

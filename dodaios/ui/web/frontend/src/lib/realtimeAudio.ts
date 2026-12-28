@@ -478,6 +478,17 @@ export class RealtimeAudioClient {
   private outputLevel = 0;
   private lastMediaSendAt = Number.NEGATIVE_INFINITY;
 
+  private safeSendJson(socket: WebSocket | null, payload: object): boolean {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    try {
+      socket.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      // The socket may transition to CLOSING/CLOSED between readyState and send.
+      return false;
+    }
+  }
+
   private markStartup(phase: string): void {
     if (phase in this.startupMarks || this.reconnecting || this.intentionalClose) return;
     this.startupMarks[phase] = Math.round(performance.now() - this.startupAt);
@@ -488,7 +499,7 @@ export class RealtimeAudioClient {
       // milestones in bounded batches, then send only the newly reached one.
       const marks = phase === "socket_open" ? Object.entries(this.startupMarks) : [[phase, this.startupMarks[phase]]];
       for (let start = 0; start < marks.length; start += 8) {
-        this.ws.send(JSON.stringify({ type: "startup_timing", marks_ms: Object.fromEntries(marks.slice(start, start + 8)) }));
+        this.safeSendJson(this.ws, { type: "startup_timing", marks_ms: Object.fromEntries(marks.slice(start, start + 8)) });
       }
     }
   }
@@ -507,8 +518,9 @@ export class RealtimeAudioClient {
       input_active: this.inputActivity.active,
       playback_active: this.outputActivity.active,
     };
-    this.ws.send(JSON.stringify(snapshot));
-    this.lastMediaSendAt = now;
+    if (this.safeSendJson(this.ws, snapshot)) {
+      this.lastMediaSendAt = now;
+    }
   }
 
   private observeOutputLevel(rms: number): void {
@@ -529,7 +541,7 @@ export class RealtimeAudioClient {
       }
       // Older Live servers still consume the edge. The level snapshot adds
       // microphone/output meters; only the server resolves the quiet phase.
-      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "playback_state", active }));
+      this.safeSendJson(this.ws, { type: "playback_state", active });
     }
     this.sendMediaLevels(changed);
   }
@@ -575,6 +587,12 @@ export class RealtimeAudioClient {
       this.startupNode?.port.postMessage({ type: "suspend" });
       this.startupPreroll = [];
       this.startupPrerollBytes = 0;
+      if (changed) {
+        this.inputActivity.reset();
+        this.inputLevel = 0;
+        this.cb.onInputLevel?.(0);
+        this.sendMediaLevels(true);
+      }
     } else if (changed && !this.inputStopped) {
       this.startupNode?.port.postMessage({ type: this.ready ? "start" : "resume" });
     }
@@ -810,7 +828,11 @@ export class RealtimeAudioClient {
       if (this.inputMuted || this.inputStopped) return;
       if (this.options.browserAudio && this.options.requiresWebRtcOffer) return;
       if (this.ready && this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(data);
+        try {
+          this.ws.send(data);
+        } catch {
+          // Socket closed between readyState check and send.
+        }
       } else if (!this.ready && !this.reconnecting) {
         this.retainStartupFrame(data);
       }
@@ -875,6 +897,9 @@ export class RealtimeAudioClient {
         this.startupNode?.port.postMessage({ type: "suspend" });
         this.stopInput();
         this.webRtcTransport.close();
+        const finalize = this.finalized;
+        this.finalized = null;
+        finalize?.();
         fail(new Error(event.reason || "Voice connection closed"));
         if (!this.intentionalClose) {
           this.cb.onStatus?.("disconnected", { code: event.code, reason: event.reason });
@@ -895,7 +920,7 @@ export class RealtimeAudioClient {
         }
         const type = typeof message.type === "string" ? message.type : "unknown";
         if (type === "playback_marker_request" && this.timedOutput && typeof message.token === "string") {
-          socket.send(JSON.stringify({ type: "playback_marker_snapshot", token: message.token, ...this.marker.snapshot() }));
+          this.safeSendJson(socket, { type: "playback_marker_snapshot", token: message.token, ...this.marker.snapshot() });
           return;
         }
         if (["provider_error", "audio_failed", "audio_closed", "reconnecting", "error_spoken", "tts_start", "tts_browser_fallback"].includes(type)) {
@@ -952,8 +977,8 @@ export class RealtimeAudioClient {
           this.flushPlayback();
         } else if (type === "reconnect_offer") {
           void this.webRtcTransport.createOffer(this.rtcInput?.stream ?? this.stream ?? undefined, this.options.webRtcStartEventRequired, this.options.startBudgetMs).then(sdp => {
-            if (sdp && socket.readyState === WebSocket.OPEN && !this.intentionalClose) {
-              socket.send(JSON.stringify({ type: "reconnect_offer", request_id: message.request_id, sdp }));
+            if (sdp && !this.intentionalClose) {
+              this.safeSendJson(socket, { type: "reconnect_offer", request_id: message.request_id, sdp });
             }
           }).catch(error => {
             console.warn("Voice reconnection offer failed", error);
@@ -1125,7 +1150,12 @@ export class RealtimeAudioClient {
     this.startupPrerollBytes = 0;
     if (this.ws?.readyState !== WebSocket.OPEN || this.inputMuted || this.inputStopped) return;
     for (const frame of retained) {
-      this.ws.send(frame);
+      try {
+        this.ws.send(frame);
+      } catch {
+        // Socket closed while flushing startup pre-roll.
+        break;
+      }
     }
   }
 
@@ -1197,7 +1227,7 @@ export class RealtimeAudioClient {
     const text = typeof message.text === "string" ? message.text : "";
     if (!id || !text.trim()) return;
     if (this.outputMuted) {
-      this.ws?.send(JSON.stringify({ type: "tts_browser_done", id, outcome: "cancelled" }));
+      this.safeSendJson(this.ws, { type: "tts_browser_done", id, outcome: "cancelled" });
       return;
     }
 
@@ -1217,9 +1247,7 @@ export class RealtimeAudioClient {
         if (outcome !== "ended") {
           this.cb.onStatus?.(`tts_browser_${outcome}`, { ...message, outcome });
         }
-        if (this.ws?.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ type: "tts_browser_done", id, outcome }));
-        }
+        this.safeSendJson(this.ws, { type: "tts_browser_done", id, outcome });
       },
     });
   }
@@ -1233,13 +1261,22 @@ export class RealtimeAudioClient {
       this.ready = false;
       this.webRtcTransport.muteOutput();
       this.stopInput();
-      await new Promise<void>(resolve => {
-        const timer = window.setTimeout(resolve, 16_000);
-        this.finalized = () => { window.clearTimeout(timer); resolve(); };
-        this.ws?.send(JSON.stringify({ type: "audio_stop" }));
-      });
-      this.finalized = null;
-      await this.teardown(false);
+      try {
+        await new Promise<void>(resolve => {
+          const timer = window.setTimeout(resolve, 16_000);
+          const done = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+          this.finalized = done;
+          if (!this.safeSendJson(this.ws, { type: "audio_stop" })) {
+            done();
+          }
+        });
+      } finally {
+        this.finalized = null;
+        await this.teardown(false);
+      }
     } else {
       await this.teardown(true);
     }

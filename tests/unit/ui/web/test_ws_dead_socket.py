@@ -75,3 +75,56 @@ async def test_handle_ws_breaks_on_any_receive_error_does_not_loop(
         f"receive_json should be called once then break, got {ws.recv_calls}"
     )
     assert ws.closed is True
+
+
+async def test_handle_ws_skips_close_when_application_state_already_disconnected() -> None:
+    from starlette.websockets import WebSocketState
+
+    class _AlreadyDisconnectedWS(_DeadSocketWS):
+        application_state = WebSocketState.DISCONNECTED
+
+        async def close(self) -> None:
+            self.closed = True
+            raise RuntimeError(
+                "Unexpected ASGI message 'websocket.close', after sending 'websocket.close'"
+            )
+
+    srv = WebServer(JarvisConfig(), bus=EventBus())
+    ws = _AlreadyDisconnectedWS(RuntimeError("not connected"), cap=2)
+    await asyncio.wait_for(srv._handle_ws(ws), timeout=5.0)
+    assert ws.closed is False
+
+
+async def test_forward_drops_client_on_closed_socket_runtime_error() -> None:
+    from dodaios.core.events import SystemStarted
+
+    class _ClosedOnForwardWS(_DeadSocketWS):
+        def __init__(self) -> None:
+            super().__init__(RuntimeError("not connected"), cap=2)
+            self.send_count = 0
+            self.release = asyncio.Event()
+
+        async def send_json(self, *_a: object, **_k: object) -> None:
+            self.send_count += 1
+            if self.send_count >= 2:
+                raise RuntimeError(
+                    "Unexpected ASGI message 'websocket.send', after sending 'websocket.close'"
+                )
+
+        async def receive_json(self) -> object:
+            await self.release.wait()
+            raise RuntimeError("closed")
+
+    bus = EventBus()
+    srv = WebServer(JarvisConfig(), bus=bus)
+    ws = _ClosedOnForwardWS()
+    task = asyncio.create_task(srv._handle_ws(ws))
+    await asyncio.sleep(0)
+    assert len(srv._clients) == 1
+    await bus.publish(SystemStarted(source_layer="test"))
+    assert len(srv._clients) == 0
+    assert ws.send_count == 2
+    await bus.publish(SystemStarted(source_layer="test"))
+    assert ws.send_count == 2
+    ws.release.set()
+    await asyncio.wait_for(task, timeout=5.0)

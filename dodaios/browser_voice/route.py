@@ -21,6 +21,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocketState
 
 from dodaios.core import config as cfg_mod
 from dodaios.sessions.constants import HANGUP_ERROR, HANGUP_WS_CLOSED
@@ -114,6 +115,52 @@ def _enqueue_audio_frame(queue: asyncio.Queue[bytes | None], data: bytes) -> boo
     return dropped
 
 
+def _is_ws_disconnected(ws: WebSocket) -> bool:
+    return getattr(ws, "application_state", None) == WebSocketState.DISCONNECTED
+
+
+class _SafeWebSocket:
+    """Track closed/disconnected state so teardown never sends after close."""
+
+    def __init__(self, ws: WebSocket) -> None:
+        self._ws = ws
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed or _is_ws_disconnected(self._ws)
+
+    async def close(self, *, code: int = 1000, reason: str = "") -> None:
+        if self.is_closed():
+            return
+        self.closed = True
+        try:
+            await self._ws.close(code=code, reason=reason)
+        except (WebSocketDisconnect, RuntimeError):
+            log.debug("browser_voice: socket already closed before close(%s)", code)
+
+    async def send_binary(self, data: bytes) -> None:
+        if self.is_closed():
+            return
+        try:
+            await asyncio.wait_for(
+                self._ws.send_bytes(data), timeout=_TRANSPORT_SEND_TIMEOUT_S
+            )
+        except (WebSocketDisconnect, RuntimeError):
+            self.closed = True
+            log.debug("browser_voice: binary send skipped on closed socket")
+
+    async def send_json(self, msg: dict[str, Any]) -> None:
+        if self.is_closed():
+            return
+        try:
+            await asyncio.wait_for(
+                self._ws.send_json(msg), timeout=_TRANSPORT_SEND_TIMEOUT_S
+            )
+        except (WebSocketDisconnect, RuntimeError):
+            self.closed = True
+            log.debug("browser_voice: json send skipped on closed socket")
+
+
 async def _cancel_socket_task(task: asyncio.Task[Any]) -> None:
     """Cancel and reap one temporary WebSocket receive/wait task."""
     if not task.done():
@@ -122,6 +169,104 @@ async def _cancel_socket_task(task: asyncio.Task[Any]) -> None:
         await task
     except (asyncio.CancelledError, WebSocketDisconnect, RuntimeError):  # Expected teardown.
         pass
+
+
+def _session_failure_detail(session: Any) -> str | None:
+    if not bool(getattr(session, "failed", False)):
+        return None
+    return str(getattr(session, "failure_detail", "") or "stream ended")
+
+
+def _failure_display_reason(reason: str, error: BaseException | None) -> str:
+    return reason or (type(error).__name__ if error is not None else "unknown error")
+
+
+def _validate_control_offer(control: dict[str, Any]) -> bool:
+    """Validate optional WebRTC offer SDP on ``audio_start``; False if invalid."""
+    if control.get("type") != "audio_start":
+        return True
+    raw_offer = control.get("webrtc_offer_sdp")
+    if raw_offer is None:
+        return True
+    try:
+        from dodaios.realtime.offer_broker import validate_webrtc_offer_sdp
+
+        control["webrtc_offer_sdp"] = validate_webrtc_offer_sdp(raw_offer)
+        return True
+    except ValueError as exc:
+        log.warning("browser_voice: rejected invalid WebRTC offer: %s", exc)
+        return False
+
+
+def _drain_audio_queue(queue: asyncio.Queue[bytes | None]) -> int:
+    """Discard queued mic frames immediately and keep task_done balanced."""
+    dropped = 0
+    while True:
+        try:
+            item = queue.get_nowait()
+        except asyncio.QueueEmpty:  # Queue is now fully drained.
+            return dropped
+        queue.task_done()
+        if item is not None:
+            dropped += 1
+
+
+async def _drain_and_stop_sender(
+    *,
+    session_id: str,
+    audio_queue: asyncio.Queue[bytes | None],
+    audio_sender_task: asyncio.Task[Any],
+    audio_sender_failed: asyncio.Event,
+    sender_unavailable: bool,
+) -> None:
+    """Drain healthy audio queues on close, or drop immediately on failure."""
+    if sender_unavailable:
+        dropped = _drain_audio_queue(audio_queue)
+        if dropped:
+            log.warning("browser_voice: dropped %d queued frames after sender stopped", dropped)
+        await _cancel_socket_task(audio_sender_task)
+        return
+    drain_timed_out = False
+    join_task = asyncio.create_task(
+        audio_queue.join(), name=f"browser-audio-join-{session_id}"
+    )
+    fail_wait_task = asyncio.create_task(
+        audio_sender_failed.wait(), name=f"browser-audio-fail-{session_id}"
+    )
+    try:
+        done, _pending = await asyncio.wait(
+            {join_task, fail_wait_task, audio_sender_task},
+            timeout=_AUDIO_DRAIN_TIMEOUT_S,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if join_task not in done:
+            drain_timed_out = not done
+            dropped = _drain_audio_queue(audio_queue)
+            if drain_timed_out:
+                log.warning(
+                    "browser_voice: audio drain timed out; dropping %d queued frames",
+                    dropped,
+                )
+            elif dropped:
+                log.warning(
+                    "browser_voice: dropped %d queued frames after sender stopped",
+                    dropped,
+                )
+    finally:
+        await _cancel_socket_task(join_task)
+        await _cancel_socket_task(fail_wait_task)
+    if drain_timed_out or audio_sender_failed.is_set() or audio_sender_task.done():
+        await _cancel_socket_task(audio_sender_task)
+        return
+    try:
+        audio_queue.put_nowait(None)
+    except asyncio.QueueFull:  # Cancellation already makes the sentinel redundant.
+        await _cancel_socket_task(audio_sender_task)
+        return
+    try:
+        await asyncio.wait_for(audio_sender_task, timeout=_TRANSPORT_SEND_TIMEOUT_S)
+    except (TimeoutError, asyncio.CancelledError):  # Bounded teardown reaps a stuck sender.
+        await _cancel_socket_task(audio_sender_task)
 
 
 def _build_browser_session(
@@ -330,16 +475,10 @@ async def browser_voice_ws(ws: WebSocket) -> None:
             cfg = None
 
     session_id = str(uuid4())
-
-    async def _send_binary(data: bytes) -> None:
-        await asyncio.wait_for(
-            ws.send_bytes(data), timeout=_TRANSPORT_SEND_TIMEOUT_S
-        )
-
-    async def _send_json(msg: dict[str, Any]) -> None:
-        await asyncio.wait_for(
-            ws.send_json(msg), timeout=_TRANSPORT_SEND_TIMEOUT_S
-        )
+    safe_ws = _SafeWebSocket(ws)
+    _safe_close = safe_ws.close
+    _send_binary = safe_ws.send_binary
+    _send_json = safe_ws.send_json
 
     from dodaios.browser_voice.output_control import BrowserOutputControl
 
@@ -368,7 +507,7 @@ async def browser_voice_ws(ws: WebSocket) -> None:
             )
         except Exception:  # noqa: BLE001 - the close below still ends the call
             log.debug("browser_voice: unavailable-engine notice not sent", exc_info=True)
-        await ws.close(code=1011, reason="realtime access unavailable")
+        await _safe_close(code=1011, reason="realtime access unavailable")
         return
 
     audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(
@@ -391,9 +530,14 @@ async def browser_voice_ws(ws: WebSocket) -> None:
         failure_reported = True
         from dodaios.speech import provider_refusal
 
-        log.warning("browser_voice: realtime voice failed; ending the call: %s", reason)
+        display_reason = _failure_display_reason(reason, error)
+        log.warning(
+            "browser_voice: realtime voice failed; ending the call: %s",
+            display_reason,
+        )
+        effective_error = error if error is not None else display_reason
         refusal = getattr(session, "start_refusal", None) or provider_refusal.describe(
-            error if error is not None else reason
+            effective_error
         )
         if refusal is not None:
             await provider_refusal.announce(
@@ -404,21 +548,23 @@ async def browser_voice_ws(ws: WebSocket) -> None:
                 language=str(getattr(session, "_language", "") or ""),
                 continued_on=provider_refusal.CONTINUED_NONE,
             )
-        await session.end(reason=HANGUP_ERROR)
         try:
             await _send_json(
                 {
                     "type": "provider_error",
-                    "error": _voice_failed_detail(error if error is not None else reason),
+                    "error": _voice_failed_detail(effective_error),
                 }
             )
         except Exception:  # noqa: BLE001 - the provider may have torn down the wire
             log.debug("browser_voice: failure status could not be sent", exc_info=True)
-        await ws.close(code=1011, reason="realtime voice failed")
+        try:
+            await session.end(reason=HANGUP_ERROR)
+        except Exception:  # broad-except: close still runs after a teardown failure
+            log.debug("browser_voice: session end failed after voice error", exc_info=True)
+        await _safe_close(code=1011, reason="realtime voice failed")
 
     async def _send_audio_frame(data: bytes) -> None:
-        if bool(getattr(session, "failed", False)):
-            detail = str(getattr(session, "failure_detail", "") or "stream ended")
+        if (detail := _session_failure_detail(session)) is not None:
             await _end_on_failure(detail)
             raise RuntimeError(detail)
         try:
@@ -427,7 +573,7 @@ async def browser_voice_ws(ws: WebSocket) -> None:
                 timeout=_TRANSPORT_SEND_TIMEOUT_S,
             )
         except Exception as exc:  # noqa: BLE001 - terminal: the call ends with its reason
-            await _end_on_failure(str(exc), exc)
+            await _end_on_failure(str(exc) or type(exc).__name__, exc)
             raise
 
     async def _audio_sender() -> None:
@@ -440,7 +586,10 @@ async def browser_voice_ws(ws: WebSocket) -> None:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - terminal sender failure
-                log.warning("browser_voice: audio sender failed: %s", exc)
+                log.warning(
+                    "browser_voice: audio sender failed: %s",
+                    str(exc) or type(exc).__name__,
+                )
                 audio_sender_failed.set()
                 return
             finally:
@@ -455,17 +604,19 @@ async def browser_voice_ws(ws: WebSocket) -> None:
         while True:
             try:
                 msg = await ws.receive()
-            except WebSocketDisconnect:  # A peer disconnect normally terminates the receive loop.
-                break
-            except RuntimeError:
-                # AP-20: an unclean disconnect raises RuntimeError (not
-                # WebSocketDisconnect) — terminal, break (never continue).
+            except (WebSocketDisconnect, RuntimeError):
+                # AP-20: peer disconnect or unclean RuntimeError is terminal.
+                safe_ws.closed = True
                 break
             if msg.get("type") == "websocket.disconnect":
+                safe_ws.closed = True
                 break
             data = msg.get("bytes")
             if data is not None:
-                if audio_sender_failed.is_set():
+                if audio_sender_failed.is_set() or failure_reported:
+                    break
+                if (detail := _session_failure_detail(session)) is not None:
+                    await _end_on_failure(detail)
                     break
                 if _enqueue_audio_frame(audio_queue, data):
                     dropped_audio_frames += 1
@@ -478,55 +629,31 @@ async def browser_voice_ws(ws: WebSocket) -> None:
                     log.debug("browser_voice: dropping malformed control frame")
                     continue
                 if isinstance(control, dict):
-                    if control.get("type") == "audio_start":
-                        raw_offer = control.get("webrtc_offer_sdp")
-                        if raw_offer is not None:
-                            try:
-                                from dodaios.realtime.offer_broker import (
-                                    validate_webrtc_offer_sdp,
-                                )
-
-                                control["webrtc_offer_sdp"] = (
-                                    validate_webrtc_offer_sdp(raw_offer)
-                                )
-                            except ValueError as exc:
-                                log.warning(
-                                    "browser_voice: rejected invalid WebRTC offer: %s",
-                                    exc,
-                                )
-                                await ws.close(code=1008, reason="invalid WebRTC offer")
-                                break
+                    if not _validate_control_offer(control):
+                        await _safe_close(code=1008, reason="invalid WebRTC offer")
+                        break
                     try:
                         await session.handle_control(control)
                     except Exception as exc:  # noqa: BLE001 — AP-20: terminal
                         if control.get("type") == "audio_start":
-                            await _end_on_failure(str(exc), exc)
+                            await _end_on_failure(str(exc) or type(exc).__name__, exc)
                         else:
                             log.warning("browser_voice: control handling failed: %s", exc)
                         break
     finally:
         output.close()
-        try:
-            await asyncio.wait_for(
-                audio_queue.join(), timeout=_AUDIO_DRAIN_TIMEOUT_S
-            )
-        except TimeoutError:
-            log.warning(
-                "browser_voice: audio drain timed out; dropping %d queued frames",
-                audio_queue.qsize(),
-            )
-        if not audio_sender_task.done():
-            try:
-                audio_queue.put_nowait(None)
-            except asyncio.QueueFull:  # Cancellation already makes the terminal sentinel redundant.
-                audio_sender_task.cancel()
-            try:
-                await asyncio.wait_for(
-                    audio_sender_task, timeout=_TRANSPORT_SEND_TIMEOUT_S
-                )
-            except (TimeoutError, asyncio.CancelledError):
-                # Bounded teardown cancels a stuck sender.
-                audio_sender_task.cancel()
+        await _drain_and_stop_sender(
+            session_id=session_id,
+            audio_queue=audio_queue,
+            audio_sender_task=audio_sender_task,
+            audio_sender_failed=audio_sender_failed,
+            sender_unavailable=(
+                audio_sender_failed.is_set()
+                or failure_reported
+                or audio_sender_task.done()
+                or bool(getattr(session, "failed", False))
+            ),
+        )
         if dropped_audio_frames:
             log.warning(
                 "browser_voice: dropped %d stale mic frames under backpressure",

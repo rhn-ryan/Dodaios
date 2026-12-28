@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from dodaios.core.events import VoiceSpeakerMuteChanged
+
+log = logging.getLogger("dodaios.browser_voice.output_control")
+
+try:
+    from starlette.websockets import WebSocketDisconnect as _WebSocketDisconnect
+except ImportError:  # pragma: no cover - optional server runtime extra
+    _DISCONNECT_ERRORS: tuple[type[BaseException], ...] = (RuntimeError, TimeoutError, OSError)
+else:
+    _DISCONNECT_ERRORS = (RuntimeError, TimeoutError, OSError, _WebSocketDisconnect)
 
 
 class BrowserOutputControl:
@@ -20,20 +30,30 @@ class BrowserOutputControl:
         self._lock = asyncio.Lock()
         self._state = {"muted": volume <= 0, "volume": volume, "revision": 0}
         self._watching = False
+        self._closed = False
 
     def snapshot(self) -> dict[str, Any]:
         getter = getattr(self._pipeline, "speaker_output_state", None)
         return getter() if callable(getter) else dict(self._state)
 
     async def start(self) -> None:
+        if self._closed:
+            return
         if self._bus is not None:
             self._bus.subscribe(VoiceSpeakerMuteChanged, self._changed)
             self._watching = True
         async with self._lock:
-            await self._json({"type": "output_state", **self.snapshot()})
+            if self._closed:
+                return
+            try:
+                await self._json({"type": "output_state", **self.snapshot()})
+            except _DISCONNECT_ERRORS as exc:
+                self._closed = True
+                log.debug("output_control: initial output_state send skipped: %s", exc)
 
     def close(self) -> None:
-        if self._watching:
+        self._closed = True
+        if self._watching and self._bus is not None:
             self._bus.unsubscribe(VoiceSpeakerMuteChanged, self._changed)
             self._watching = False
 
@@ -41,22 +61,41 @@ class BrowserOutputControl:
         self._state = {"muted": event.muted, "volume": event.volume,
                        "revision": event.revision}
         async with self._lock:
-            if self._watching:
+            if not self._watching or self._closed:
+                return
+            try:
                 await self._json({"type": "output_state", **self.snapshot()})
+            except _DISCONNECT_ERRORS as exc:
+                self._closed = True
+                log.debug("output_control: output_state update skipped: %s", exc)
 
     async def send_binary(self, data: bytes) -> None:
+        if self._closed:
+            return
         before = self.snapshot()
         async with self._lock:
+            if self._closed:
+                return
             current = self.snapshot()
             if before["muted"] or current["muted"] or before["revision"] != current["revision"]:
                 return
-            await self._binary(data)
+            try:
+                await self._binary(data)
+            except _DISCONNECT_ERRORS as exc:
+                self._closed = True
+                log.debug("output_control: binary send skipped: %s", exc)
 
     async def send_json(self, message: dict[str, Any]) -> None:
         async with self._lock:
+            if self._closed:
+                return
             if message.get("type") in {"audio_ready", "audio_transport"}:
                 state = self.snapshot()
                 message = {**message, "output_muted": state["muted"],
                            "output_volume": state["volume"],
                            "output_revision": state["revision"]}
-            await self._json(message)
+            try:
+                await self._json(message)
+            except _DISCONNECT_ERRORS as exc:
+                self._closed = True
+                log.debug("output_control: json send skipped: %s", exc)

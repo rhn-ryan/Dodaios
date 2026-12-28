@@ -312,7 +312,13 @@ class SubscriptionLiveVoiceSession(LiveVoiceSession):
                     if self._closing:
                         return
                 self._closed.set()
-                await self._send_json({"type": "audio_closed"})
+                try:
+                    await self._send_json({"type": "audio_closed"})
+                except Exception:  # broad-except: surface transport may already be disconnected
+                    log.debug(
+                        "Voice surface already disconnected before audio_closed",
+                        exc_info=True,
+                    )
                 if not self._closing:
                     await self.end(reason="provider_closed")
             return
