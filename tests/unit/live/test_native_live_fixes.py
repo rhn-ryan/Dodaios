@@ -755,3 +755,54 @@ async def test_turn_language_reaches_the_provider_before_the_response(tmp_path, 
             ]
     finally:
         session._ledger.close()
+
+
+@both_providers
+@pytest.mark.asyncio
+async def test_end_completes_when_audio_closed_send_and_close_fail(tmp_path, make_provider):
+    provider = make_provider()
+    session, connection, _frames = _in_call(provider, tmp_path)
+
+    async def _broken_send_json(_frame):
+        raise RuntimeError(
+            "Unexpected ASGI message 'websocket.send', after sending 'websocket.close'"
+        )
+
+    async def _broken_close():
+        raise RuntimeError("provider close failed")
+
+    session._send_json = _broken_send_json
+    connection.close = _broken_close
+
+    await session.end(reason="ws_closed")
+
+    assert session._closed.is_set()
+    assert session._ended is True
+
+
+@both_providers
+@pytest.mark.asyncio
+async def test_pump_failure_completes_when_provider_error_send_fails(tmp_path, make_provider):
+    provider = make_provider()
+    session, connection, _frames = _in_call(provider, tmp_path)
+
+    async def _broken_send_json(_frame):
+        raise RuntimeError("socket closed")
+
+    async def _broken_receive():
+        raise RuntimeError("fatal pump failure")
+        yield  # pragma: no cover - async generator marker
+
+    async def _never_recover():
+        raise RuntimeError("recovery failed")
+
+    session._send_json = _broken_send_json
+    connection.receive = _broken_receive
+    session._wait_for_connection = _never_recover
+
+    try:
+        await session._pump()
+        assert session._failed is True
+        assert session._closed.is_set()
+    finally:
+        session._ledger.close()

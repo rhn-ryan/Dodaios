@@ -70,3 +70,64 @@ async def test_pcm_waiting_for_transport_does_not_cross_a_mute_cycle():
     assert heard == []
     await control.send_binary(b"fresh")
     assert heard == [b"fresh"]
+
+
+async def test_closed_socket_error_on_speaker_mute_unsubscribes_safely():
+    bus = EventBus()
+    pipeline = Pipeline()
+    pipeline.muted = False
+    send_calls = 0
+
+    async def send_json(_msg):
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls >= 2:
+            raise RuntimeError(
+                "Unexpected ASGI message 'websocket.send', after sending 'websocket.close'"
+            )
+
+    async def send_binary(_data):
+        raise RuntimeError("socket closed")
+
+    control = BrowserOutputControl(
+        bus=bus, pipeline=pipeline, send_json=send_json, send_binary=send_binary
+    )
+    await control.start()
+    pipeline.muted = True
+    pipeline.revision = 2
+    await bus.publish(VoiceSpeakerMuteChanged(muted=True, volume=0.6, revision=2))
+    assert send_calls == 2
+    # Subsequent speaker mute/unmute events and audio writes are skipped cleanly.
+    pipeline.muted = False
+    pipeline.revision = 3
+    await bus.publish(VoiceSpeakerMuteChanged(muted=False, volume=0.6, revision=3))
+    await control.send_binary(b"after-close")
+    await control.send_json({"type": "audio_closed"})
+    assert send_calls == 2
+    control.close()
+
+
+async def test_close_during_pending_speaker_mute_skips_stale_send():
+    bus = EventBus()
+    pipeline = Pipeline()
+    messages = []
+
+    async def send_json(msg):
+        messages.append(msg)
+
+    async def send_binary(_data):
+        pass
+
+    control = BrowserOutputControl(
+        bus=bus, pipeline=pipeline, send_json=send_json, send_binary=send_binary
+    )
+    await control.start()
+    before = len(messages)
+    async with control._lock:
+        pending = asyncio.create_task(
+            control._changed(VoiceSpeakerMuteChanged(muted=False, volume=0.6, revision=2))
+        )
+        await asyncio.sleep(0)
+        control.close()
+    await pending
+    assert len(messages) == before

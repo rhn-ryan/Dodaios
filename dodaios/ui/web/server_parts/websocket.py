@@ -10,6 +10,7 @@ from uuid import uuid4
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from loguru import logger
 from pydantic import ValidationError
+from starlette.websockets import WebSocketState
 
 from dodaios import __version__
 from dodaios.core.events import (
@@ -80,7 +81,12 @@ class WebSocketMixin(_HostBase):
                     # Bounded send: a stalled/half-open client must NEVER block
                     # the bus (BUG-CU-STALL). On timeout we drop the client.
                     await asyncio.wait_for(ws.send_json(envelope), timeout=server_module()._WS_SEND_TIMEOUT_S)
-            except WebSocketDisconnect:
+            except (WebSocketDisconnect, RuntimeError, ConnectionError):
+                logger.debug(
+                    "WS client detached on closed socket",
+                    session_id=session_id,
+                    event=type(event).__name__,
+                )
                 _drop_stalled_client()
             except TimeoutError:
                 logger.warning(
@@ -177,12 +183,15 @@ class WebSocketMixin(_HostBase):
             except ValueError:
                 pass
             self._remove_ws_client(session_id)
-            try:
-                await ws.close()
-            except Exception as exc:  # noqa: BLE001
-                logger.opt(exception=exc).debug(
-                    "WebSocket was already closed", session_id=session_id
-                )
+            if getattr(ws, "application_state", None) != WebSocketState.DISCONNECTED:
+                try:
+                    await ws.close()
+                except (WebSocketDisconnect, RuntimeError):
+                    logger.debug("WebSocket was already closed", session_id=session_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.opt(exception=exc).debug(
+                        "WebSocket close failed", session_id=session_id
+                    )
 
     def _ensure_mic_level_bridge(self) -> None:
         """Tap both voice levels while a web UI is connected.
@@ -302,9 +311,17 @@ class WebSocketMixin(_HostBase):
         except Exception as exc:  # noqa: BLE001
             logger.opt(exception=exc).debug("Microphone level send failed", session_id=session_id)
             stale_ws = self._remove_ws_client(session_id)
-            if stale_ws is not None:
+            if (
+                stale_ws is not None
+                and getattr(stale_ws, "application_state", None) != WebSocketState.DISCONNECTED
+            ):
                 try:
                     await stale_ws.close()
+                except (WebSocketDisconnect, RuntimeError):
+                    logger.debug(
+                        "Microphone level socket was already closed",
+                        session_id=session_id,
+                    )
                 except Exception as close_exc:  # noqa: BLE001
                     logger.opt(exception=close_exc).debug(
                         "Microphone level socket close failed",

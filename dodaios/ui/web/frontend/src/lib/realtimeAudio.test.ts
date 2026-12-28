@@ -1476,3 +1476,119 @@ describe("realtime audio client", () => {
     expect(second).toHaveBeenCalledWith("ended");
   });
 });
+
+describe("realtime audio mute and teardown resilience", () => {
+  beforeEach(() => {
+    resetConnectBudgetForTests();
+    FakeAudioContext.voices = [];
+    vi.stubGlobal("window", {
+      location: { protocol: "https:", host: "app.example", hostname: "app.example" },
+      __JARVIS_TOKEN: "tok",
+      isSecureContext: true,
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
+    });
+    FakePeerConnection.instances = [];
+    FakePeerConnection.offerSdp = "offer-sdp";
+    FakeWebSocket.instances = [];
+    FakeAudioNode.instances = [];
+    wsFakes.mintWsTicket.mockClear();
+  });
+
+  afterEach(() => {
+    resetConnectBudgetForTests();
+    vi.unstubAllGlobals();
+  });
+
+  it("resolves disconnect immediately when the socket closes before audio_closed", async () => {
+    installVoiceBrowserFakes();
+    const client = new RealtimeAudioClient({}, { browserAudio: true });
+    const connecting = client.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    socket.receive({ type: "audio_ready", requires_webrtc_answer: false });
+    await connecting;
+
+    const disconnecting = client.disconnect();
+    // Simulate server closing the socket without sending audio_closed.
+    socket.close();
+    await expect(disconnecting).resolves.toBeUndefined();
+  });
+
+  it("completes disconnect teardown even when sending audio_stop throws", async () => {
+    installVoiceBrowserFakes();
+    const client = new RealtimeAudioClient({}, { browserAudio: true });
+    const connecting = client.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    socket.receive({ type: "audio_ready", requires_webrtc_answer: false });
+    await connecting;
+
+    socket.send = vi.fn(() => {
+      throw new Error("WebSocket is already in CLOSING or CLOSED state.");
+    });
+    await expect(client.disconnect()).resolves.toBeUndefined();
+  });
+
+  it("resets input level on mic mute and handles both mic and speaker mute cycles safely", async () => {
+    const { track } = installVoiceBrowserFakes() as { track: { stop: () => void; enabled?: boolean } };
+    const onInputLevel = vi.fn();
+    const onPlaybackState = vi.fn();
+    const client = new RealtimeAudioClient({ onInputLevel, onPlaybackState }, { browserAudio: true });
+    const connecting = client.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    socket.receive({ type: "audio_ready", requires_webrtc_answer: false, output_muted: false, output_revision: 1 });
+    await connecting;
+
+    const capture = FakeAudioNode.instances.find(node => node.name === "pcm-capture")!;
+    capture.port.onmessage!({ data: { type: "level", rms: 0.4 } } as MessageEvent);
+    onInputLevel.mockClear();
+
+    // Mic mute clears active level and drops outgoing PCM until unmuted.
+    socket.receive({ type: "input_mute", muted: true });
+    expect(track.enabled).toBe(false);
+    expect(onInputLevel).toHaveBeenCalledWith(0);
+    const sentBefore = socket.sent.filter(frame => frame instanceof ArrayBuffer).length;
+    capture.port.onmessage!({ data: new Int16Array([1, 2]).buffer } as MessageEvent);
+    expect(socket.sent.filter(frame => frame instanceof ArrayBuffer)).toHaveLength(sentBefore);
+
+    // Speaker mute -> unmute keeps the call live and never throws on a closing socket.
+    socket.receive({ type: "output_state", muted: true, volume: 0.8, revision: 2 });
+    expect(onPlaybackState).toHaveBeenCalledWith(false);
+    socket.receive({ type: "output_state", muted: false, volume: 0.8, revision: 3 });
+
+    // Mic unmute restores capture transmission.
+    socket.receive({ type: "input_mute", muted: false });
+    expect(track.enabled).toBe(true);
+    capture.port.onmessage!({ data: new Int16Array([5, 6]).buffer } as MessageEvent);
+    expect(socket.sent.filter(frame => frame instanceof ArrayBuffer)).toHaveLength(sentBefore + 1);
+
+    socket.receive({ type: "audio_closed" });
+    await client.disconnect();
+  });
+
+  it("does not throw when muted browser speech fallback runs against a failing socket", async () => {
+    installVoiceBrowserFakes();
+    const client = new RealtimeAudioClient({}, { browserAudio: true });
+    const connecting = client.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    socket.receive({ type: "audio_ready", requires_webrtc_answer: false });
+    await connecting;
+
+    socket.receive({ type: "output_state", muted: true, volume: 0.5, revision: 1 });
+    socket.send = vi.fn(() => {
+      throw new Error("socket closed");
+    });
+    expect(() =>
+      socket.receive({ type: "tts_browser_fallback", id: "b1", text: "Hello", language: "en" }),
+    ).not.toThrow();
+
+    await client.disconnect();
+  });
+});

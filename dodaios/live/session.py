@@ -1251,7 +1251,7 @@ class LiveVoiceSession:
         audio straight to the provider, so only the page can silence that one.
         """
         self._input_muted = self._user_muted or self._input_held
-        if self._closing:
+        if self._closing or self._ended:
             return
         try:
             await self._send_json({"type": "input_mute", "muted": self._input_muted})
@@ -1461,7 +1461,13 @@ class LiveVoiceSession:
             if kind == "session.closed":
                 self._hangup_reason = str(event.get("reason", ""))
                 self._closed.set()
-                await self._send_json({"type": "audio_closed"})
+                try:
+                    await self._send_json({"type": "audio_closed"})
+                except Exception:  # broad-except: surface transport may already be disconnected
+                    log.debug(
+                        "Voice surface already disconnected before audio_closed",
+                        exc_info=True,
+                    )
         elif kind == "response.event":
             await self._response(event)
         elif kind == "error":

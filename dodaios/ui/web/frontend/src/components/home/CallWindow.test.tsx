@@ -186,6 +186,37 @@ describe("CallWindow (docked voice call card)", () => {
     await waitFor(() => expect(screen.getByTestId("call-speaker").getAttribute("aria-pressed")).toBe("false"));
   });
 
+  it("serializes rapid mic mute toggles so out-of-order responses never stick", async () => {
+    let calls = 0;
+    let firstResolve!: (value: Response) => void;
+    let secondResolve!: (value: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(url);
+      if (path === "/api/voice/mic-mute" && init?.method === "POST") {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<Response>((resolve) => { firstResolve = resolve; });
+        }
+        return new Promise<Response>((resolve) => { secondResolve = resolve; });
+      }
+      if (path === "/api/settings/speaker-mute") {
+        return Promise.resolve(new Response(JSON.stringify({ muted: false, volume: 0.8, revision: 1 })));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ muted: false })));
+    }));
+    useEventStore.setState({ voiceState: "listening" });
+    render(<CallWindow />);
+    const muteBtn = screen.getByTestId("call-mute");
+    fireEvent.click(muteBtn);
+    fireEvent.click(muteBtn);
+    // Second POST waits until the first settles.
+    await waitFor(() => expect(calls).toBe(1));
+    firstResolve(new Response(JSON.stringify({ muted: true })));
+    await waitFor(() => expect(calls).toBe(2));
+    secondResolve(new Response(JSON.stringify({ muted: false })));
+    await waitFor(() => expect(muteBtn.getAttribute("aria-pressed")).toBe("false"));
+  });
+
   it("opens at the click, before the host has answered", () => {
     useHomeStore.setState({ callPending: true });
     render(<CallWindow />);

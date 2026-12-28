@@ -573,14 +573,17 @@ class NativeLiveVoiceSession(LiveVoiceSession):
         except Exception:
             log.exception("Native live connection terminated")
             self._failed = True
-            await self._send_json(
-                {
-                    "type": "provider_error",
-                    "error": "Voice connection lost; actions were not replayed.",
-                    # Stable code the desktop UI translates; ``error`` stays.
-                    "message_code": "voice_connection_lost",
-                }
-            )
+            try:
+                await self._send_json(
+                    {
+                        "type": "provider_error",
+                        "error": "Voice connection lost; actions were not replayed.",
+                        # Stable code the desktop UI translates; ``error`` stays.
+                        "message_code": "voice_connection_lost",
+                    }
+                )
+            except Exception:  # broad-except: surface transport may already be closed
+                log.debug("Voice failure notice could not be sent", exc_info=True)
         finally:
             unregister(self.session_id, owner=self)
             self._notify_ended()
@@ -875,25 +878,33 @@ class NativeLiveVoiceSession(LiveVoiceSession):
         self._hangup_reason = reason
         unregister(self.session_id, owner=self)
         self._notify_ended()
-        if self._tools is not None:
-            await self._tools.close()
-        for task in list(self._control_tasks):
-            task.cancel()
-        await asyncio.gather(*self._control_tasks, return_exceptions=True)
-        if self._connection is not None:
-            await self._connection.close()
-        if self._pump_task is not None:
-            self._pump_task.cancel()
-            await asyncio.gather(self._pump_task, return_exceptions=True)
-        if self._ledger is not None:
-            from dodaios.live.recording import archive_session
+        try:
+            if self._tools is not None:
+                await self._tools.close()
+            for task in list(self._control_tasks):
+                task.cancel()
+            await asyncio.gather(*self._control_tasks, return_exceptions=True)
+            if self._connection is not None:
+                try:
+                    await self._connection.close()
+                except Exception:  # broad-except: teardown continues to ledger & closed event
+                    log.debug("Native voice connection close failed", exc_info=True)
+            if self._pump_task is not None:
+                self._pump_task.cancel()
+                await asyncio.gather(self._pump_task, return_exceptions=True)
+            if self._ledger is not None:
+                from dodaios.live.recording import archive_session
 
-            await archive_session(self, reason)
-            if self._jobs or self._background_work:
-                from dodaios.live.runtime import retain_work
+                await archive_session(self, reason)
+                if self._jobs or self._background_work:
+                    from dodaios.live.runtime import retain_work
 
-                retain_work((*self._jobs, *self._background_work), self._ledger)
-            else:
-                await asyncio.to_thread(self._ledger.close)
-        self._closed.set()
-        await self._send_json({"type": "audio_closed"})
+                    retain_work((*self._jobs, *self._background_work), self._ledger)
+                else:
+                    await asyncio.to_thread(self._ledger.close)
+        finally:
+            self._closed.set()
+        try:
+            await self._send_json({"type": "audio_closed"})
+        except Exception:  # broad-except: surface transport may already be disconnected
+            log.debug("Voice surface already disconnected before audio_closed", exc_info=True)
