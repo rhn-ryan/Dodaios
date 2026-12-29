@@ -530,6 +530,7 @@ faster-whisper = "dodaios.plugins.stt.fwhisper:FasterWhisperProvider"
 # Local one-pass transcription (NVIDIA Parakeet TDT v3 via sherpa-onnx). The
 # fast on-device recognizer for dictation; 25 European languages, CPU-only.
 parakeet-local = "dodaios.plugins.stt.parakeet_local:ParakeetLocalSTT"
+groq-api = "dodaios.plugins.stt.groq_api:GroqWhisperAPI"
 # OpenRouter cloud transcription — reuses the shared openrouter_api_key.
 openrouter-stt = "dodaios.plugins.stt.openrouter_stt:OpenRouterSTT"
 # OpenAI Whisper cloud transcription — reuses the shared openai_api_key.

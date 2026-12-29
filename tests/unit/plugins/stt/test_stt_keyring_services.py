@@ -15,12 +15,14 @@ import pytest
 
 from dodaios.core import branding
 from dodaios.core.keychain_bundle import VAULT_ACCOUNT, DarwinBundleKeyringBackend
+from dodaios.plugins.stt import groq_api
 from tests.fakes.fake_keychain_vault import FakePerItemKeychain, FakeSecurityCli, vault_payload
 from tests.fakes.fake_platform_keyring import FakePlatformKeyring
 
 CURRENT = branding.KEYRING_SERVICE_NAME
 LEGACY = branding.LEGACY_KEYRING_SERVICE_NAMES[0]
 PLUGINS = [
+    pytest.param(groq_api, "groq_api_key", "GROQ_API_KEY", id="groq"),
 ]
 
 
