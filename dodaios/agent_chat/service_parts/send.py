@@ -781,7 +781,7 @@ class SendMixin(_HostBase):
             and st.incoming is None
             and not st.control_owned
         ):
-            from dodaios.agent_chat.store import ChatSelection
+            from dodaios.agent_chat.store import ChatSelection, SmartMode
 
             self.store.save_chat_selection(
                 ChatSelection(
@@ -789,6 +789,7 @@ class SendMixin(_HostBase):
                     st.session.model,
                     st.session.effort,
                     st.session.account_id,
+                    smart_mode=SmartMode.MANUAL,
                 )
             )
         from dodaios.core.tool_read_only import set_chat_read_only

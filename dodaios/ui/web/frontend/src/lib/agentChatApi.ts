@@ -99,6 +99,8 @@ export interface ChatSelection {
   model: string;
   effort: string;
   account_id?: string;
+  /** How the model is picked: manual (explicit pick), intelligent, fastest or balanced. */
+  smart_mode?: "manual" | "intelligent" | "fastest" | "balanced";
 }
 
 export async function saveChatSelection(selection: ChatSelection): Promise<ChatSelection> {

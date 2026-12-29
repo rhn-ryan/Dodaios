@@ -363,10 +363,16 @@ async def patch_session(
     session = svc.store.update_session(session_id, **fields)
     assert session is not None
     if session.surface == "jarvis" and {"provider", "model", "effort"}.intersection(fields):
-        from dodaios.agent_chat.store import ChatSelection
+        from dodaios.agent_chat.store import ChatSelection, SmartMode
 
         svc.store.save_chat_selection(
-            ChatSelection(session.provider, session.model, session.effort, session.account_id)
+            ChatSelection(
+                session.provider,
+                session.model,
+                session.effort,
+                session.account_id,
+                smart_mode=SmartMode.MANUAL,
+            )
         )
     if current.surface == "society" and body.permission_mode is not None:
         svc.store.set_permission_override(session_id, session.permission_mode)

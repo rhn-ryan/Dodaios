@@ -322,6 +322,7 @@ _EDITABLE: Final[frozenset[str]] = frozenset(
         "model",
         "effort",
         "account_id",
+        "smart_mode",
         "grant_mode",
         "grants",
         "focus",
@@ -591,6 +592,7 @@ def _coerce(field_name: str, value: Any) -> Any:
         "model",
         "effort",
         "account_id",
+        "smart_mode",
         "workspace_dir",
         "wiki_namespace",
     ):

@@ -87,7 +87,7 @@ def test_pick_catalog_and_voice_created_agent_share_the_exact_model(app, provide
         response = client.put("/api/agent-chat/selection", json=pick)
         assert response.status_code == 200, response.text
         catalog = client.get("/api/agent-chat/catalog?surface=jarvis").json()
-        assert catalog["selection"] == {**pick, "account_id": ""}
+        assert catalog["selection"] == {**pick, "account_id": "", "smart_mode": "manual"}
         assert client.get("/api/agent-chat/catalog?surface=agent").json()["selection"] is None
         # A voice tool call carries no Society chat header.
         response = client.post("/api/society/agents", json={"name": "Helper"})
