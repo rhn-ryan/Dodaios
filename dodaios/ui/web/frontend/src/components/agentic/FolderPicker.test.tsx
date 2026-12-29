@@ -1168,7 +1168,7 @@ describe("GitHub repositories as folders", () => {
 
   it("finds repositories by a typed name, after the folders, and lists a folder once", async () => {
     connected([repo("ruben/webshop"), repo("octo/blog")]);
-    vi.mocked(gitApi.fetchLinkedFolders).mockResolvedValue({ "ruben/webshop": "/home/ruben/webshop" });
+    vi.mocked(gitApi.fetchLinkedFolders).mockResolvedValue({ "ruben/webshop": "/home/user/webshop" });
     await open();
     await screen.findByTestId("github-place");
 

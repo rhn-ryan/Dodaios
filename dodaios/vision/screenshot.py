@@ -287,7 +287,7 @@ def _mss_grab(bbox: dict[str, int]) -> tuple[tuple[int, int], bytes]:
 
     with per_monitor_dpi_context(), mss.mss() as sct:
         raw = sct.grab(bbox)
-    return (tuple(raw.size), raw.rgb)  # type: ignore[return-value]
+    return (tuple(raw.size), raw.rgb)
 
 
 def capture_region(
@@ -478,7 +478,7 @@ class ScreenshotSource:
             from mss.exception import ScreenShotError  # noqa: PLC0415
         except ImportError:
             # mss not installed — ImportError already raised above, unreachable.
-            ScreenShotError = Exception  # type: ignore[assignment,misc]
+            ScreenShotError = Exception
 
         # H1: macOS can return only wallpaper without an error when Screen
         # Recording is missing. Read the state on every capture (silently) and
@@ -529,7 +529,7 @@ class ScreenshotSource:
         from dodaios.platform import screen_access  # noqa: PLC0415
 
         screen_access.verify_frame_is_real(
-            tuple(raw.size),  # type: ignore[arg-type]
+            tuple(raw.size),
             raw.rgb,
             feature="computer_use",
             interactive=False,

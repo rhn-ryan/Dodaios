@@ -1,14 +1,8 @@
 # Agent rules
 
-Routing map for every coding agent in this repo. Detail lives in `docs/`; a folder
-may add its own small `AGENTS.md` (60 lines max, enforced). `AGENTS.md` is the only
-instruction file: a committed `CLAUDE.md` would hide it from Claude Code, and
-`scripts/ci/check_agents_md.py` fails on one. A size gate caps this file at 150 lines
-and 12,000 characters (`scripts/ci/check_agents_md_size.py`).
+Routing map for every coding agent in this repo. Detail lives in `docs/`; a folder may add its own small `AGENTS.md` (60 lines max, enforced). `AGENTS.md` is the only instruction file: a committed `CLAUDE.md` would hide it from Claude Code, and `scripts/ci/check_agents_md.py` fails on one. A size gate caps this file at 150 lines and 12,000 characters (`scripts/ci/check_agents_md_size.py`).
 
-Nothing that identifies a real person, account or machine goes into a tracked file, a commit message, a branch name or a published artifact: no real names, home directories that contain a username, hostnames, device names, personal email addresses, private addresses, machine-local mount paths or credentials. Use placeholders — `Ada`, `/home/user`, `C:\Users\Ada`, `ada@example.com`, `ada-macbook.local`, `192.0.2.10` — and keep the example working instead of deleting it.
-
-Scan before staging, not after committing: the shapes live in test fixtures, docstrings, shell scripts with escaped backslashes, sample configs, committed logs and screenshots, and untracked files that no branch contains. Verify every branch you push, and read the diff as well as the file list. The builtin skill `personal-data-hygiene` carries the patterns, the workflow and what to do when a leak is already pushed; `LICENSE`, `NOTICE`, `.mailmap`, `README*` contributor sections, `SPONSORS.md` and `.github/FUNDING.yml` are exempt on purpose, and purging a pushed leak by rewriting history needs an explicit instruction.
+Nothing that identifies a real person, account or machine goes into a tracked file, a commit message, a branch name or a published artifact: no real names, home directories that contain a username, hostnames, device names, personal email addresses, private addresses, machine-local mount paths or credentials. Use placeholders — `Ada`, `/home/user`, `C:\Users\Ada`, `ada@example.com`, `ada-macbook.local`, `192.0.2.10` — and keep the example working instead of deleting it. Scan before staging, not after committing: the shapes live in test fixtures, docstrings, shell scripts with escaped backslashes, sample configs, committed logs and screenshots, and untracked files that no branch contains. Verify every branch you push, and read the diff as well as the file list. The builtin skill `personal-data-hygiene` carries the patterns, the workflow and what to do when a leak is already pushed; `LICENSE`, `NOTICE`, `.mailmap`, `README*` contributor sections, `SPONSORS.md` and `.github/FUNDING.yml` are exempt on purpose, and purging a pushed leak by rewriting history needs an explicit instruction.
 
 All code, comments, logs, docs and commits are in **English**. Exceptions: the locale
 catalogs and speech-recognition vocabulary. Every supported locale is equal; runtime

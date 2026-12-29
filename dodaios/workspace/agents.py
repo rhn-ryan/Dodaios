@@ -747,6 +747,9 @@ _AGENTS: dict[str, WorkspaceAgent] = {
         # asks no trust dialog of its own.
         needs_trust=False,
         spoken_aliases=("freebuff", "free buff", "free buff cli"),
+        # Ordinary words like "where" score above the near-miss floor against
+        # "freebuff" (0.6).
+        asks_on_near_miss=False,
     ),
     "devin": make_cli_agent(
         "devin",

@@ -94,6 +94,7 @@ def step_devices() -> None:
 async def measure_mic_dbfs(
     duration_s: float = 3.0,
     *,
+    device: int | str | None = None,
     on_frame: Callable[[float, float, int], None] | None = None,
     interactive: bool = False,
     permission_wait_s: float = 0.0,
@@ -115,8 +116,20 @@ async def measure_mic_dbfs(
     default False and asks nothing); ``permission_wait_s`` waits for the dialog.
     """
     max_dbfs = -120.0
+    resolved_device = device
+    if resolved_device is None:
+        try:
+            from dodaios.audio.devices import AUTO_DEVICE
+            from dodaios.core.config import load_config
+
+            configured = str(load_config().audio.input_device or "").strip()
+            if configured and configured != AUTO_DEVICE:
+                resolved_device = configured
+        except Exception:  # noqa: BLE001 — fall back to system default input
+            log.debug("Could not read configured audio.input_device; using default.", exc_info=True)
     try:
         async with MicrophoneCapture(
+            device=resolved_device,
             permission_feature="voice",
             interactive=interactive,
             permission_wait_s=permission_wait_s,

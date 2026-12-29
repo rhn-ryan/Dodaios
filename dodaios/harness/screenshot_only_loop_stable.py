@@ -2934,7 +2934,7 @@ async def _click_with_refine(
             and getattr(ctx, "zoom_before_click", False)
         )
         refined = None
-        if clicked or proactive_zoom:
+        if (clicked or proactive_zoom) and observation is not None:
             # Trust-first (2026-06-10 latency plan Task 3): the refine pass is
             # a full LLM round-trip, and on the FIRST attempt it corrected the
             # model's point by <=5 px in live runs — pure cost (the executor

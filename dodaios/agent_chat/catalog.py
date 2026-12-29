@@ -97,6 +97,8 @@ class CuratedModel:
     efforts: tuple[str, ...] | None = None
     #: A short note the picker shows as the hint ("retires 2026-08-31").
     note: str = ""
+    #: Claude Code's fast mode works on this model (``dodaios.agent_chat.speed``).
+    fast: bool = False
     #: The model's family on a CLI that offers several vendors' models; the
     #: picker ranks each family on its own.
     vendor: str = ""

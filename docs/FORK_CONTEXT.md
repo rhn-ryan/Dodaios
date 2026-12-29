@@ -40,7 +40,7 @@ Living context for external agents syncing this fork (`origin` -> `rhn-ryan/Doda
   - `dodaios/ui/web/frontend/src/lib/curatedModel.ts`, `modelAvailability.ts`
   - `dodaios/ui/web/frontend/src/components/providers/tier/ProviderControls.tsx`
   - `tests/unit/agent_chat/test_model_fallback.py`, `tests/unit/brain/test_seat_health.py`
-- **Sync invariants:** Preserve Freebuff in `CLI_BINARIES`, non-blocking PTY reads, unlimited fallback chain, and `execution_status`/`available` fields on `CuratedModel`.
+- **Sync invariants:** Preserve Freebuff in `CLI_BINARIES`, non-blocking PTY reads, unlimited fallback chain, `CuratedModel.fast` (restored post-merge on `sync/upstream-20261229`), and `execution_status`/`available` fields on `CuratedModel`. Keep `asks_on_near_miss=False` on `freebuff` in `dodaios/workspace/agents.py` so ordinary words like `"where"` do not false-match. *(Note: Freebuff account is currently blocked/inactive; defer further Freebuff-specific fixes — `dodaios.freebuff` carries baseline `5` in `scripts/ci/mypy-baseline.json`.)*
 
 ### 3. FreeLLMApi (FLA) & NVIDIA NIM Provider Support
 - **Context:** Adds FreeLLMApi as a custom provider (routing, availability helpers, API runner wiring) and updates NVIDIA NIM's default model after upstream/vendor retirement of `nvidia/nemotron-3-super-120b-a12b`. On `sync/upstream-20261229`, upstream changed `GATEWAY_DEFAULTS["nvidia"]` in `dodaios/core/model_selection.py` to `moonshotai/kimi-k3.1-pro` while the fork kept `nvidia/nemotron-3.5-super-vl-120b-a12b` in `dodaios/plugins/brain/nvidia.py`.
@@ -58,7 +58,7 @@ Living context for external agents syncing this fork (`origin` -> `rhn-ryan/Doda
 - **Context:** Restores headless voice (`headless_voice.py`) that an earlier upstream sync deleted, previously hardened custom wake-word detection, and fixes missing `settings_view.wake_word.activations.*` i18n keys in `WakeActivationsPanel`. On `sync/upstream-20261229`, the fork adopted upstream's bundled `"Dodaios"` wake engine (`DodaiosWakeProvider` / `resolve_wake_plan()`), removed `dodaios/speech/rolling_whisper_wake.py`, adapted `dodaios/speech/headless_voice.py` to `resolve_wake_plan()`, and retained both the `settings_view.wake_word.activations.*` i18n keys and the exported `WakeActivation` interface.
 - **Key commits / PRs:** `93e9d2ff`, `74a44a9d`, `3fb63cff`, `e60c8dc1`, `78d4ecf1`, `1566f485`, `681e5e99`, `39d4eadc`, `f8a120c0` (PR #6)
 - **Files:**
-  - `dodaios/speech/headless_voice.py`, `pipeline.py`, `wake_candidates.py`, `wake_phrase.py`, `wake_phrase_quality.py` (`rolling_whisper_wake.py` removed in `sync/upstream-20261229`)
+  - `dodaios/speech/headless_voice.py`, `pipeline.py`, `diagnose.py` (`measure_mic_dbfs()` honors `[audio].input_device`), `wake_candidates.py`, `wake_phrase.py`, `wake_phrase_quality.py` (`rolling_whisper_wake.py` and its 2 orphaned tests removed in `sync/upstream-20261229`)
   - `dodaios/plugins/wake/dodaios_provider.py` (`DodaiosWakeProvider`)
   - `dodaios/audio/vad.py`
   - `dodaios/ui/web/frontend/src/views/settings/WakeActivationsPanel.tsx`, `SettingsView.tsx`, `hooks/useWakeWord.ts`
@@ -70,7 +70,7 @@ Living context for external agents syncing this fork (`origin` -> `rhn-ryan/Doda
 - **Context:** Tracks local skill usage and enforces personal-data hygiene rules for the repo.
 - **Key commits / PRs:** `d5dad540`, `323e3622`, `d0a994ff`
 - **Files:**
-  - `dodaios/skills/usage_log.py`
+  - `dodaios/skills/usage_log.py` *(pre-existing WIP: imports `skill_usage_db_path`, absent from `dodaios/core/paths.py` on both `main` and `323e3622e4`; zero callers/tests)*
   - `dodaios/skills/builtin/personal-data-hygiene/SKILL.md`, `dodaios/skills/builtin/__init__.py`
   - `AGENTS.md`
 

@@ -23,6 +23,7 @@ import logging
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 
@@ -772,8 +773,8 @@ class SpeechLikelihood:
         self._speech_threshold = float(speech_threshold)
         self._min_speech_ms = int(min_speech_ms)
         self._session = None
-        self._vad_state = None
-        self._vad_context = None
+        self._vad_state: Any = None
+        self._vad_context: Any = None
         self._webrtc = None
         self._energy_only = False
         self._ensure_model()
