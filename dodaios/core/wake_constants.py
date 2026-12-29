@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
+from pathlib import Path
 
-WAKE_ENGINES: tuple[str, ...] = ("dodaios",)
+WAKE_ENGINES: tuple[str, ...] = (
+    "auto",
+    "dodaios",
+    "openwakeword",
+    "vosk_kws",
+    "stt_match",
+    "custom_onnx",
+)
 DEFAULT_WAKE_PHRASE = "Dodaios"
 # Both overlapping windows must clear this score. The synthetic development
 # set includes noisy near words that clear 0.98 in two successive windows.
@@ -218,3 +227,92 @@ def sound_fold(token: str) -> str:
             continue
         out.append(ch)
     return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Vosk model directory resolution (vosk_kws engine)
+# ---------------------------------------------------------------------------
+
+
+def _vosk_models_root(data_dir: str | None = None) -> Path:
+    """Per-install Vosk model store: ``<data>/wake_models/vosk/<lang>/``."""
+    base = data_dir or os.environ.get("JARVIS__MEMORY__DATA_DIR")
+    if not base:
+        from dodaios.core.instance import resolve_data_dir
+        from dodaios.core.paths import repo_root
+
+        base = str(resolve_data_dir(repo_root()))
+    return Path(base) / "wake_models" / "vosk"
+
+
+def _is_vosk_model_dir(cand: Path) -> bool:
+    """True when ``cand`` itself is an extracted Vosk model."""
+    return (
+        (cand / "am").is_dir()
+        or (cand / "conf" / "model.conf").is_file()
+        or (cand / "final.mdl").is_file()
+    )
+
+
+def _vosk_model_dir(cand: Path) -> Path | None:
+    """The extracted model dir inside a language folder, or None."""
+    if _is_vosk_model_dir(cand):
+        return cand
+    for sub in sorted(p for p in cand.iterdir() if p.is_dir()):
+        if _is_vosk_model_dir(sub):
+            return sub
+    return None
+
+
+def resolve_vosk_model_path(language: str | None) -> str | None:
+    """Absolute path to an extracted Vosk model dir for ``language``, or None."""
+    root = _vosk_models_root()
+    if not root.is_dir():
+        return None
+    lang = (language or "").strip().lower().split("-")[0]
+    candidates: list[Path] = []
+    if lang and lang != "auto":
+        candidates.append(root / lang)
+    else:
+        candidates.extend(sorted(p for p in root.iterdir() if p.is_dir()))
+    for cand in candidates:
+        if cand.is_dir():
+            found = _vosk_model_dir(cand)
+            if found is not None:
+                return str(found)
+    return None
+
+
+def resolve_vosk_model_paths(primary_language: str | None = None) -> list[str]:
+    """Every installed Vosk model dir, primary language (if any) first."""
+    root = _vosk_models_root()
+    if not root.is_dir():
+        return []
+    out: list[str] = []
+    primary = resolve_vosk_model_path(primary_language)
+    if primary is not None:
+        out.append(primary)
+    for lang_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+        found = _vosk_model_dir(lang_dir)
+        if found is not None and str(found) not in out:
+            out.append(str(found))
+    return out
+
+
+__all__ = [
+    "WAKE_ENGINES",
+    "DEFAULT_WAKE_PHRASE",
+    "PRODUCTION_WAKE_THRESHOLD",
+    "STT_HALLUCINATION_RE",
+    "SILENCE_HALLUCINATION_MAX_S",
+    "is_silence_hallucination",
+    "WAKE_PREFIXES",
+    "INSTANT_WAKE_PHRASES",
+    "normalize_phrase",
+    "normalize_phrase_for_match",
+    "phrase_core",
+    "phrase_core_for_match",
+    "sound_fold",
+    "resolve_vosk_model_path",
+    "resolve_vosk_model_paths",
+]

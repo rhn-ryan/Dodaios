@@ -1,2 +1,29 @@
-// Mirrored by dodaios.core.wake_constants.WAKE_ENGINES.
-export const WAKE_ENGINES = ["dodaios"] as const;
+// Mirror of dodaios/core/wake_constants.py WAKE_ENGINES.
+//
+// This is the TypeScript layer of the five-layer anti-drift enum
+// (Python <-> TOML <-> Pydantic <-> TypeScript <-> UI). It is kept in lockstep
+// with the Python source of truth by
+// tests/unit/speech/test_wake_engine_parity.py — if you add or rename an
+// engine in wake_constants.py, update this array or the parity test fails.
+
+export const WAKE_ENGINES = [
+  "auto",
+  "dodaios",
+  "openwakeword",
+  "vosk_kws",
+  "stt_match",
+  "custom_onnx",
+] as const;
+
+export type WakeEngine = (typeof WAKE_ENGINES)[number];
+
+// Human-friendly labels for the Settings dropdown (i18n keys live under
+// settings_view.wake_word.engine_options.* in the locale files).
+export const WAKE_ENGINE_I18N_KEY: Record<WakeEngine, string> = {
+  auto: "settings_view.wake_word.engine_options.auto",
+  dodaios: "settings_view.wake_word.engine_options.dodaios",
+  openwakeword: "settings_view.wake_word.engine_options.openwakeword",
+  vosk_kws: "settings_view.wake_word.engine_options.vosk_kws",
+  stt_match: "settings_view.wake_word.engine_options.stt_match",
+  custom_onnx: "settings_view.wake_word.engine_options.custom_onnx",
+};
