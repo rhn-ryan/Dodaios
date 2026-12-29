@@ -24,7 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, get_args, get_origin
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from .ack_brain_config import AckBrainConfig
 from .branding import KEYRING_SERVICE_NAME, LEGACY_KEYRING_SERVICE_NAMES
@@ -39,7 +39,7 @@ from .protocols import RiskTier
 from .provider_failover_config import ProviderFailoverConfigMixin
 
 # Pure stdlib: the wake-engine enum + the default phrase (single source of truth).
-from .wake_constants import DEFAULT_WAKE_PHRASE
+from .wake_constants import DEFAULT_WAKE_PHRASE, WAKE_ENGINES
 
 # Paths
 
@@ -291,20 +291,62 @@ class PersonaConfig(BaseModel):
 
 
 class WakeWordConfig(BaseModel):
-    """Migrate obsolete names, provider choices and user paths on read.
+    """User-editable ``[trigger.wake_word]``; supports bundled Dodaios and custom phrases."""
 
-    The opt-in is a separate trigger setting. Reading a configuration never
-    starts listening or changes files on disk.
-    """
+    # extra="allow": future or legacy sub-keys survive a self-mod round-trip (AP-16).
+    model_config = ConfigDict(extra="allow")
 
-    model_config = ConfigDict(frozen=True, extra="ignore")
     phrase: str = DEFAULT_WAKE_PHRASE
-    engine: str = "dodaios"
+    # Detection engine; "auto" picks the best path for the phrase (bundled "dodaios"
+    # model when phrase is Dodaios, otherwise custom_onnx -> vosk_kws -> stt_match).
+    engine: str = "auto"
+    custom_model_path: str = ""
+    # Language the wake word is SPOKEN in, independent of [ui].language; "auto" keeps the legacy
+    # cascade. Resolved by dodaios/speech/wake_model_fetch.py::resolve_wake_language.
+    language: str = "auto"
+    # READ-COMPAT ONLY, ignored at runtime (the Sensitivity slider was removed); kept so old files
+    # parse (AP-16).
+    sensitivity: float = 0.5
+    fuzzy_match_ratio: float = 0.8
+    # Opt-in Strict mode: wait for a short spoken follow-up before opening a session.
+    strict_mode: bool = False
+    strict_followup_s: float = 4.0
+    # Deprecated porcupine-era keys (never wired), kept so an old jarvis.toml still validates.
+    provider: str = "openwakeword"
+    keyword: str = "jarvis"
+    custom_keyword_file: str = ""
 
-    @field_validator("phrase", "engine", mode="before")
+    @field_validator("engine", mode="before")
     @classmethod
-    def _migrate(cls, value: object, info: ValidationInfo) -> str:
-        return DEFAULT_WAKE_PHRASE if info.field_name == "phrase" else "dodaios"
+    def _coerce_engine(cls, value: object) -> str:
+        text = str(value or "").strip().lower()
+        return text if text in WAKE_ENGINES else "auto"
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def _coerce_language(cls, value: object) -> str:
+        # Normalize only; unknown values fall through the cascade in resolve_wake_language (AP-16).
+        text = str(value or "").strip().lower()
+        return text or "auto"
+
+    @field_validator("sensitivity", mode="before")
+    @classmethod
+    def _floor_sensitivity(cls, value: object) -> float:
+        try:
+            number = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0.5
+        # Lift below-floor values instead of rejecting (AP-16); 0.5 restores a working wake.
+        return min(1.0, max(0.5, number))
+
+    @field_validator("strict_followup_s", mode="before")
+    @classmethod
+    def _clamp_strict_followup(cls, value: object) -> float:
+        try:
+            number = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 4.0
+        return min(10.0, max(1.0, number))
 
 
 class TriggerConfig(BaseModel):

@@ -71,13 +71,13 @@ def test_no_wake_word_gives_no_invented_name() -> None:
 
 def test_the_block_carries_name_and_character(soul: Path) -> None:
     text = identity_block(_config("Hey George"), path=soul)
-    assert text.index("YOUR NAME IS DODAIOS") < text.index("## Your character (SOUL.md)")
+    assert text.index("YOUR NAME IS GEORGE") < text.index("## Your character (SOUL.md)")
     assert "Direct, precise, with dry humor." in text
 
 
 def test_a_missing_soul_still_states_the_name(tmp_path: Path) -> None:
     text = identity_block(_config("Hey George"), path=tmp_path / "missing.md")
-    assert text == name_directive("Dodaios")
+    assert text == name_directive("George")
 
 
 def test_an_edit_reaches_the_next_prompt(soul: Path, monkeypatch) -> None:
@@ -103,9 +103,9 @@ def test_the_gpt_live_session_states_the_identity(soul: Path) -> None:
     wire = build_session_config(
         LiveConfig(configured=True, backend_model="m"), language="de", tools=[], identity=block
     )
-    assert wire["instructions"].startswith("YOUR NAME IS DODAIOS")
-    assert wire["delegation"]["responses"]["instructions"].startswith("YOUR NAME IS DODAIOS")
-    assert "You are Dodaios" in wire["instructions"]
+    assert wire["instructions"].startswith("YOUR NAME IS GEORGE")
+    assert wire["delegation"]["responses"]["instructions"].startswith("YOUR NAME IS GEORGE")
+    assert "You are George" in wire["instructions"]
 
 
 def test_the_gpt_live_session_without_identity_defaults_to_dodaios() -> None:
@@ -132,6 +132,6 @@ def test_a_gpt_live_call_carries_the_standing_instructions(tmp_path: Path, monke
     config = _config("Hey George")
     agent_instructions.save_agent_instructions(config, "Call me Ruben. Answer in German.")
     text = _identity(config)
-    assert text.startswith("YOUR NAME IS DODAIOS")
-    assert "(from Dodaios.md;" in text
+    assert text.startswith("YOUR NAME IS GEORGE")
+    assert "(from George.md;" in text
     assert "Call me Ruben. Answer in German." in text

@@ -290,20 +290,20 @@ def test_retired_seed_plugins_are_dropped_from_stale_overrides(
 ) -> None:
     clear_cache()
     retired = {
-        "id": "gmail",
-        "display_name": "Gmail",
+        "id": "shopify",
+        "display_name": "Shopify",
         "description": "Retired built-in entry",
-        "category": "Calendar & Mail",
-        "logo_slug": "gmail",
+        "category": "Knowledge & Reading",
+        "logo_slug": "shopify",
         "auth": {"mode": "local"},
     }
     custom_local = {
-        "id": "gmail",
-        "display_name": "Custom Local Mail",
+        "id": "shopify",
+        "display_name": "Custom Local Shop",
         "description": "User-authored local connector",
-        "category": "Calendar & Mail",
+        "category": "Knowledge & Reading",
         "source": "local",
-        "logo_slug": "gmail",
+        "logo_slug": "shopify",
         "auth": {"mode": "local"},
     }
     override = tmp_path / "plugin_catalog.json"
@@ -313,14 +313,14 @@ def test_retired_seed_plugins_are_dropped_from_stale_overrides(
     )
     monkeypatch.setattr(catalog_data, "_DEFAULT_CATALOG_PATH", override)
 
-    assert load_catalog().by_id("gmail") is None
+    assert load_catalog().by_id("shopify") is None
     clear_cache()
 
     override.write_text(
         json.dumps({"version": 1, "schema_version": "old", "plugins": [custom_local]}),
         encoding="utf-8",
     )
-    assert load_catalog().by_id("gmail") is not None
+    assert load_catalog().by_id("shopify") is not None
     clear_cache()
 
 
@@ -474,24 +474,54 @@ def test_telegram_is_pat_telegram_path_no_mcp() -> None:
     assert spec.mcp_server is None
 
 
-def test_seed_contains_only_developer_and_dev_adjacent_plugins() -> None:
+def test_seed_contains_developer_and_restored_assistant_plugins() -> None:
     ids = {p.id for p in _seed().plugins}
     assert ids == {
+        "agentmail",
+        "airtable",
         "amd_gpu",
+        "apollo",
+        "asana",
         "atlassian",
         "aws",
         "azure",
+        "buffer",
+        "cal_com",
+        "canva",
+        "clickup",
         "cloudflare",
         "discord",
+        "dropbox",
         "figma",
         "github",
         "gitlab",
+        "gmail",
+        "google_calendar",
         "google_cloud",
+        "google_drive",
+        "granola",
+        "higgsfield",
+        "home_assistant",
+        "hubspot",
         "linear",
+        "linkedin",
+        "microsoft_todo",
         "notion",
+        "onedrive",
+        "onenote",
+        "outlook",
+        "salesforce",
+        "sharepoint",
         "slack",
+        "spotify",
         "stripe",
         "supabase",
+        "teams",
         "telegram",
+        "todoist",
         "vercel",
+        "x",
+        "youtube_music",
+        "youtube_studio",
+        "zoom",
     }

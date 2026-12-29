@@ -32,8 +32,15 @@ def resolve_plan(cfg: Any = None) -> Any:
     """The concrete wake-word plan for this configuration."""
     from dodaios.speech.wake_phrase import resolve_wake_plan
 
-    _ = cfg
-    return resolve_wake_plan()
+    if cfg is None:
+        return resolve_wake_plan()
+    from dodaios.speech.wake_model_fetch import resolve_wake_language
+
+    return resolve_wake_plan(
+        cfg.trigger.wake_word,
+        local_whisper_available=_module_available("faster_whisper"),
+        language=resolve_wake_language(cfg),
+    )
 
 
 def build_pipeline(
@@ -50,9 +57,16 @@ def build_pipeline(
 
     plan = resolve_plan(cfg)
     if not plan.wake_available:
-        log.warning("Wake word unavailable for {!r}: bundled wake model not found.", plan.phrase)
+        log.warning("Wake word unavailable for {!r}: {}", plan.phrase, plan.message)
+    elif getattr(plan, "degraded", False):
+        log.warning("Wake word degraded: {}", plan.message)
     else:
-        log.info("Wake plan: engine={} phrase={!r}", plan.engine, plan.phrase)
+        log.info(
+            "Wake plan: engine={} phrase={!r} — {}",
+            plan.engine,
+            plan.phrase,
+            getattr(plan, "message", ""),
+        )
 
     stt = build_stt_from_config(cfg.stt)
     try:
@@ -84,6 +98,7 @@ def build_pipeline(
         stt=stt,
         tts=tts,
         brain_callback=brain_callback,
+        enable_wake=plan.wake_available,
         continue_listening_after_response=not cfg.trigger.single_turn_mode,
         idle_timeout_s=cfg.trigger.session_idle_timeout_s,
         bus=bus,
@@ -125,7 +140,7 @@ async def run_headless_voice(
         try:
             app.state.speech_pipeline = pipeline
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("could not attach speech_pipeline to app.state", exc_info=True)
     log.info("Headless voice pipeline starting (wake word + dictation).")
     try:
         await pipeline.run()
@@ -137,4 +152,4 @@ async def run_headless_voice(
         try:
             runtime_refs.set_speech_pipeline(None)
         except Exception:  # noqa: BLE001
-            pass
+            log.debug("could not clear headless speech pipeline ref", exc_info=True)
