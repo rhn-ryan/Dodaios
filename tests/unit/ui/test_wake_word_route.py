@@ -1,4 +1,4 @@
-"""The fixed vocabulary and live microphone activation API."""
+"""GET/PUT /api/settings/wake-word — bundled Dodaios and custom wake-word REST surface."""
 
 from __future__ import annotations
 
@@ -12,10 +12,14 @@ from dodaios.ui.web.settings_routes import router
 
 
 class _FakePipeline:
-    """Record live activation."""
+    """Record live-applied wake plans and activation."""
 
     def __init__(self) -> None:
+        self.applied = None
         self.activation: bool | None = None
+
+    def set_wake_plan(self, plan: object) -> None:
+        self.applied = plan
 
     def set_wake_activation(self, enabled: bool) -> None:
         self.activation = enabled
@@ -35,17 +39,149 @@ def _client(
     return TestClient(app)
 
 
-def test_only_dodaios_and_no_download_or_override() -> None:
-    client = _client()
-    assert client.get("/api/settings/wake-word").json() == {
-        "phrase": "Dodaios",
-        "engine": "dodaios",
-        "enabled": False,
-        "wake_available": True,
-    }
-    assert client.put("/api/settings/wake-word", json={"phrase": "Other"}).status_code == 405
-    for route in ("download-model", "enable-local-speech"):
-        assert client.post(f"/api/settings/wake-word/{route}").status_code == 404
+def test_get_returns_bundled_dodaios_and_custom_options() -> None:
+    body = _client().get("/api/settings/wake-word").json()
+    assert body["phrase"] == "Dodaios"
+    assert body["engine"] == "auto"
+    assert body["enabled"] is False
+    assert body["wake_available"] is True
+    assert body["language"] == "auto"
+    assert "dodaios" in body["engines"]
+    assert "auto" in body["engines"] and "stt_match" in body["engines"]
+    assert isinstance(body["local_whisper_available"], bool)
+    assert "sensitivity" not in body
+
+
+def test_put_dodaios_resolves_bundled_engine() -> None:
+    pipe = _FakePipeline()
+    resp = _client(pipeline=pipe).put(
+        "/api/settings/wake-word",
+        json={"phrase": "Dodaios", "engine": "auto", "persist": False},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["resolved_engine"] == "dodaios"
+    assert body["wake_available"] is True
+    assert body["applied_live"] is True
+    assert body["restart_required"] is False
+    assert pipe.applied is not None
+    assert pipe.applied.engine == "dodaios"
+
+
+def test_put_custom_phrase_never_resolves_to_a_pretrained_model() -> None:
+    pipe = _FakePipeline()
+    resp = _client(pipeline=pipe).put(
+        "/api/settings/wake-word",
+        json={"phrase": "Alexa", "engine": "auto", "persist": False},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["resolved_engine"] in ("stt_match", "vosk_kws", "none")
+    assert body["applied_live"] is True
+    assert body["restart_required"] is False
+    assert body["persisted"] is False
+    assert pipe.applied is not None
+    assert pipe.applied.oww_keyword == "alexa"
+
+
+def test_put_without_pipeline_reports_restart_required() -> None:
+    body = (
+        _client()
+        .put(
+            "/api/settings/wake-word",
+            json={"phrase": "Alexa", "engine": "auto", "persist": False},
+        )
+        .json()
+    )
+    assert body["applied_live"] is False
+    assert body["restart_required"] is True
+
+
+def test_put_omits_tuning_fields_so_persist_does_not_clobber(monkeypatch) -> None:
+    from dodaios.core import config_writer
+
+    captured: dict = {}
+
+    def _fake_set_wake_word(
+        phrase,
+        *,
+        engine=None,
+        custom_model_path=None,
+        fuzzy_match_ratio=None,
+        path=None,
+    ):
+        captured.update(
+            phrase=phrase,
+            engine=engine,
+            custom_model_path=custom_model_path,
+            fuzzy_match_ratio=fuzzy_match_ratio,
+        )
+
+    monkeypatch.setattr(config_writer, "set_wake_word", _fake_set_wake_word)
+
+    resp = _client().put(
+        "/api/settings/wake-word",
+        json={"phrase": "Computer", "engine": "auto", "persist": True},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["persisted"] is True
+    assert captured["phrase"] == "Computer"
+    assert captured["fuzzy_match_ratio"] is None
+    assert "sensitivity" not in captured
+
+
+def test_put_with_legacy_sensitivity_is_accepted_but_ignored() -> None:
+    resp = _client().put(
+        "/api/settings/wake-word",
+        json={
+            "phrase": "Computer",
+            "engine": "auto",
+            "sensitivity": 0.9,
+            "persist": False,
+        },
+    )
+    assert resp.status_code == 200
+    assert "sensitivity" not in resp.json()
+
+
+def test_download_model_route_reports_provisioning_result(monkeypatch) -> None:
+    from dodaios.speech import wake_model_fetch as wmf
+
+    monkeypatch.setattr(wmf, "resolve_wake_language", lambda _cfg: "en")
+    monkeypatch.setattr(wmf, "ensure_vosk_model", lambda lang: f"/models/{lang}")
+    monkeypatch.setattr(wmf, "vosk_model_present", lambda _lang: True)
+
+    resp = _client().post("/api/settings/wake-word/download-model")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["present"] is True
+    assert body["message_code"] == "model_ready"
+
+
+def test_a_failing_wake_plan_preview_still_saves_the_name(monkeypatch) -> None:
+    import dodaios.core.config_writer as config_writer
+    import dodaios.speech.wake_phrase as wake_phrase
+
+    def broken_plan(*_args, **_kwargs):
+        raise RuntimeError("no wake plan on this machine")
+
+    saved: list[str] = []
+    monkeypatch.setattr(wake_phrase, "resolve_wake_plan", broken_plan)
+    monkeypatch.setattr(config_writer, "set_wake_word", lambda phrase, **_kw: saved.append(phrase))
+    pipe = _FakePipeline()
+    resp = _client(pipeline=pipe).put(
+        "/api/settings/wake-word",
+        json={"phrase": "Jarvis", "engine": "auto", "persist": True},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True and body["persisted"] is True
+    assert saved == ["Jarvis"]
+    assert body["resolved_engine"] == "none" and body["wake_available"] is False
+    assert pipe.applied is None and body["restart_required"] is True
 
 
 def test_broken_install_cannot_enable_but_can_disable(monkeypatch, tmp_path) -> None:
@@ -55,7 +191,7 @@ def test_broken_install_cannot_enable_but_can_disable(monkeypatch, tmp_path) -> 
     monkeypatch.setattr(assets, "_WAKEWORD_DIR", tmp_path)
     saved = []
     monkeypatch.setattr(config_writer, "set_wake_word_enabled", saved.append)
-    client = _client()
+    client = _client(wake_word=WakeWordConfig(phrase="Dodaios", engine="dodaios"))
     assert not client.get("/api/settings/wake-word").json()["wake_available"]
     assert (
         client.post("/api/settings/wake-word/activation", json={"enabled": True}).status_code == 503

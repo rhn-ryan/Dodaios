@@ -54,17 +54,19 @@ Living context for external agents syncing this fork (`origin` -> `rhn-ryan/Doda
   - `dodaios/ui/web/frontend/src/lib/freellmapiRouting.ts`
 - **Sync invariants:** Keep `freellmapi` registered in `dodaios/providers/catalog.py` and keep NVIDIA NIM default at `nvidia/nemotron-3.5-super-vl-120b-a12b` (do not revert to retired `nemotron-3-super-120b-a12b`).
 
-### 4. Headless Voice Pipeline, Wake Word Reliability & Activations UI i18n
-- **Context:** Restores headless voice (`headless_voice.py`) that an earlier upstream sync deleted, previously hardened custom wake-word detection, and fixes missing `settings_view.wake_word.activations.*` i18n keys in `WakeActivationsPanel`. On `sync/upstream-20261229`, the fork adopted upstream's bundled `"Dodaios"` wake engine (`DodaiosWakeProvider` / `resolve_wake_plan()`), removed `dodaios/speech/rolling_whisper_wake.py`, adapted `dodaios/speech/headless_voice.py` to `resolve_wake_plan()`, and retained both the `settings_view.wake_word.activations.*` i18n keys and the exported `WakeActivation` interface.
-- **Key commits / PRs:** `93e9d2ff`, `74a44a9d`, `3fb63cff`, `e60c8dc1`, `78d4ecf1`, `1566f485`, `681e5e99`, `39d4eadc`, `f8a120c0` (PR #6)
+### 4. Headless Voice Pipeline, Custom Wake Word & Activations UI i18n
+- **Context:** Restores headless voice (`headless_voice.py`), custom wake-word detection alongside the bundled `"Dodaios"` model, wake-phrase-derived custom assistant naming, and `settings_view.wake_word.activations.*` i18n keys in `WakeActivationsPanel`. On `restore/combined`, the fork re-integrated custom wake-word stack (`rolling_whisper_wake.py`, `openwakeword_provider.py`, `vosk_kws_provider.py`, `wake_model_fetch.py`, `wake_verifier.py`, `embedding_model.onnx`, `melspectrogram.onnx`) and mounted `WakeActivationsPanel` in `SettingsView.tsx` while keeping the bundled `"Dodaios"` wake engine (`DodaiosWakeProvider` / `dodaios.npz`).
+- **Key commits / PRs:** `93e9d2ff`, `74a44a9d`, `3fb63cff`, `e60c8dc1`, `78d4ecf1`, `1566f485`, `681e5e99`, `39d4eadc`, `f8a120c0` (PR #6), `restore/wake-word`, `restore/custom-name`
 - **Files:**
-  - `dodaios/speech/headless_voice.py`, `pipeline.py`, `diagnose.py` (`measure_mic_dbfs()` honors `[audio].input_device`), `wake_candidates.py`, `wake_phrase.py`, `wake_phrase_quality.py` (`rolling_whisper_wake.py` and its 2 orphaned tests removed in `sync/upstream-20261229`)
-  - `dodaios/plugins/wake/dodaios_provider.py` (`DodaiosWakeProvider`)
-  - `dodaios/audio/vad.py`
+  - `dodaios/speech/headless_voice.py`, `pipeline.py`, `diagnose.py` (`measure_mic_dbfs()` honors `[audio].input_device`), `rolling_whisper_wake.py`, `wake_candidates.py`, `wake_model_fetch.py`, `wake_phrase.py`, `wake_phrase_quality.py`, `wake_verifier.py`
+  - `dodaios/plugins/wake/dodaios_provider.py` (`DodaiosWakeProvider`), `openwakeword_provider.py`, `vosk_kws_provider.py`, `vosk_native.py`
+  - `dodaios/assets/wakeword/dodaios.npz`, `embedding_model.onnx`, `melspectrogram.onnx`
+  - `dodaios/brain/assistant_name.py` (wake-phrase-derived naming + `agent_brand_from_name()`, `agentBrand.ts`)
+  - `dodaios/audio/vad.py`, `wake_normalizer.py`
   - `dodaios/ui/web/frontend/src/views/settings/WakeActivationsPanel.tsx`, `SettingsView.tsx`, `hooks/useWakeWord.ts`
   - `dodaios/ui/web/frontend/src/i18n/locales/{en,de,es,pt,zh}.json`
-  - `tests/unit/speech/test_wake_*.py`, `dodaios/ui/web/frontend/src/i18n/wake-activations-i18n-parity.test.ts`
-- **Sync invariants:** Keep `headless_voice.py` (using `resolve_wake_plan()`) and its launcher call site; keep the bundled `"Dodaios"` wake engine (`DodaiosWakeProvider`); keep the exported `WakeActivation` interface and all `settings_view.wake_word.activations.*` keys across all 5 locales.
+  - `tests/unit/speech/test_wake_*.py`, `tests/unit/speech/test_rolling_whisper_wake_noise_gates.py`, `dodaios/ui/web/frontend/src/i18n/wake-activations-i18n-parity.test.ts`
+- **Sync invariants:** Keep `headless_voice.py` (using `resolve_wake_plan()`) and its launcher call site; keep both the bundled `"Dodaios"` wake engine (`DodaiosWakeProvider`) and the custom wake-word stack (6-engine `WAKE_ENGINES`, `PUT /api/settings/wake-word`, `POST /api/settings/wake-word/download-model`); keep wake-phrase-derived assistant naming; keep `WakeActivationsPanel` mounted with the exported `WakeActivation` interface and all `settings_view.wake_word.activations.*` keys across all 5 locales.
 
 ### 5. Skill Usage Ledger & Personal Data Hygiene
 - **Context:** Tracks local skill usage and enforces personal-data hygiene rules for the repo.
@@ -83,6 +85,11 @@ Living context for external agents syncing this fork (`origin` -> `rhn-ryan/Doda
   - `dodaios/ui/web/server_parts/websocket.py`
   - `dodaios/ui/web/frontend/src/lib/realtimeAudio.ts`, `components/home/useCallMute.ts`
 - **Sync invariants:** Keep `_SafeWebSocket` teardown guards, `_drain_and_stop_sender()` racing `audio_queue.join()` against sender failure, `socket.onclose` resolving `this.finalized` immediately, and serialized `POST /api/voice/mic-mute` toggles.
+
+### 7. Restored Fork Capabilities (`restore/combined`)
+- **Groq Whisper STT (`restore/groq-stt`):** Restored `dodaios/plugins/stt/groq_api.py` (with bias prompt support), `groq-api` entry point in `pyproject.toml` (keeping all surviving STT entry points), and `tests/unit/plugins/stt/test_groq_api_bias_prompt.py`.
+- **Voice Self-Mod Flow (`restore/self-mod`):** Restored `dodaios/voice/self_mod_flow.py` (`dodaios/voice/__init__.py`), `tests/unit/voice/test_self_mod_flow.py`, and selective relaxation in `dodaios/core/self_mod/forbidden.py` while keeping all hard locks and `is_forbidden()` normalization.
+- **Marketplace Plugins & Skills (`restore/plugins`):** Restored 30 marketplace plugins, 29 usage cards, and 30 `plugin-*` builtin skills (47 total in `seed_catalog.json` and `plugin-e2e-audit.json`) while keeping `cloudflare` OAuth unchanged and retaining `personal-data-hygiene`, `peer-build`, and `planner-builder`.
 
 ## Maintenance Rule
 Whenever any agent or developer adds, changes, or removes a custom feature/fix on `rhn-ryan/Dodaios`, update the relevant entry in this file (files, commits/PRs, invariants) in the same commit or PR.
