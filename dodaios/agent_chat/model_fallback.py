@@ -50,7 +50,7 @@ EXHAUSTED_KIND: Final[str] = "model_fallback_exhausted"
 #: ``[agentic_ide] model_fallback_chains`` names one.
 DEFAULT_CHAINS: Final[dict[str, tuple[str, ...]]] = {
     "claude-cli": ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"),
-    "codex-cli": ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"),
+    "codex-cli": ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"),
     "freebuff-cli": (
         "deepseek-v4.1-flash-efficient",
         "deepseek-v4.1-flash",
@@ -99,37 +99,6 @@ _HIGH_COMPLEXITY_RE = re.compile(
     r"\b(?:architect(?:ure)?|refactor|plan(?:ning)?|design|migration|security|audit|"
     r"debug|investigate|root[- ]cause|multi[- ]file|complex|concurrency|distributed|"
     r"state machine|reflection)\b",
-    re.IGNORECASE,
-)
-_MONTHS: Final[dict[str, int]] = {
-    name: index
-    for index, names in enumerate(
-        (
-            ("jan", "january"),
-            ("feb", "february"),
-            ("mar", "march"),
-            ("apr", "april"),
-            ("may",),
-            ("jun", "june"),
-            ("jul", "july"),
-            ("aug", "august"),
-            ("sep", "sept", "september"),
-            ("oct", "october"),
-            ("nov", "november"),
-            ("dec", "december"),
-        ),
-        start=1,
-    )
-    for name in names
-}
-#: "resets Nov 17 at 12am (Europe/Berlin)", "resets Oct 9, 10am", "try again at
-#: Nov 21st, 2026 3:41 PM".
-_DATED_RESET = re.compile(
-    r"(?:resets|try again at|available again at)\s+(?:on\s+)?"
-    r"(?P<month>[A-Z][a-z]{2,8})\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+"
-    r"(?:(?P<year>\d{4}),?\s+)?(?:at\s+)?"
-    r"(?P<hour>\d{1,2})(?::(?P<minute>\d\d))?\s*(?P<meridiem>[ap]\.?m\.?)?"
-    r"(?:\s*\((?P<tz>[A-Za-z_]+(?:/[A-Za-z_+-]+)*)\))?",
     re.IGNORECASE,
 )
 #: "resets 3pm (Europe/Berlin)": a time of day, the next one.
@@ -268,31 +237,15 @@ def parse_reset(text: str | None, *, now: float | None = None) -> float | None:
     if not text:
         return None
     base = time.time() if now is None else now
-    match = _DATED_RESET.search(text)
-    if match and match.group("month").lower().rstrip(".") in _MONTHS:
-        zone = _zone(match.group("tz"))
-        hour = _hour24(int(match.group("hour")), match.group("meridiem"))
-        if hour is not None:
-            here = datetime.fromtimestamp(base, tz=zone) if zone else datetime.fromtimestamp(base)
-            year = int(match.group("year") or here.year)
-            try:
-                at = here.replace(
-                    year=year,
-                    month=_MONTHS[match.group("month").lower().rstrip(".")],
-                    day=int(match.group("day")),
-                    hour=hour,
-                    minute=int(match.group("minute") or 0),
-                    second=0,
-                    microsecond=0,
-                )
-            except ValueError:  # "Feb 30": not a date
-                at = None
-            if at is not None:
-                if not match.group("year") and at.timestamp() < base - 86400:
-                    at = at.replace(year=year + 1)
-                stamp = at.timestamp()
-                if 0 < stamp - base <= _MAX_RESET_S:
-                    return stamp
+    try:
+        from dodaios.brain import seat_health
+
+        dated = seat_health.parse_dated_reset(text, now=base, max_reset_s=_MAX_RESET_S)
+    except (ImportError, ValueError):
+        log.debug("model_fallback: dated reset parser unavailable", exc_info=True)
+        dated = None
+    if dated is not None:
+        return dated
     match = _CLOCK_RESET.search(text)
     if match:
         zone = _zone(match.group("tz"))

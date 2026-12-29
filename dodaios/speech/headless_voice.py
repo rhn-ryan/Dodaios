@@ -28,16 +28,12 @@ def _module_available(name: str) -> bool:
         return False
 
 
-def resolve_plan(cfg: Any) -> Any:
+def resolve_plan(cfg: Any = None) -> Any:
     """The concrete wake-word plan for this configuration."""
-    from dodaios.speech.wake_model_fetch import resolve_wake_language
     from dodaios.speech.wake_phrase import resolve_wake_plan
 
-    return resolve_wake_plan(
-        cfg.trigger.wake_word,
-        local_whisper_available=_module_available("faster_whisper"),
-        language=resolve_wake_language(cfg),
-    )
+    _ = cfg
+    return resolve_wake_plan()
 
 
 def build_pipeline(
@@ -54,48 +50,11 @@ def build_pipeline(
 
     plan = resolve_plan(cfg)
     if not plan.wake_available:
-        log.warning(
-            "Wake word unavailable for {!r}: {}", plan.phrase, plan.message
-        )
-    elif plan.degraded:
-        log.warning("Wake word degraded: {}", plan.message)
+        log.warning("Wake word unavailable for {!r}: bundled wake model not found.", plan.phrase)
     else:
-        log.info(
-            "Wake plan: engine={} phrase={!r} — {}",
-            plan.engine,
-            plan.phrase,
-            plan.message,
-        )
+        log.info("Wake plan: engine={} phrase={!r}", plan.engine, plan.phrase)
 
-    # ``stt`` is the pipeline's LOCAL wake/preview recognizer; the utterance
-    # recognizer is built separately from cfg.stt inside SpeechPipeline. On the
-    # transcript-match wake path that local instance is mandatory: handed the
-    # cloud STT instead, RollingWhisperWake uploads a chunk every couple of
-    # seconds to a provider that only wanted post-wake audio (the 2026-11-20
-    # Groq 429 storm). Build the same small CPU wake model the desktop uses, and
-    # only arm the rolling detector when that build really produced a local one.
-    local_wake_stt: Any = None
-    if plan.engine == "stt_match":
-        try:
-            from dodaios.plugins.stt import build_wake_whisper
-
-            stt_language = getattr(cfg.stt, "language", None)
-            local_wake_stt = build_wake_whisper(
-                cfg.stt,
-                language=(
-                    None if str(stt_language or "").lower() in ("", "auto") else stt_language
-                ),
-                wake_phrase=plan.phrase,
-                fast_first=True,
-            )
-            log.info("Wake transcript matcher: local Whisper built for {!r}.", plan.phrase)
-        except Exception as exc:  # noqa: BLE001 — wake degrades, dictation does not
-            log.warning(
-                "Local Whisper for the wake transcript match is unavailable ({}) — "
-                "the wake word stays off rather than uploading mic audio.",
-                exc,
-            )
-    stt = local_wake_stt or build_stt_from_config(cfg.stt)
+    stt = build_stt_from_config(cfg.stt)
     try:
         tts = build_tts_from_config(cfg.tts)
     except Exception as exc:  # noqa: BLE001 — a mute assistant still listens
@@ -125,28 +84,6 @@ def build_pipeline(
         stt=stt,
         tts=tts,
         brain_callback=brain_callback,
-        # Vosk KWS needs no openwakeword module; gate the neural engines on
-        # module availability the same way the desktop app gates them on the plan.
-        enable_openwakeword=(
-            plan.wake_available
-            and (
-                plan.engine == "vosk_kws"
-                or (
-                    _module_available("openwakeword")
-                    and plan.engine in ("openwakeword", "custom_onnx")
-                )
-            )
-        ),
-        # The rolling-Whisper transcript matcher is the detector for stt_match
-        # only. Left on for a Vosk plan it ALSO listens and sends the rolling
-        # buffer to the configured (cloud) STT every couple of seconds — a
-        # continuous upload for a phrase Vosk already handles locally, and a
-        # 429 storm on a free tier.
-        enable_whisper_wake=(
-            plan.engine == "stt_match"
-            and local_wake_stt is not None
-            and _module_available("faster_whisper")
-        ),
         continue_listening_after_response=not cfg.trigger.single_turn_mode,
         idle_timeout_s=cfg.trigger.session_idle_timeout_s,
         bus=bus,

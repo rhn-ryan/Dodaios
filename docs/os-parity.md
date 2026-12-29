@@ -7,7 +7,7 @@ desktop app from a terminal and `dodaios update` updates a managed install, on
 every OS. The installer links the commands into `~/.local/bin` on macOS and
 Linux (adding one guarded PATH line to the login shell's profile: zsh, bash,
 fish or `~/.profile`) and copies the console-script launchers into
-`<install>in` on Windows, which goes onto the per-user `Path`;
+`<install>\bin` on Windows, which goes onto the per-user `Path`;
 `.venv\Scripts` itself is never put on `Path` because it would shadow the
 user's own `python`. There is deliberately no `dodaiosapp` or `personaljarvis`
 alias: Windows paths ignore case and the venv already holds the branded
@@ -316,47 +316,6 @@ working file-store fallback logs at INFO. A previously available vault failing
 still logs a warning. Credential storage and recovery behavior remain covered
 by the headless-keyring, locked-keyring, and backend-recovery tests.
 
-## Remote agents retain Dodaios tools (2026-10-01, T3)
-
-Remote coding turns carry their Dodaios MCP tools over a reverse forward on
-the existing pinned SSH connection. Both listeners bind to loopback. The
-remote credential belongs to one active chat turn; the Control API key stays
-on the main computer. Session headers cannot change the owner, and stale
-requests cannot acquire the next turn's user context. The existing session
-catalog and ToolExecutor still enforce grants, approvals and cancellation.
-Routine execution chats retain their owner's computer placement.
-
-The transport uses portable AsyncSSH and asyncio/uvicorn, with no native OS
-imports or boot-time initialization. Windows remote launchers and POSIX argv
-receive the remote endpoint through their existing launch paths. Claude,
-Codex, Antigravity, Grok, OpenCode, Kimi and Cursor have MCP configuration
-adapters; other runners fail before starting model work. Project-discovered
-configurations are restored after the turn and cannot overlap in one
-workspace. Native files and society_shell remain remote; Dodaios's browser,
-memory and file-tool workspace remain on the main computer.
-
-Verification: real in-process SSH forwarding tests cover authentication,
-session isolation, expired and revoked credentials, connection refusal,
-cleanup, configuration adapters, and routine creation/readback through MCP
-with a real SQLite store and scheduler. Reopening the store preserves the
-calendar schedule. Existing Windows launcher tests cover the launch path.
-Native macOS/Linux hosts and all seven real vendor CLIs are not qualified
-by those tests; SSH servers must permit TCP forwarding. No browser is
-started by this transport.
-
-Live qualification on Windows: a resumed Claude subscription chat on a
-connected Windows computer discovered the Dodaios tools, created a temporary
-daily routine, read back its persisted ID and next run,
-deleted it and verified the empty routine list. The final CLI configuration
-uses an explicit HTTP transport type; omitting it hid the server from the
-actual Claude tool catalog despite successful protocol-level tests. Browser
-actions were not executed in this qualification.
-
-Protocol references: [AsyncSSH port forwarding](https://asyncssh.readthedocs.io/en/latest/),
-[OpenCode MCP](https://opencode.ai/docs/mcp-servers/),
-[Kimi MCP configuration](https://github.com/MoonshotAI/kimi-cli/blob/main/README.md),
-[Cursor MCP](https://docs.cursor.com/en/cli/mcp).
-
 ## AppShot capture pixel integrity (2026-10-04, T2)
 
 Packed RGB capture frames are mapped read-only, copied with their actual row
@@ -477,8 +436,8 @@ skip optional agent-browser provisioning, including Chromium downloads and
 privileged Playwright system-library setup. The installer prints the optional
 setup command; desktop-profile provisioning keeps its existing behavior.
 Linux installs expose `dodaios` and `dodaiosctl` through `~/.local/bin`, preserve
-unrelated commands, and show a PATH hint when needed. Other platforms do not
-create these Linux links. An absent OS credential store logs at INFO while
+unrelated commands, and show a PATH hint when needed; macOS and Windows get the
+same commands ([above](#terminal-start-and-update-commands-2026-10-03-t3)). An absent OS credential store logs at INFO while
 retaining the owner-only file fallback; failures of a usable store still warn.
 Focused tests cover profile selection, repeat installs, PATH discovery and
 fresh control CLI processes using fake HTTP responses. They do not verify a
@@ -527,47 +486,6 @@ as disconnected instead of launching a fallback. The extension currently needs
 manual unpacked installation. Fake transport, registry and UI checks do not
 prove native Chrome behavior on these platforms, actual OS-reboot persistence,
 or real X publication. See [browser profiles](browser-profiles.md) for scope.
-
-## Remote agents retain Dodaios tools (2026-10-01, T3)
-
-Remote coding turns carry their Dodaios MCP tools over a reverse forward on
-the existing pinned SSH connection. Both listeners bind to loopback. The
-remote credential belongs to one active chat turn; the Control API key stays
-on the main computer. Session headers cannot change the owner, and stale
-requests cannot acquire the next turn's user context. The existing session
-catalog and ToolExecutor still enforce grants, approvals and cancellation.
-Routine execution chats retain their owner's computer placement.
-
-The transport uses portable AsyncSSH and asyncio/uvicorn, with no native OS
-imports or boot-time initialization. Windows remote launchers and POSIX argv
-receive the remote endpoint through their existing launch paths. Claude,
-Codex, Antigravity, Grok, OpenCode, Kimi and Cursor have MCP configuration
-adapters; other runners fail before starting model work. Project-discovered
-configurations are restored after the turn and cannot overlap in one
-workspace. Native files and society_shell remain remote; Dodaios's browser,
-memory and file-tool workspace remain on the main computer.
-
-Verification: real in-process SSH forwarding tests cover authentication,
-session isolation, expired and revoked credentials, connection refusal,
-cleanup, configuration adapters, and routine creation/readback through MCP
-with a real SQLite store and scheduler. Reopening the store preserves the
-calendar schedule. Existing Windows launcher tests cover the launch path.
-Native macOS/Linux hosts and all seven real vendor CLIs are not qualified
-by those tests; SSH servers must permit TCP forwarding. No browser is
-started by this transport.
-
-Live qualification on Windows: a resumed Claude subscription chat on a
-connected Windows computer discovered the Dodaios tools, created a temporary
-daily routine, read back its persisted ID and next run,
-deleted it and verified the empty routine list. The final CLI configuration
-uses an explicit HTTP transport type; omitting it hid the server from the
-actual Claude tool catalog despite successful protocol-level tests. Browser
-actions were not executed in this qualification.
-
-Protocol references: [AsyncSSH port forwarding](https://asyncssh.readthedocs.io/en/latest/),
-[OpenCode MCP](https://opencode.ai/docs/mcp-servers/),
-[Kimi MCP configuration](https://github.com/MoonshotAI/kimi-cli/blob/main/README.md),
-[Cursor MCP](https://docs.cursor.com/en/cli/mcp).
 
 ## Connected computers on Linux, macOS and Windows (2026-10-01, T3)
 
@@ -674,7 +592,7 @@ workspace still ends its agent.
 
 One capability probe, `pty_host_client.host_available()` (a PTY backend exists
 and the build is not frozen), decides it on every OS. The host is spawned
-detached through `dodaios.ui.relauncher.spawn_detached`: on Windows with
+detached through `dodaios.desktop_shell.relauncher.spawn_detached`: on Windows with
 `DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB` (retried
 without breakaway when a parent job forbids it), on macOS and Linux with
 `start_new_session`. It owns the ConPTY / POSIX PTYs and their kill-on-close
@@ -702,10 +620,12 @@ including `/clear`, `/resume` and compaction, so a reboot resumes the current
 one rather than the launch id (herdrdev/herdr#4059). Verified live on Windows
 with Claude Code 2.1.283; POSIX runs the same script through `sys.executable`.
 
-"Rebooted" is measured, not guessed: the host records the machine's boot time
-(`psutil.boot_time()`, all three OSes), and a host whose process is alive in
-this boot but slow to answer raises `HostUnreachable` — the app waits instead
-of resuming a second copy of each agent. Windows only: the host is started
+The terminal and chat hosts record their process creation time. The app checks
+the PID, entry point and creation time before reconnecting. This survives a
+Windows clock sync that shifts the estimated boot time. For older hosts the
+state publication time provides a fallback. A slow terminal host raises
+`HostUnreachable` so the app waits. Automatic updates wait when a running
+local chat cannot be traced to its connected host. Windows only: the host is started
 with `CREATE_BREAKAWAY_FROM_JOB`, and when the app's job refuses breakaway,
 through WMI `Win32_Process.Create` (verified: parent `WmiPrvSE.exe`, ConPTY
 output works); POSIX uses `start_new_session`, which no job semantics can
@@ -739,16 +659,28 @@ contract.
 ## Whole-window zoom (2026-10-01, T2)
 
 Ctrl + `+` / `-` / `0` (Command on macOS; rebindable under Settings → Keyboard
-shortcuts) zoom the whole app window. The level goes to the WebView engine,
-never to CSS `zoom`, so `100vh` layouts reflow instead of overflowing:
-Windows sets WebView2 `ZoomFactor` on the UI thread, macOS 11+ sets
-WKWebView `pageZoom` on the main thread, Linux sets WebKitGTK
+shortcuts) zoom the whole app window. The start level follows the shorter side
+of the screen in CSS pixels (system scaling included): 110 % from 1440, 125 %
+from 2160, 100 % below (`defaultAppZoomLevel` in `lib/appZoom.ts`). A level
+that was never picked follows the screen: at every start, and in the Electron
+shell also when the window is resized on another screen. A level the person
+picked is kept. The reset chord returns to the start level, not to 100 %. The level goes to the WebView engine,
+never to CSS `zoom`, so `100vh` layouts reflow instead of overflowing. The
+Electron shell zooms the asking window over its preload bridge
+(`setZoomFactor`, no backend round trip). The pywebview shell goes through
+`/api/window/zoom`: Windows sets WebView2 `ZoomFactor` on the UI thread,
+macOS 11+ sets WKWebView `pageZoom` on the main thread, Linux sets WebKitGTK
 `zoom_level` on the GLib loop (`dodaios/ui/window_zoom.py`). The Qt backend,
 macOS 10.x, a browser tab and a headless server answer `ok: false`; the page
-then leaves the keys alone (a browser keeps its own zoom). `+` and `-` are
+then leaves the keys alone (a browser keeps its own zoom). Only that answer
+turns app zoom off; a request that merely failed is tried again. The page is
+the only thing that zooms: the Electron shell's menu is Electron's default
+menu without its zoom entries (`electron_shell/app_menu.js`), which zoomed
+off the ladder whenever the page left the keys alone. `+` and `-` are
 matched by the character typed, so German and US layouts both work
-(`lib/appZoom.ts`). Windows verified live on the Dev instance; macOS and
-Linux branches are unit-tested with fakes only. Tests:
+(`lib/appZoom.ts`); `=` typed with no key position (a mouse utility's
+button) and the `ZoomIn` / `ZoomOut` keys of devices with zoom buttons count
+too. Windows verified live on the Dev instance. Tests:
 `tests/unit/ui/test_window_zoom.py`, `src/lib/appZoom.test.ts`,
 `src/hooks/useAppZoom.test.tsx`.
 
@@ -761,8 +693,30 @@ its middle-click auto-scroll; on Linux it is left alone, because it pastes.
 The engine's own Ctrl + wheel zoom is cancelled everywhere, because it would
 skip the ladder, the size bubble and the stored level. Surfaces that zoom
 their own content on Ctrl + wheel (whiteboard, run graph, team canvas, clip
-timeline) carry `data-own-wheel-zoom` and keep both gestures. Tests:
-`src/lib/appZoomWheel.test.ts`; checked on Windows in a WebView2 window.
+timeline) carry `data-own-wheel-zoom` and keep both gestures. The wheel
+steps once per notch, counted like Chrome in `wheelDeltaY` (120 per notch):
+pixels alone made Windows set to one line per notch need two notches and a
+high-resolution wheel step twice per notch. Both measures are multiplied by
+the zoom level, and nine tenths of a notch count as one: zoomed in, the engine
+shrinks a notch by the level and rounds it (at 110 % to 109 units and to a
+hair under 100 px), and before that every step past 100 % took two notches on
+Windows and macOS. A touchpad pinch reports no
+notches and is measured in pixels. A held press ends when an event shows the
+button up; WebKit reports no buttons on wheel events, so there only a move,
+a release, a key or another button ends it. Tests:
+`src/lib/appZoomWheel.test.ts`.
+
+Real input on all three systems: the workflow `app-zoom-input.yml` runs
+`scripts/ci/app_zoom_input/run.mjs` on Linux (Xvfb), Windows and macOS. It
+starts the real Electron shell with the app's own `useAppZoom`, sends every
+gesture through the OS like a physical device (XTest, user32, Quartz) and
+checks the level the app chose and the zoom the engine drew: the keys,
+Ctrl + wheel at 100 % and zoomed in, the held and the clicked wheel, plain
+scrolling, and nothing zooming while app zoom is off. Its job summary lists
+the wheel events the engine reported for each failed gesture; the JSON
+report keeps every raw event. Run it locally with `xvfb-run node
+scripts/ci/app_zoom_input/run.mjs` after `npm ci` in the frontend and in
+`dodaios/ui/electron_shell`.
 
 ## Window caption (2026-09-21, T2)
 
@@ -839,7 +793,7 @@ in this connector. None of these integrations runs a device probe at boot.
 Contract evidence: `tests/contract/test_service_connectors.py`; AMD absence is
 tested for all three platform values, and HTTP requests use fake transports.
 Real account consent and live AMD hardware remain separate acceptance steps.
-See [coverage and provider limits](marketplace/service-connector-coverage.md).
+See the [service connector contract tests](../tests/contract/test_service_connectors.py).
 
 ## Routine hooks (2026-09-09)
 
@@ -894,8 +848,8 @@ regressions in `tests/unit/plugins/tool/test_delegate_to_agent.py`. These are
 headless tests on the available host, not evidence of native macOS/Linux or
 paid-provider voice execution.
 
-**Binding rule:** [`AGENTS.md`](../AGENTS.md) §3 *"OS feature parity — macOS
-and Linux are first-class"*. Every feature ships working on Windows, macOS,
+**Binding rule:** [`AGENTS.md`](../AGENTS.md), *"Works for every user, not the
+maintainer's setup"*. Every feature ships working on Windows, macOS,
 and Linux (desktop AND headless) in the same change. A Windows-only
 implementation may land only with a capability gate, honest degradation, and
 an entry in this register.
@@ -1304,15 +1258,9 @@ implementations, not stubs.
 |---|---|
 | Computer-Use / desktop actions (click, type, hotkey, scroll, drag, windows, apps, screenshots, UI trees) | Full per-OS backends (Win32/UIA, Quartz/AX, xdotool/AT-SPI); honest degradation on Wayland/headless/missing TCC grants. macOS: Accessibility is asked when Dodaios first types, clicks or focuses a window, Screen Recording at the first user-started capture; AX reads never prompt, and nothing is asked at launch |
 | On-demand Screen Context | One-shot capture is wired into the production brain on Windows, macOS, and Linux/X11; UIA/AX/AT-SPI text is source-filtered, the indicator precedes capture, and Wayland/headless/missing grants refuse honestly (on macOS a flat wallpaper-only frame is refused, never delivered) |
-| Appshots (front-window capture on a shortcut, button or request) | Capture, privacy and delivery are OS-neutral (Screen Context engine, `dodaios/appshot`). The two-sided shortcuts (both Alt, both Shift, both Ctrl) read key state per OS: Windows `GetAsyncKeyState`, macOS `CGEventSourceKeyState` (whether this read needs the Input Monitoring grant is UNVERIFIED; the repo contradicts itself and no Mac measured it, so it is not an Input Monitoring row — see `docs/macos-permissions.md`), Linux/X11 `XQueryKeymap`; Wayland/headless report it unavailable on the Appshots page. The flash and the area picker (both Shift keys, drag a rectangle) are PySide6 overlays where one can run; Wayland/headless report the area picker unavailable. Verified live on Windows only; see `docs/appshots.md` |
+| Appshots (front-window capture on a shortcut, button or request) | Capture, privacy and delivery are OS-neutral (Screen Context engine, `dodaios/appshot`). The two-sided shortcuts (both Alt, both Shift, both Ctrl) read key state per OS: Windows `GetAsyncKeyState`, macOS `CGEventSourceKeyState` (whether this read needs the Input Monitoring grant is UNVERIFIED; the repo contradicts itself and no Mac measured it, so it is not an Input Monitoring row — see `docs/macos-permissions.md`), Linux/X11 `XQueryKeymap`; Wayland/headless report it unavailable on the Appshots page. The flash and the area picker (both Shift keys, drag a rectangle, then mark it up with its toolbar) are PySide6 overlays where one can run. The main instance prepares their runtimes after wake-ready without capturing pixels; selections reuse Qt but release all screen images and windows after completion. The markings are burnt into the capture with Pillow on every OS (`dodaios/appshot/markup.py`); Wayland/headless report the area picker unavailable. The appshot editor is web code and behaves the same everywhere; its Copy, and every shortcut or button appshot, writes the picture natively in several formats (`dodaios/platform/clipboard_image.py`): Windows the registered PNG format + `CF_DIB`, macOS `public.png` + `public.tiff` via `osascript -l JavaScript`, Linux `wl-copy` or `xclip`; the editor falls back to the browser clipboard without them. Save goes to `~/Downloads` on every OS. Verified live on Windows only; see `docs/appshots.md` |
 | Voice / audio (capture, playback, VAD, wake, STT, TTS, realtime) | Clean; a headless host has no local voice stack, so the browser that presses Start holds the call over `/ws/audio` on a realtime voice session (issue #399); WASAPI logic is inert-by-data off Windows. macOS microphone: asked at the first dictation, push-to-talk, voice session, wake-word switch or mic self-test, never at launch (2026-10-02 pass) |
 | macOS privacy permissions (TCC) | One just-in-time service (`dodaios/platform/permission_service.py`, AP-35, ADR-0038): `check` is silent, `ensure` asks only from a user gesture and only from the installed app (or after a confirmation naming the grantee); Windows and Linux return NOT_REQUIRED before touching anything. The app draws nothing around macOS's dialog; after a denied user-started use it shows one toast with one action. Verified against fake frameworks and runner packaging probes only, not on a physical Mac (`docs/macos-permissions.md` section 7) |
-| Computer-Use / desktop actions (click, type, hotkey, scroll, drag, windows, apps, screenshots, UI trees) | Full per-OS backends (Win32/UIA, Quartz/AX, xdotool/AT-SPI); honest degradation on Wayland/headless/missing TCC grants |
-| On-demand Screen Context | One-shot capture is wired into the production brain on Windows, macOS, and Linux/X11; UIA/AX/AT-SPI text is source-filtered, the indicator precedes capture, and Wayland/headless/missing grants refuse honestly |
-| Appshots (front-window capture on a shortcut, button or request) | Capture, privacy and delivery are OS-neutral (Screen Context engine, `dodaios/appshot`). The two-sided shortcuts (both Alt, both Shift, both Ctrl) read key state per OS: Windows `GetAsyncKeyState`, macOS `CGEventSourceKeyState` (Input Monitoring grant), Linux/X11 `XQueryKeymap`; Wayland/headless report it unavailable on the Appshots page. The flash and the area picker (both Shift keys, drag a rectangle, then mark it up with its toolbar) are PySide6 overlays where one can run; the markings are burnt into the capture with Pillow on every OS (`dodaios/appshot/markup.py`); Wayland/headless report the area picker unavailable. The appshot editor is web code and behaves the same everywhere; its Copy, and every shortcut or button appshot, writes the picture natively in several formats (`dodaios/platform/clipboard_image.py`): Windows the registered PNG format + `CF_DIB`, macOS `public.png` + `public.tiff` via `osascript -l JavaScript`, Linux `wl-copy` or `xclip`; the editor falls back to the browser clipboard without them. Save goes to `~/Downloads` on every OS. Verified live on Windows only; see `docs/appshots.md` |
-| Voice / audio (capture, playback, VAD, wake, STT, TTS, realtime) | Clean; a headless host has no local voice stack, so the browser that presses Start holds the call over `/ws/audio` on a realtime voice session (issue #399); WASAPI logic is inert-by-data off Windows |
-| Appshots (front-window capture on a shortcut, button or request) | Capture, privacy and delivery are OS-neutral (Screen Context engine, `dodaios/appshot`). The two-sided shortcuts (both Alt, both Shift, both Ctrl) read key state per OS: Windows `GetAsyncKeyState`, macOS `CGEventSourceKeyState` (Input Monitoring grant), Linux/X11 `XQueryKeymap`; Wayland/headless report it unavailable on the Appshots page. The flash and the area picker (both Shift keys, drag a rectangle, then mark it up with its toolbar) are PySide6 overlays where one can run. The main instance prepares their runtimes after wake-ready without capturing pixels; selections reuse Qt but release all screen images and windows after completion. The markings are burnt into the capture with Pillow on every OS (`dodaios/appshot/markup.py`); Wayland/headless report the area picker unavailable. The appshot editor is web code and behaves the same everywhere; its Copy, and every shortcut or button appshot, writes the picture natively in several formats (`dodaios/platform/clipboard_image.py`): Windows the registered PNG format + `CF_DIB`, macOS `public.png` + `public.tiff` via `osascript -l JavaScript`, Linux `wl-copy` or `xclip`; the editor falls back to the browser clipboard without them. Save goes to `~/Downloads` on every OS. Verified live on Windows only; see `docs/appshots.md` |
-| Voice / audio (capture, playback, VAD, wake, STT, TTS, realtime) | Clean; headless disables voice honestly; WASAPI logic is inert-by-data off Windows |
 | Core (launcher, config, keyring, restart, autostart, tray, elevation, paths) | Clean; per-OS autostart (Registry / LaunchAgent / XDG `.desktop`), keyring falls back to a 0600 file on headless hosts |
 | Data / agents (wiki, contacts, telephony, sessions, missions, skills, self-mod, channels, MCP) | Clean; mission workers run on POSIX with a real process-group reaper |
 | Agent society hands (own shell, browser via browser-use, learned skills) | Shell: local subprocess in the agent's workspace on every OS (Git Bash/PowerShell/bash/sh pick as the chat's folder tools), no container by decision. Browser: browser-use lives in a managed venv under the data dir (its pins collide with the app's), installed on demand — `uv`/`venv`, a 3.11–3.13 interpreter preferred, Chromium downloaded once; headless runs need no display, so a headless Linux box runs agents' browsers; the headed login session needs a display (409 without one is the follow-up); attach mode needs a running Chrome with `--remote-debugging-port`. Learning is pure files + the brain, OS-neutral |
@@ -1332,27 +1280,15 @@ experiences today.
 | P-29 | Low | Subscription voice | The dedicated ChatGPT-subscription voice login is an interactive browser flow, so a headless Linux host — and a graphical Linux desktop that ships no terminal emulator able to host the login for its full lifetime — can never CONNECT the profile there (an existing login still reports ready and calls work through the browser voice bridge) | `dodaios/codex_app_server.py::_login_required_state`, `_linux_login_terminal_missing`, `start_codex_subscription_login`, `dodaios/codex_auth.py::_LINUX_LOGIN_TERMINALS` | Both cases report the same `lifecycle_unavailable` truth on every surface (card, activation, voice-mode, Test), each with its own actionable reason — "run Dodaios on a desktop" or "install one of these terminals" — and never an enabled Connect button that can only produce an error toast |
 | P-24 | Medium | Dictation shortcut | The global dictation/call shortcut needs `pynput` on Linux/X11, and `pynput` hard-requires `evdev` — which is published **source-only** (verified on PyPI 2026-07-28: evdev 1.9.3 ships an sdist and no wheels) and compiles against the kernel headers. Putting it in `[full]` would break the one advertised install path on a stock `python:3.11-slim`, so it is the opt-in `[desktop-linux]` extra instead. Wayland is a separate, unfixable-by-install case: the compositor owns global shortcuts by design (the XDG `GlobalShortcuts` portal lets the *compositor* assign the keys, and no wlroots compositor implements it at all) | `pyproject.toml` (`desktop-linux`), `dodaios/platform/probes.py::has_hotkey`, `dodaios/trigger/backends/noop.py::explain_unavailable` | X11 without the extra: no global shortcut, and the log/UI now names the actual cause and the exact `pip install` that fixes it (it used to blame Wayland unconditionally). Wayland: no global shortcut at all — bind a compositor shortcut to `dodaios api dictation start`. On both, dictation still works from the Dodaios Bar, the Dictation view and the CLI, and voice still works via the wake word |
 | P-25 | Medium | Dictation insertion | Pasting the transcript into another application is blocked, silently, in three OS-specific situations: Windows UIPI when the foreground window is elevated and Dodaios is not (`SendInput` reports success and the input is discarded), macOS Secure Input while a password field is focused, and Wayland outright (no synthetic input). Detection exists for the first two; Wayland is refused up front. Two further silent failures are Windows-only in their FIX: a chord the target does not bind as "paste" (an xterm.js terminal in a Tauri/Electron app swallows Ctrl+V as `^V`), and a target that reads the clipboard late (an async WebView bridge on a busy machine) after the 120 ms restore timer had already put the previous clipboard back | `dodaios/dictation/insert.py::describe_target`, `_insert_windows_verified`, `dodaios/platform/clipboard_offer.py`, `dodaios/platform/input_isolation.py::windows_foreground_window_is_elevated`, `macos_secure_input_enabled` | All three blocks degrade to the SAME honest outcome instead of silence: the transcript is left on the clipboard, the result is reported as `clipboard_only`, and the bar plus the Dictation view say why and that Ctrl+V will paste it. **Windows** offers the text with delayed rendering and sends exactly one configured paste shortcut. Only a render requested by the captured target process confirms clipboard consumption; merely opening the clipboard or a watcher reading it is not confirmation. A missing acknowledgement never triggers another shortcut, character typing, or an executable-wide learned route. Unconfirmed delivery reports `paste_sent` and leaves the transcript on the clipboard for a late or manual paste, without a restore timer. Focus changes or held modifiers before key emission leave the text available as `clipboard_only`. Confirmed reads may restore the previous clipboard only while the offer still owns it. The explicit typing setting remains available. Regression tests cover delayed readers, watchers, focus changes, and offer shutdown; these checks do not establish compatibility with every third-party editor. **macOS / Linux X11**: plain chord + 120 ms timer restore, unchanged — on macOS the first paste asks for Accessibility (`dictation_insert`, at the gesture), without it the result is `clipboard_only` with the reason, and the first paste after an in-process grant reports `paste_sent` until delivery is observed (unverified on a Mac) — no delayed-rendering equivalent exists there (NSPasteboard promises and X11 selections notify the owner too, but are a follow-up). macOS Secure Input detection is implemented but has not been verified on real hardware from this machine |
-| P-25 | Medium | Dictation insertion | Pasting the transcript into another application is blocked, silently, in three OS-specific situations: Windows UIPI when the foreground window is elevated and Dodaios is not (`SendInput` reports success and the input is discarded), macOS Secure Input while a password field is focused, and Wayland outright (no synthetic input). Detection exists for the first two; Wayland is refused up front. Two further silent failures are Windows-only in their FIX: a chord the target does not bind as "paste" (an xterm.js terminal in a Tauri/Electron app swallows Ctrl+V as `^V`), and a target that reads the clipboard late (an async WebView bridge on a busy machine) after the 120 ms restore timer had already put the previous clipboard back | `dodaios/dictation/insert.py::describe_target`, `_insert_windows_verified`, `dodaios/platform/clipboard_offer.py`, `dodaios/platform/input_isolation.py::windows_foreground_window_is_elevated`, `macos_secure_input_enabled` | All three blocks degrade to the SAME honest outcome instead of silence: the transcript is left on the clipboard, the result is reported as `clipboard_only`, and the bar plus the Dictation view say why and that Ctrl+V will paste it. **Windows** offers the text with delayed rendering and sends exactly one configured paste shortcut. Only a render requested by the captured target process confirms clipboard consumption; merely opening the clipboard or a watcher reading it is not confirmation. A missing acknowledgement never triggers another shortcut, character typing, or an executable-wide learned route. Unconfirmed delivery reports `paste_sent` and leaves the transcript on the clipboard for a late or manual paste, without a restore timer. Focus changes or held modifiers before key emission leave the text available as `clipboard_only`. Confirmed reads may restore the previous clipboard only while the offer still owns it. The explicit typing setting remains available. Regression tests cover delayed readers, watchers, focus changes, and offer shutdown; these checks do not establish compatibility with every third-party editor. **macOS / Linux X11**: plain chord + 120 ms timer restore, unchanged — no delayed-rendering equivalent exists there (NSPasteboard promises and X11 selections notify the owner too, but are a follow-up). macOS Secure Input detection is implemented but has not been verified on real hardware from this machine |
 | P-04 | Medium | CU typing | Linux desktop Unicode text input needs the system `xdotool` binary (pip cannot install it); the pyautogui fallback used on Linux drops non-ASCII chars (umlauts, CJK, emoji) without it | `dodaios/cu/actuate/posix.py::type_text`, `dodaios/plugins/tool/type_text.py` | With `xdotool` (installer provisions it since 2026-07-15): fine. Without, the drop is now reported HONESTLY (2026-07-23): an all-non-ASCII text fails with an actionable "install xdotool" error, and a mixed text types its ASCII portion and warns that the rest was dropped — no more silent success |
-| P-05 | Low | Wiki | Wiki search hard-fails (RuntimeError with actionable apt/pysqlite3 remediation) on distros whose system SQLite lacks FTS5 | `dodaios/memory/wiki/fts_index.py:279` | `python:3.11-slim` and macOS ship FTS5 — only exotic/old distros affected; message is honest. Decision 2026-07-16: kept as honest hard error — a pysqlite3 shim would rewire seven wiki modules for an exotic audience |
+| P-05 | Low | Memory | The memory vault's word index needs SQLite FTS5, which the system SQLite of some distros lacks | `dodaios/memory/vault/store.py` (`memory_fts`), `dodaios/memory/learning/loop.py::_open_vault` | `python:3.11-slim` and macOS ship FTS5 — only exotic/old distros affected. There the vault does not open, a warning is logged and the notebooks stay in use |
 | P-07 | Low | Audio | No macOS/Linux host-API preference exists (the Windows-name-driven tables are intentionally inert off Windows — documented in-code since 2026-07-16), and headset-name heuristics are Windows-centric | `dodaios/audio/player.py`, `dodaios/audio/capture.py` | Device auto-pick falls back to OS default order — works, less clever than on Windows |
 | P-10 | Low | Missions | macOS worker reaper: a hard SIGKILL of the orchestrator reparents the worker tree to init (Linux covered via `PR_SET_PDEATHSIG` since 2026-07-16; Windows covered by the kernel Job Object; macOS needs a kqueue `EVFILT_PROC` watcher) | `dodaios/missions/isolation/job_object.py:327-350` | macOS only, and only on orchestrator SIGKILL; normal cancel/kill paths reap correctly |
-<<<<<<< HEAD
-| P-12 | Info | CU legacy | Frozen legacy CU loops are Windows-only, but NOT on the live path (harness force-routes to v2); imports are lazy | `dodaios/cu/loops/screenshot_only_loop.py` et al. | None at runtime |
-| P-13 | Info | Wiki | Wiki DB/vault anchor at `repo_root()` — read-only *wheel* installs would fail writes (not OS-specific; `DODAIOS_DATA_DIR` override exists) | `dodaios/memory/wiki/db_path.py:9`, `vault_root.py:59` | None on the advertised install paths |
-||||||| 2feacdcc6e
-| P-12 | Info | CU legacy | Frozen legacy CU loops are Windows-only, but NOT on the live path (harness force-routes to v2); imports are lazy | `dodaios/cu/loops/screenshot_only_loop.py` et al. | None at runtime |
-| P-13 | Info | Wiki | Wiki DB/vault anchor at `repo_root()` — read-only *wheel* installs would fail writes (not OS-specific; `JARVIS_DATA_DIR` override exists) | `dodaios/memory/wiki/db_path.py:9`, `vault_root.py:59` | None on the advertised install paths |
-=======
 | P-12 | Info | CU legacy | Frozen legacy CU loops are Windows-only, but NOT on the live path (harness force-routes to v2); imports are lazy | (deleted: `dodaios/harness/screenshot_only_loop.py`) | None |
-| P-13 | Info | Wiki | Wiki DB/vault anchor at `repo_root()` — read-only *wheel* installs would fail writes (not OS-specific; `JARVIS_DATA_DIR` override exists) | `dodaios/memory/wiki/db_path.py:9`, `vault_root.py:59` | None on the advertised install paths |
->>>>>>> origin/main
 | P-14 | Info | CU extras | macOS/Linux actuation and UI trees depend on optional extras (pynput, pyobjc, pyatspi); without them everything degrades honestly to screenshot + pixel-click | `dodaios/cu/actuate/posix.py`, `dodaios/vision/tree_factory.py` | By design (§3); bare install keeps the CU loop functional |
 | P-15 | Low | Desktop downloads | Native drag-out has Windows OLE and macOS AppKit sources but no GTK/WebKitGTK source yet | `dodaios/ui/native_drag.py` | Linux desktop: the saved-file toast keeps reliable **Show in folder** and **Open** actions but is not itself a drag handle; headless: the normal browser download path remains available |
 | P-18 | Low | Overlay drop | Dropping a file ONTO the floating bar/mascot uses two backends: tkdnd on the Tk surfaces (Windows/Linux) and native Qt drag events on the macOS Qt bar (added 2026-07-27 — before that, dropping on the bar did nothing at all on a Mac). The bundled `libtkdnd*.so` links against X11 libs, so a Linux host without them registers no drop target | `dodaios/overlay/drop_target.py`, `dodaios/ui/dodaiosbar/qt_overlay.py::dropEvent` | macOS and Windows: full parity. Linux desktop: needs `libxcursor1 libxrender1 libxext6` + `python3-tk` (otherwise `register()` returns False and it is a logged no-op). Headless: no overlay exists — the in-app dock (`POST /api/chat/drop`) carries the feature on every OS |
 | P-19 | — | Overlay drop | RESOLVED 2026-07-27. The macOS bar runs in a companion process, whose drop bridge had no handler — the parent's is the real one. A file dropped on the macOS bar was accepted by the window (the OS even showed the "copy" cursor) and then silently discarded; it never became conversation context. Windows/Linux were unaffected (their bar is in-process). Fixed by forwarding the drop over the existing host protocol and returning the intake's verdict as `drop_result` | `dodaios/ui/dodaiosbar/host.py::_wire_drop_forwarding`, `dodaios/ui/dodaiosbar/subprocess_overlay.py::_dispatch_drop_event` | All three OSes deliver a dropped file into the conversation context and confirm it on the bar. Guards: `tests/unit/ui/dodaiosbar/test_host_drop_roundtrip.py` |
-| P-16 | Low | Wiki | `VaultLock` dead-owner fast-steal is POSIX-only (`os.kill(pid, 0)` liveness probe; on Windows `os.kill` cannot probe — a non-CTRL signal terminates the target) | `dodaios/memory/wiki/lock.py::_pid_alive` | Windows: a lock left by a crashed/restarted process is stolen only after the `stale_after_seconds` wall-clock window (300 s) — the pre-fix behavior everywhere; a Win32 `OpenProcess` probe could close this |
-| P-48 | Low | Wiki semantic search | The optional search by meaning (off by default; the user switches it on in Profile > Memory) runs a sentence encoder through the base install's CPU `onnxruntime`. That package has no prebuilt wheel for Intel macOS and for macOS on Python 3.14, so it is not installed there | `dodaios/memory/wiki/semantic_model.py::runtime_available`, `pyproject.toml` (the `onnxruntime` markers) | On those two macOS setups the switch is disabled and says the feature is not available on this system; nothing is downloaded. The word search, the recall tool and the per-turn wiki context work exactly as before. Windows, Linux (including `python:3.11-slim`) and Apple Silicon macOS on Python 3.11-3.13 run it; verified live on Windows only |
 | P-17 | Low | Dodaios Bar | "Follow the mouse to the active monitor" has per-OS monitor backends (Windows `MonitorFromPoint`+`rcWork`, macOS Qt available-geometry / Quartz, Linux X11 `xrandr`) but no Wayland backend — Wayland exposes no reliable global monitor geometry without portal support | `dodaios/platform/monitors.py::work_area_at`, `dodaios/ui/dodaiosbar/overlay.py`, `qt_overlay.py` | Wayland: `work_area_at` returns `None`, so the bar keeps the single-monitor behaviour (it does not migrate; a cross-monitor drag pins to the primary work area). The feature is a graceful no-op there, never a crash |
 | P-18 | Low | Agent accounts | Multi-subscription switching gives each account its own CLI config directory (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`) — the CLIs' own documented override. On macOS, Claude Code keeps its credentials in the **Keychain** rather than in that directory, and whether a second config dir earns a second Keychain entry is UNVERIFIED on this hardware (everything here was measured on Windows) | `dodaios/agent_accounts.py::describe`, `env_overrides` | Windows/Linux: a second Claude seat works as designed (its `.credentials.json` lives in its own folder). macOS: the added account may come back reporting **"Not signed in"** after a completed sign-in — which is the honest outcome, not a crash: the switcher never claims a login it cannot read, so a pane is never silently routed to the first account's credentials. Codex is unaffected on all three OSes (`auth.json` is a plain file). Next Mac session: add a second Claude account, sign in, and check whether `describe()` reports it connected |
 
@@ -1379,7 +1315,7 @@ experiences today.
 | P-35 | Low | Desktop shell | The embedded browser's profile is PERSISTENT (`webview.start(private_mode=False, storage_path=<data>/webview)`) so the frontend's `localStorage` — deck/classic surface, pane sizes, favourites, theme cache — survives a restart (2026-08-18: pywebview's default private mode parked the WebView2 profile in a fresh `%TEMP%` folder per launch and the interface forgot every pick). The same call is honoured by every pywebview backend (Edge `UserDataFolder`, WebKitGTK `WebsiteDataManager`, Qt profile path, Cocoa's default persistent data store) but has only been RUN against Windows/WebView2 | `dodaios/ui/desktop_app.py::webview_storage_dir` | Honest everywhere: a checkout without a writable data directory falls back to the per-user directory, then to private mode with a logged warning — the interface still works, it only forgets its cosmetic picks. macOS/Linux live check pending: resize a pane, restart, confirm the size is still there |
 | P-36 | Low | Coding-CLI panes | DeepSeek Harness is the one registered CLI whose interface is NOT the terminal. Upstream removed its terminal front door and publishes no `@deepseek-ai/dsh-tui*` bundle (checked 2026-08-22), so the two shipped profiles are `web` — a server the pane boots, whose UI opens in the default browser — and `headless`, which answers one task and exits. The pane therefore runs and is detected like every other entry, but declines the keystroke channel (`accepts_typed_prompts=False`), so the prompt bar, voice fan-out and CLI never type into it, and it has no transcript, recap or conversation resume | `dodaios/workspace/agents.py` (the `deepseek-harness` entry), `dodaios/agentic_ide/session.py::accepts_prompts`, upstream `apps/cli/README.md` | Identical on all three OSes — one npm package, one Node entrypoint, no native binary and no OS-specific installer. The one difference is not ours: on a host with no browser (headless Linux, an SSH launch) the harness prints its URL instead of opening it, which is the honest degradation and leaves the pane usable over a forwarded port |
 
-| P-37 | Low | Dev instance | A second desktop app from the same checkout (`--instance dev` / `DODAIOS_INSTANCE=dev`, see `docs/dev-instance.md`) is built OS-neutral — own `data-dev/`, ports +100, own single-instance lock, window title, DEV-badged icon, no wake word / global hotkeys / chat channels / autostart / on-screen overlay (the dev app boots the NullOverlay at runtime and its overlay-style route answers 409, so a pick there can never rewrite the shared `jarvis.toml`) — but only the WINDOWS identity layer has been run live: AUMID `PersonalJarvis.PersonalJarvis.Dev`, Start-Menu shortcut `Personal Jarvis Dev.lnk`, branded `PersonalJarvisDev.exe`, tray tooltip. Linux gets its own `.desktop` entry + `StartupWMClass` through the same code path (unverified live). macOS has NO separate bundle for the dev instance: the dock shows the default app's bundle icon, and an in-app restart of the dev instance re-enters through the interpreter directly (`build_launch_command` skips the LaunchServices bundle for a non-default instance, because `open -a` would not carry `DODAIOS_INSTANCE` and would bring it back as a second default app) — so the restarted dev app has no TCC attachment of its own | `dodaios/core/instance.py`, `dodaios/desktop_shell/icon_utils.py` (instance-bound constants), `dodaios/ui/relauncher.py::build_launch_command` | Windows: full parity, verified live. Linux desktop: expected parity (title, icon, tray, data, ports), entry unverified. macOS: functional (data, ports, title, ambient duties, in-app restart), dock icon degrades as described — the dev window is still told apart by its title and the DEV tag in the sidebar |
+| P-37 | Low | Dev instance | A second desktop app from the same checkout (`--instance dev` / `DODAIOS_INSTANCE=dev`, see `docs/dev-instance.md`) is built OS-neutral — own `data-dev/`, ports +100, own single-instance lock, window title, DEV-badged icon, no wake word / global hotkeys / chat channels / autostart / on-screen overlay (the dev app boots the NullOverlay at runtime and its overlay-style route answers 409, so a pick there can never rewrite the shared `jarvis.toml`) — but only the WINDOWS identity layer has been run live: AUMID `PersonalJarvis.PersonalJarvis.Dev`, Start-Menu shortcut `Personal Jarvis Dev.lnk`, branded `PersonalJarvisDev.exe`, tray tooltip. Linux gets its own `.desktop` entry + `StartupWMClass` through the same code path (unverified live). macOS has NO separate bundle for the dev instance: the dock shows the default app's bundle icon, and an in-app restart of the dev instance re-enters through the interpreter directly (`build_launch_command` skips the LaunchServices bundle for a non-default instance, because `open -a` would not carry `DODAIOS_INSTANCE` and would bring it back as a second default app) — so the restarted dev app has no TCC attachment of its own | `dodaios/core/instance.py`, `dodaios/desktop_shell/icon_utils.py` (instance-bound constants), `dodaios/desktop_shell/relauncher.py::build_launch_command` | Windows: full parity, verified live. Linux desktop: expected parity (title, icon, tray, data, ports), entry unverified. macOS: functional (data, ports, title, ambient duties, in-app restart), dock icon degrades as described — the dev window is still told apart by its title and the DEV tag in the sidebar |
 
 | P-40 | Low | Local realtime | The spawn-time FREE-accelerator-memory gate (2026-09-01, BUG-204's unfixed half) reads free VRAM only through NVIDIA tooling (NVML, else `nvidia-smi memory.free`). Apple unified memory and ROCm have no cheap free-memory reading here, so those hosts answer `(0.0, "none")` = *unknown* — and an unknown reading deliberately ALLOWS the spawn (AP-22: refusing on a number nobody can read would brick every non-NVIDIA box; the install preflight already vouched for the hardware class) | `dodaios/hardware/detection.py::free_accelerator_gb`, `dodaios/realtime/local_server/supervisor.py::_accelerator_memory_refusal`, `tests/contract/test_accelerator_memory_probe.py` | NVIDIA hosts (all OSes): a card provably too full refuses with one honest log line and the hosted fallback takes the call. macOS/ROCm: unchanged behaviour — the gate is a no-op there by design, recorded here so nobody "fixes" the asymmetry by inventing a free-memory number |
 | P-41 | Info | Process priority | Autostart process priority is a WINDOWS-only defect class: Task Scheduler's default (7) started the whole tree BelowNormal (BUG-210); the fix (`-Priority 5` + raise-only `ensure_normal_process_priority`) is capability-gated and a quiet no-op elsewhere. macOS LaunchAgents already run `ProcessType=Interactive` (`dodaios/autostart/macos.py`) and Linux XDG autostart is not niced — neither OS needs, nor gets, a priority write. The JarvisBar loop-waker (BUG-202) stays Windows-only for the same shape of reason: the lost-timer sleep is a Tcl *Windows notifier* failure mode; X11/Aqua notifiers wait on a socket/run loop and have never shown it (`dodaios/core/process_utils.py::thread_message_loop_wake_supported`) | `dodaios/autostart/windows.py`, `dodaios/core/process_utils.py::ensure_normal_process_priority` | macOS/Linux: nothing to repair, nothing written. A future report of a frozen Linux bar should be diagnosed fresh (py-spy), never "fixed" by porting the WM_NULL waker to a platform whose notifier cannot lose timers that way |
@@ -1394,9 +1330,9 @@ verifies against before it replaces anything.
 
 | OS | Artifact | Built by | Native window | Signing | Shell registration | Where it has actually run |
 |---|---|---|---|---|---|---|
-| Windows 10/11 x64 | `Dodaios-Setup-x64.exe`, published with identical bytes as `PersonalJarvis-Setup-x64.exe` too, the name the build signs under because SignPath pins it (Inno Setup, per-user, no admin prompt, fixed AppId for in-place upgrades) | `packaging/windows/build.ps1`, `scripts/ci/installer_aliases.py` | Yes — WebView2, the shipping desktop window | Owned by the Windows packaging work; see `packaging/windows/` | The installer creates and removes the Start-Menu / Desktop entries | Owned by the Windows packaging work — not verified from here |
+| Windows 10/11 x64 | `Dodaios-Setup-x64.exe`, published with identical bytes as `PersonalJarvis-Setup-x64.exe` too for earlier installs (Inno Setup, per-user, no admin prompt, fixed AppId for in-place upgrades) | `packaging/windows/build.ps1`, `scripts/ci/installer_aliases.py` | Yes — WebView2, the shipping desktop window | Owned by the Windows packaging work; see `packaging/windows/` | The installer creates and removes the Start-Menu / Desktop entries | Owned by the Windows packaging work — not verified from here |
 | macOS 12+, arm64 and x64 | `Dodaios-macOS-arm64.dmg`, `Dodaios-macOS-x64.dmg`, published with identical bytes under the earlier `PersonalJarvis-macOS-<arch>.dmg` names too (`Dodaios.app` + an `/Applications` symlink) | `packaging/macos/build.sh` | Yes — WKWebView through pywebview | Developer ID + Hardened Runtime + notarization when `APPLE_SIGNING_IDENTITY`/`APPLE_ID`/`APPLE_TEAM_ID`/`APPLE_APP_SPECIFIC_PASSWORD` are set; ad-hoc signing and a printed notice otherwise (as of v2.5.0 every published image is the ad-hoc one; the certificate itself comes from the `APPLE_CERTIFICATE_P12_BASE64` / `APPLE_CERTIFICATE_PASSWORD` secrets, which `build.sh` imports into a temporary keychain) | The user drags the app to `/Applications`; the app registers nothing | The ad-hoc path runs for real on the macOS runners (every published image comes from it). The signed/notarized path has **never run**: only `bash -n`, ShellCheck 0.11.0 `-S style` (zero findings), a `DRY_RUN=1` rehearsal of both paths and the certificate import against a stand-in `security` command. A Mac with the Apple secrets is the outstanding gate |
-| Linux x86_64 | `Dodaios-Linux-x86_64.AppImage` (published with identical bytes as `PersonalJarvis-Linux-x86_64.AppImage` too), `dodaios_<version>_amd64.deb` (`personal-jarvis_<version>_amd64.deb` up to 4.1.2) | `packaging/linux/build.sh` | **No** — serves its interface over loopback HTTP and opens the default browser (P-38) | None. AppImage has no signing story in this project; the release's SHA-256 sums are the integrity check | `.deb` installs a `.desktop` entry, the hicolor icon, `/usr/bin/jarvis` and `/usr/bin/personal-jarvis`. The AppImage carries its `.desktop` inside itself for AppImageLauncher/`appimaged` | Full build proven in a `python:3.12-bookworm` container on 2026-08-25 (~2 min, 156 MB AppImage + 172 MB `.deb`): `appimagetool` digest check, `desktop-file-validate`, both executables out of one freeze, `--version` through the packaged AppImage and through `AppRun`, `AppRun serve` answering `/api/health` in 1-3 s, and the browser hand-off calling the opener with the right URL. Not run on a real desktop distribution or with FUSE |
+| Linux x86_64 | `Dodaios-Linux-x86_64.AppImage` (published with identical bytes as `PersonalJarvis-Linux-x86_64.AppImage` too), `dodaios_<version>_amd64.deb` (`personal-jarvis_<version>_amd64.deb` up to 4.1.2) | `packaging/linux/build.sh` | **No** — serves its interface over loopback HTTP and opens the default browser (P-38) | None. AppImage has no signing story in this project; the release's SHA-256 sums are the integrity check | `.deb` installs a `.desktop` entry, the hicolor icon, `/usr/bin/dodaios`, and the earlier `/usr/bin/jarvis` and `/usr/bin/personal-jarvis` aliases. The AppImage carries its `.desktop` inside itself for AppImageLauncher/`appimaged` | Full build proven in a `python:3.12-bookworm` container on 2026-08-25 (~2 min, 156 MB AppImage + 172 MB `.deb`): `appimagetool` digest check, `desktop-file-validate`, both executables out of one freeze, `--version` through the packaged AppImage and through `AppRun`, `AppRun serve` answering `/api/health` in 1-3 s, and the browser hand-off calling the opener with the right URL. Not run on a real desktop distribution or with FUSE |
 
 **Frozen builds register nothing themselves.** For a native install the
 installer owns every shell artifact, so `dodaios/setup/desktop_integration.py`
@@ -1485,11 +1421,11 @@ macOS restart through a renamed bundle run only against fakes.
 
 | # | Impact | Area | Gap | Evidence | Behavior off-Windows |
 |---|---|---|---|---|---|
-| P-38 | Medium | Native installer / desktop window | The Linux AppImage and `.deb` have **no native desktop window**. Windows (WebView2) and macOS (WKWebView) get one from the frozen bundle; Linux does not, because pywebview's GTK backend needs PyGObject and a frozen interpreter can never import the distribution's `python3-gi` (it is compiled against the system CPython), while bundling GTK 3 + WebKit2GTK portably means shipping its helper processes, GIO modules, pixbuf loaders, GSettings schemas and typelibs. The Qt route is also closed today: the `[desktop]` extra installs `pyside6-essentials`, which has no QtWebEngine, and `dodaios.spec` excludes PySide6 outright. Adding `pyside6-addons` and dropping that exclusion is the realistic fix, at roughly +400 MB | `packaging/linux/README.md` ("The window question"), `dodaios/ui/desktop_app.py::_degrade_to_browser_ui`, `dodaios.spec` `excludes`, `pyproject.toml` `[desktop]` | Linux: honest degradation, verified against a real build — the app catches pywebview's `WebViewException`, keeps the backend serving, and `AppRun` waits for `/api/health` and opens the interface with `xdg-open`. Everything except the window frame works, including the whole CLI. A source/pipx install on a Linux desktop with `python3-gi` + `gir1.2-webkit2-4.1` still gets the native window; only the frozen build does not. Sub-gap: the app's fallback message advises installing those system packages, which does not help a frozen build |
+| P-38 | Medium | Native installer / desktop window | The Linux AppImage and `.deb` have **no native desktop window**. Windows (WebView2) and macOS (WKWebView) get one from the frozen bundle; Linux does not, because pywebview's GTK backend needs PyGObject and a frozen interpreter can never import the distribution's `python3-gi` (it is compiled against the system CPython), while bundling GTK 3 + WebKit2GTK portably means shipping its helper processes, GIO modules, pixbuf loaders, GSettings schemas and typelibs. The Qt route is also closed today: the `[desktop]` extra installs `pyside6-addons` with QtWebEngine, but `dodaios.spec` excludes PySide6 outright. Dropping that exclusion is the realistic fix, at roughly +400 MB | `packaging/linux/README.md` ("The window question"), `dodaios/ui/desktop_app.py::_degrade_to_browser_ui`, `dodaios.spec` `excludes`, `pyproject.toml` `[desktop]` | Linux: honest degradation, verified against a real build — the app catches pywebview's `WebViewException`, keeps the backend serving, and `AppRun` waits for `/api/health` and opens the interface with `xdg-open`. Everything except the window frame works, including the whole CLI. A source/pipx install on a Linux desktop with `python3-gi` + `gir1.2-webkit2-4.1` still gets the native window; only the frozen build does not. Sub-gap: the app's fallback message advises installing those system packages, which does not help a frozen build |
 
 | P-39 | Medium | Dictation hold-key watchdog | A HOLD-started dictation is owed a release edge, and that edge can be lost between the OS hotkey listener and the pipeline (a checker restart mid-hold, a re-arm, a handler that raised). The recording then ran to its 30-minute cap with the bar's X dead and every key press refused (BUG-191). The repair asks the keyboard instead of trusting edges: `HotkeyBackend.chord_is_down(combo)` is a three-way capability — `True`/`False` when the backend can see the keyboard, `None` when it cannot — and the recording finishes itself once the chord has read "up" for one second. The three OS backends can see different amounts: Windows reads `GetAsyncKeyState` (ground truth, the poller's own source); macOS answers from the event tap's held-set, whose modifier half is re-synced from every event's flags word, and answers `None` while the tap is not running (a normal fresh-Mac state until Input Monitoring is granted), so the watchdog stands down instead of trusting a stale view; Linux/X11 answers from pynput's held-set, which is edge-fed like the matcher itself | `dodaios/trigger/backends/__init__.py::HotkeyBackend.chord_is_down`, `backends/global_hotkeys.py::chord_is_down`, `backends/quartz.py::chord_is_down`, `backends/pynput.py::chord_is_down`, `backends/noop.py`, `dodaios/speech/pipeline.py::_watch_dictation_hold_key`, `tests/contract/test_hotkey_backend_protocol.py` | Windows: the watchdog sees the physical key and ends a lost-release recording within ~1 s. macOS / Linux-X11: the watchdog runs on the listener's own bookkeeping — it catches a release the pipeline missed, not one the listener itself missed. Wayland / no listener: the backend answers `None`, the watchdog stands down, and the other stop gestures carry alone — the key (a press during a running dictation is its stop), the bar's X, the Dictation view, `dodaios api dictation stop`. On no host does `None` ever read as "up": a phantom release is the one failure this must never produce |
 | P-40 | Low | Dodaios Bar | The Prompt Mode switch (`[dictation].prompt_mode`, every dictation comes out as a written prompt) is a control on the native bar since 2026-08-28: a sparkle, drawn ONLY while the SETTING is on: a status mark on the resting pill (visible without a hover, like the mute marks) and the leftmost control of the open idle bar. A click on that control PAUSES the rewriting rather than changing the setting: the mark gets a slash through it, jarvis.toml is untouched, and the same click brings it back. The pause is runtime-only and clears on restart or on any write of the setting. With the setting off the control is not there at all. The switch has ONE writer (`dodaios/dictation/prompt_mode_switch.py`) and one broadcast (`DictationPromptModeChanged`) that the bar, the front-page pill and the settings card all redraw from | `dodaios/ui/dodaiosbar/design.py::_sparkle`, `interaction.py::resolve_click` (`prompt_mode_toggle`), `overlay.py` / `qt_overlay.py` / `subprocess_overlay.py` (`set_prompt_mode`, `set_on_prompt_mode_toggle`), `host.py` (op `set_prompt_mode`, event `prompt_mode_toggle`), `ui/orb/bus_bridge.py` | Windows/Linux (Tk bar, in-process) and macOS (Qt bar in the companion host, over the existing IPC protocol): the same sparkle, the same click, the same event. Headless / `orb_style = none`: the NullOverlay accepts both methods as no-ops; the pill on the front page and the settings card remain the switch. Guards: `tests/unit/ui/dodaiosbar/test_prompt_mode_button.py`, `test_prompt_mode_bridge.py`, `test_surface_contract.py`, `test_host_protocol.py` |
-| P-41 | Medium | Dictation recognizers | A dictation is read by the recognizers that exist on the machine, each under its own name (`dodaios/dictation/recognizers.py`, ADR-0047). A cloud provider is on the list only while a key is saved. On-device: where a graphics card answers (NVIDIA tooling present), the out-of-process local Whisper engine (`dodaios.dictation.preview_worker`, `[dictation].local_model`, default `large-v3-turbo`) leads and the cloud provider stands in; it refuses a call it cannot take (too little free accelerator memory per `[dictation].local_min_free_gb`, a missing runtime, a dead worker) and the next recognizer reads the piece. Where no graphics card answers, the cloud provider leads and Parakeet v3 (`parakeet-local`, sherpa-onnx, CPU, in process) stands in when its model is downloaded and covers the language; without it the Whisper worker reads on the CPU. Without any key the on-device engines read alone, Parakeet first on a CPU-only host | `dodaios/dictation/recognizers.py::resolve_recognizers`, `dodaios/speech/pipeline.py::_dictation_resolution`, `dodaios/dictation/local_final.py::LocalFinalSTT`, `dodaios/plugins/stt/parakeet_local.py`, `dodaios/hardware/detection.py::free_accelerator_gb` | Windows/Linux with an NVIDIA card and the local runtime: local Whisper on the card first, else the cloud provider. macOS: no NVIDIA reading, so Parakeet (measured on an Apple M4: 46.6 s of speech in 1.2 to 1.5 s) or the cloud provider reads; local Whisper on the CPU measured 14.6 s for the same recording. Headless `python:3.11-slim` (no `faster-whisper`, no `sherpa-onnx`): the cloud provider alone. Parakeet ran only on macOS so far; Windows and Linux use the same sherpa-onnx wheel and are unverified. Switch: `[dictation].local_engine = false` keeps the Whisper worker off. Guards: `tests/unit/dictation/test_recognizers.py`, `test_local_final.py`, `tests/unit/plugins/stt/test_parakeet_local.py` |
+| P-41 | Medium | Dictation recognizers | A dictation is read by the recognizers that exist on the machine, each under its own name (`dodaios/dictation/recognizers.py`, ADR-0047). A cloud provider is on the list only while a key is saved. On-device: where a graphics card answers (NVIDIA tooling present), the out-of-process local Whisper engine (`dodaios.dictation.preview_worker`, `[dictation].local_model`, default `large-v3-turbo`; when that key is not set and `[stt].provider` is `faster-whisper`, the worker uses `[stt].model`, the checkpoint the provider card installs and tests) leads and the cloud provider stands in; it refuses a call it cannot take (too little free accelerator memory per `[dictation].local_min_free_gb`, a missing runtime, a dead worker) and the next recognizer reads the piece. With no cloud provider behind it the worker does not refuse for a full card or a failed first GPU decode: it reads on the CPU (`LocalFinalSTT._spawn_plan`). Where no graphics card answers, the cloud provider leads and Parakeet v3 (`parakeet-local`, sherpa-onnx, CPU, in process) stands in when its model is downloaded and covers the language; without it the Whisper worker reads on the CPU. Without any key the on-device engines read alone, Parakeet first on a CPU-only host | `dodaios/dictation/recognizers.py::resolve_recognizers`, `dodaios/speech/pipeline_parts/dictation_control.py::_dictation_resolution`, `dodaios/dictation/local_final.py::LocalFinalSTT`, `dodaios/plugins/stt/parakeet_local.py`, `dodaios/hardware/detection.py::free_accelerator_gb` | Windows/Linux with an NVIDIA card and the local runtime: local Whisper on the card first. If CUDA fails, an available cloud recognizer can take over. Without one, the Whisper worker can keep dictating on the CPU. macOS: no NVIDIA reading, so Parakeet (measured on an Apple M4: 46.6 s of speech in 1.2 to 1.5 s) or the cloud provider reads; local Whisper on the CPU measured 14.6 s for the same recording. Headless `python:3.11-slim` (no `faster-whisper`, no `sherpa-onnx`): the cloud provider alone. Parakeet ran only on macOS so far; Windows and Linux use the same sherpa-onnx wheel and are unverified. Switch: `[dictation].local_engine = false` keeps the Whisper worker off. Guards: `tests/unit/dictation/test_recognizers.py`, `test_local_final.py`, `tests/unit/plugins/stt/test_parakeet_local.py` |
 | P-41 | Low | CLI install / connect terminal | Pressing **Install** or **Connect** in the CLI section opens a REAL terminal window and runs the command there, because an interactive OAuth login belongs in a shell the user can see and type into. That spawn was Windows-only until 2026-08-28 (`wt` -> `pwsh` -> `powershell`), so on macOS and Linux the two buttons reported "No external terminal available" and no CLI could be installed from the app at all. macOS now goes through `osascript` to Terminal.app, Linux through the first of seven emulators that exists (Debian's `x-terminal-emulator` alternative first, so the user's own default wins), and the window is held open afterwards the way `-NoExit` holds it on Windows. One install click now carries all the way to signed in: the terminal runs the install, refreshes PATH in that same shell, and continues into the CLI's login command, stopping at the first step that fails. The chain operator differs per OS on purpose — Windows PowerShell 5.1 is a possible fallback shell and `&&` is a parser error there, so the Windows spelling nests `if ($?)` instead | `dodaios/clis/external_terminal.py` (`_spawn_windows`, `_spawn_macos`, `_spawn_linux`, `chain_commands`, `path_refresh_command`), `dodaios/ui/web/cli_routes.py::spawn_external`, `tests/unit/clis/test_install_path.py` | Windows: verified live (wt path, composed install+login command). macOS/Linux: same code path, the branch itself unverified from this machine. A box with no screen has no window to open, so there the endpoint falls back to the in-app streaming install job and the UI says so instead of claiming a terminal appeared — a headless server can still install a CLI, it just cannot run an interactive login |
 | P-42 | High | Outbound sockets (every lane) | Every connection borrows an ephemeral port from a pool the OS owns, and a closed one keeps that port through TIME_WAIT. The ceiling and the linger differ per OS, and so does what gives out first: **Windows** 16 384 ports / 120 s — the tightest by far, and the port pool is what empties, which stops EVERY process on the machine from connecting (the desktop appears frozen, then heals itself when TIME_WAIT expires); **Linux** 28 232 ports / 60 s, but `RLIMIT_NOFILE` is normally the tighter of the two (1024 on a stock `python:3.11-slim`), so the backend dies of EMFILE while the desktop around it is fine; **macOS** 16 384 ports / 15 s, so it recovers fastest. BUG-215 was the Windows shape: an unjittered wake storm (one socket per pane, per window, per instance, all on one `visibilitychange`) on top of a standing per-call-client burn. The rule that follows is to cap the burst, never to widen a limit — code that fits the Windows budget fits everywhere | `dodaios/ui/web/frontend/src/lib/connectBudget.ts` (`jitteredDelay`, `spreadDelay`, `requestConnect`), `dodaios/core/http_pool.py` (`HttpClientPool`, `SyncHttpClientPool`, `default_limits`), `dodaios/core/socket_budget.py` (`read_platform_limits`, `take_census`, `SocketBudgetWatchdog`), `dodaios/realtime/local_server/supervisor.py::_port_open` (`SO_LINGER`) | Identical on all three: one shared connect budget in the frontend, pooled keep-alive clients in Python, and a watchdog armed by BOTH entry points (desktop shell and `--headless`) that reads the ceiling per platform — `netsh` on Windows (parsed as integers, because it translates its own field names), `/proc/sys/net/ipv4/ip_local_port_range` plus `RLIMIT_NOFILE` on Linux, `sysctl net.inet.ip.portrange.*` on macOS. A host that answers none of them falls back to the documented default and says the number was assumed; a host with no ceiling at all logs one line and throttles nothing, because a watchdog that cannot see must never be what stops the app working. macOS additionally refuses the system-wide socket table to an unprivileged process, so the census there counts this process only and labels the number a floor. Guards: `tests/contract/test_socket_budget.py` (all three hosts faked, plus a German and a Japanese `netsh`), `tests/unit/core/test_socket_budget_watchdog.py`, `dodaios/ui/web/frontend/src/lib/connectBudget.test.ts` |
 | P-45 | Medium | Hermes / OpenClaw agent runtimes | A society agent can run on Hermes or OpenClaw instead of Dodaios' own loop (docs/agent-runtimes.md), driven over ACP: Hermes as one `hermes acp` process per turn, every agent a profile of one Dodaios-owned Hermes data root (`<runtimes_root>/hermes-home/profiles/<agent>`, one shared dependency environment, prepared by the setup job); OpenClaw through `openclaw acp` against a supervised per-agent Gateway. Setup goes to the pinned `tested` release (`runtime-versions.json`) per OS: Hermes' `install.ps1` / `install.sh` at the pinned commit without browser tools or desktop control; OpenClaw as Dodaios' own copy with a private Node.js — `install.ps1 -NodeOnly` plus that Node's npm on Windows (no winget/UAC), `install-cli.sh --prefix` on macOS/Linux (no sudo). POSIX installer scripts are downloaded first and run under `set -euo pipefail`, so a missing `curl`/`git` or a failed download fails the job with a plain reason. Containment differs per OS exactly as for every CLI seat: a Job Object on Windows; a process group on POSIX plus a descendant tracker that also reaps children started under `setsid` (Hermes runs shell commands that way), found by tree walks and by a per-turn environment mark every descendant inherits, and a `gateway.pid` sweep that stops a Gateway a crashed app left behind (POSIX only — the Job Object already reaps it on Windows). Hermes' Windows home maintenance would register its data root's `bin` on the user's PATH; a `bin` file blocks that, POSIX uses `cli.expose_on_path: false`, and stale entries from older builds are removed once per run. Stop sends ACP `session/cancel` before any kill, and a stall watchdog ends a turn whose runtime stopped responding | `dodaios/agent_runtimes/` (`hermes.py`, `openclaw.py`, `base.py` (`which`, `RuntimeGate`, `HomeFileLock`, `posix_installer`, `windows_installer`), `manager.py`, `versions.py`, `runtime-versions.json`, `path_cleanup.py`), `dodaios/agent_chat/runner_cli/` (ACP cancel + stall watchdog), `dodaios/core/process_tree.py::DescendantTracker`, `dodaios/core/path_augment.py::refresh_from_persistent_path` | Windows: verified 2026-10-07 with Hermes 0.21.5 and OpenClaw 2026.9.8 through the replay e2e spikes (both model-gateway protocols; Hermes prepare 37–45 s once, first turn 6.8–8.3 s; OpenClaw first turn 31–55 s including the Gateway cold start; the user PATH unchanged, checked against the registry), and through `tests/unit/agent_runtimes/` (fake ACP agent, fake OpenClaw CLI, injected registry). macOS/Linux: the same code paths; the setsid reaping, `flock` locks, `install-cli.sh` and `pipefail` wrapper run only on POSIX CI runners (unit tests, `agent-runtimes-canary.yml`), not verified on a real Mac or Linux desktop from this machine. Headless `python:3.11-slim`: nothing is installed or started unless an agent is switched to a runtime; without `curl`/`git` the setup fails with that reason instead of reporting success. Guards: `tests/unit/agent_runtimes/`, `tests/unit/society/test_agent_runtime_field.py` |
@@ -1500,6 +1436,7 @@ macOS restart through a renamed bundle run only against fakes.
 | P-52 | Low | Sharing an artifact | The Artifacts stage's **Share** stages a copy of the artifact in a private temp folder (`dodaios-share-<uid>`, `dodaios-share` on Windows) under its title, and a page can also go out as PDF or PNG, drawn by a headless Chromium-family browser (Chrome, Chromium, Edge, Brave) with every network request refused. Only the macOS desktop window hands the file to the system share sheet (`NSSharingServicePicker` through the `jarvisShare` WKWebView handler, which accepts only staged files); Windows, Linux, a browser tab and a headless server download the staged file instead. Without a Chromium-family browser, `page_export` is false and only the file itself is offered. **Copy link** is the same everywhere: a Dodaios address (`?view=visualization&run=…&artifact=…`) that opens the artifact in the person's own Dodaios; nothing is uploaded or published | `dodaios/ui/web/artifact_share.py`, `dodaios/ui/native_share.py`, `dodaios/ui/web/outputs_routes.py` (`/share`, `/shared/…`), `dodaios/ui/web/frontend/src/components/visualization/ArtifactStageBar.tsx` | macOS: verified 2026-11-13 in the Dev app and a pywebview test window (share sheet opens under the button with the PDF named after the report; PDF 5 pages, PNG full page). Windows/Linux: the download path only, covered by `tests/unit/ui/web/test_artifact_share.py`; a Windows share sheet (`DataTransferManager`) is not built |
 | P-53 | Low | Antigravity plan limits | The Subscriptions tab and the thread bar show the Google plan's limits, read with `agy -p /usage` (1.1.11 or newer; older ones would start a model turn and are never asked). agy runs in an isolated home without hooks or MCP servers, in the background, and never from a batch wrapper. The row needs a login this app can see: agy's token file on every OS, or the Windows credential store. A login that is only in the macOS Keychain or a Linux keyring shows no row; a redirected home hides the macOS login keychain from agy as well | `dodaios/google_cli/usage.py`, `dodaios/google_cli/auth_service.py::agy_login_present` | Windows: checked 2026-12-01 with agy 1.5.21 (four limits, no MCP server started, no process left behind). macOS and Linux: `tests/unit/google_cli/test_usage.py` only, no real agy run |
 | P-54 | Low | Devin threads | A Devin thread runs `devin acp` as a child process on every OS. The sign-in opens a terminal window, so a headless host answers 409; there the stored login or `WINDSURF_API_KEY` is used. A thread on another computer is refused, because ACP names the local folder | `dodaios/agent_chat/runner_cli/devin.py`, `dodaios/devin_auth.py` | Windows: the start of a session was checked 2026-12-01 with 2026.4.29 and 3000.15.14, signed out and without a message. Not checked on any OS: a real sign-in and a real turn. Covered by `tests/unit/agent_chat/test_devin_cli.py` with a scripted agent |
+| P-55 | Low | Gemini Live on a personal Google subscription | The subscription access mode runs the call in the official `agy` client, started in a pseudo-terminal in a temporary folder; the client owns microphone and speaker. It is looked up on `PATH`, then in `%LOCALAPPDATA%\agy\bin` on Windows and `~/.local/bin` on macOS and Linux. The mode needs audio devices on the same computer: a request from another computer is refused (`local_only`, 403 `google-voice-local-only`), a headless host gets no browser-held call in this mode, and a phone call is not served | `dodaios/core/google_access.py::client_path`, `dodaios/live/antigravity_handoff.py`, `dodaios/speech/google_subscription_call.py`, `dodaios/realtime/factory.py` | Not checked on any OS in this repository: a real call on a real plan. Covered by `tests/unit/live/test_google_call_access.py` and `tests/unit/live/test_antigravity_handoff.py` with a scripted client. A host without the client reports `missing_cli`, one without audio devices `audio_unavailable`. The API-key mode is unchanged on every OS |
 
 ## Agent conversation continuity and learning (2026-09-07)
 
@@ -1640,8 +1577,8 @@ an ordinary user message can resume that vendor conversation. A closed browser
 does not stop backend work. `/stop` cancels work without rolling back effects.
 
 Modes based only on a prompt are not advertised as an enforced read-only mode.
-The current Kimi and DSH print runners therefore cannot run plan, review or
-goal verification through this interface; their API-backed alternatives use the
+The current Kimi and DSH print runners, Devin and a custom CLI therefore
+cannot run plan, review or goal verification through this interface; their API-backed alternatives use the
 portable implementation. Antigravity, Grok, OpenCode and Cursor use their native
 plan flags for independent verification; Codex and Claude verifiers disable tools.
 
@@ -1846,7 +1783,7 @@ shutdown. The selected Chrome executable remains pinned to that profile across
 restarts; missing binaries and profile downgrades fail closed.
 
 The Windows browser worker retains one COM MTA usage cookie across capture
-and releases it when the worker exits. This prevents the capture
+and releases it when the worker exits. This prevents the capture
 library's cached WinRT factories from outliving their apartment during manual
 handover. Each window still stops its capture and event threads on close.
 
@@ -1991,3 +1928,92 @@ inbound port, reverse proxy, or paid provider is activated by pairing.
 The protocol, auth-boundary, persistence, and frontend tests run on Windows and
 use portable Python/HTTP paths. Actual macOS/Linux keychains and external
 HTTPS deployments have not been exercised. See [server pairing](server-pairing.md).
+
+## Local wake-word playback guard and prefilter (2026-12-27, T2)
+
+The bundled pure-NumPy wake detector (`dodaios/plugins/wake/dodaios_provider.py`,
+model v2) uses identical feature extraction, two-hit `0.99` confirmation, and
+hardened voicing prefiltering (local autocorrelation peak across 67–400 Hz plus
+250–4000 Hz spectral dominance) on Windows, macOS, and Linux, with zero extra
+runtime dependencies. Computer-playback guarding when `audio.echo_cancellation`
+is enabled differs by what each OS permits without privacy prompts:
+
+- **Windows:** WASAPI render loopback (`PlaybackReference`) plus default render
+  peak meter (`IAudioMeterInformation`) fallback when the monitor is opening or
+  unavailable.
+- **Linux:** PulseAudio/PipeWire monitor loopback (`PlaybackReference`); no
+  separate render peak meter. Headless hosts skip native capture and wake
+  detection as before.
+- **macOS:** zero-prompt read-only CoreAudio/AudioToolbox HAL metadata probe
+  loaded directly from `/System/Library/Frameworks/`
+  (`dodaios/plugins/wake/macos_output.py`: `kAudioDevicePropertyDeviceIsRunningSomewhere`
+  `'gone'` and process-local `'goin'` on global scope, input/output streams
+  `'stm#'` on `'inpt'`/`'outp'`, mute, CoreAudio-first `'vmvc'` / `'volm'`
+  volume with `'dch2'` preferred stereo channels, CoreAudio + USB Audio Class
+  headphone/speaker terminal matching with Multi-Output speaker precedence,
+  virtual exclusion, and duplex self-trigger guard for both `dOut == dIn` and
+  in-process capture on a duplex device). Suppresses loud speaker playback
+  when `compare_output=True` while letting headphones (wired, USB-C, and
+  Bluetooth), muted/zero-volume speakers, duplex devices, and
+  `audio.echo_cancellation = false` wake normally. Because macOS has no
+  zero-prompt render peak meter or loopback PCM, an open silent output IOProc
+  on built-in speakers (such as a muted call or paused browser tab before
+  release) can temporarily suppress wake until closed.
+
+Unit tests cover every CoreAudio property branch with fakes, voicing/model v2
+regressions, and a macOS-only live CoreAudio smoke test on macOS CI; real
+physical-Mac speaker acoustics, human voices, and live routing transitions
+remain unverified (see `docs/local-wakeword/RESEARCH-AND-DESIGN.md`).
+
+## Full cross-OS CI and installer-smoke sweep (2026-12-28)
+
+Verified on `main` commit `e82eeff55582377badf3aab7e4e62e6e9244eb26` (following
+PR `#2765`, redacted run-summary export for single and team threads) across
+three GitHub Actions runs on 2026-12-28:
+
+- **Full CI dispatch (`ci.yml`, `full=true`, `include_macos=true`, `run_contract_soak=false`) — run `52379591648`:**
+  `success` (74 jobs passed, 5 skipped by design, 0 failed).
+  - **Linux:** `tests-linux (1..6)` passed **50,171 passed, 0 failed, 786 skipped**
+    (0 flaky files, 0 timed-out files); `static gates`, `python contracts (fast)`,
+    `deps-sync + portable install matrix`, `zizmor (workflow audit)`,
+    `test report + floor`, `frontend (build + budget)`, `frontend (test 1/3..3/3)`,
+    `agent-runtimes-unit`, `agent-runtimes-e2e` (`hermes`, `openclaw`),
+    `agent runtimes on python:3.11-slim`, `browser runtime` (`ubuntu-latest`,
+    `ubuntu-24.04-arm`), `dragdrop`, `jarvisctl`, `realtime-contract`,
+    `realtime on python:3.11-slim (no PortAudio)`, `updater` (Python 3.11/3.12),
+    and the nested `installer smoke` Linux legs all passed.
+  - **macOS:** `tests-macos (1..3)` passed **50,713 passed, 0 failed, 255 skipped**
+    (0 flaky files, 0 timed-out files); `macOS desktop` (Apple Silicon / Python 3.13,
+    Intel / Python 3.12, Intel standalone `uv` / Python 3.12), `native crypto`
+    (`macos-15` and `macos-15-intel`, Python 3.11/3.14), `browser runtime`
+    (`macos-latest`, `macos-15-intel`), `agent-runtimes-unit`, `agent-runtimes-e2e`
+    (`hermes`, `openclaw`), `dragdrop`, `jarvisctl`, `realtime-contract`,
+    `updater` (`macos-latest` Python 3.11/3.12 and `macos-15-intel` Python 3.12),
+    and the nested `installer smoke / fresh-install (macos-latest)` leg all passed.
+  - **Windows:** `tests-windows (1..6)` passed **50,687 passed, 0 failed, 304 skipped**
+    (0 flaky files, 0 timed-out files); `native crypto` (`windows-11-arm`,
+    Python 3.12/3.14), `browser runtime` (`windows-latest`, `windows-11-arm`),
+    `agent-runtimes-unit`, `agent-runtimes-e2e` (`hermes`, `openclaw`), `dragdrop`,
+    `jarvisctl`, `realtime-contract`, and `updater` (Python 3.11/3.12) all passed.
+  - **Skipped by workflow gating (5 jobs):** `dependency review` (PR-only),
+    `live third-party sites (nightly, non-blocking)` (schedule-only),
+    `realtime contract soak (not release evidence)` (`run_contract_soak=false`),
+    `release qualification` (not triggered by manual `workflow_dispatch`), and
+    `tests-macos-impact` (merge-queue-only; covered by full `tests-macos (1..3)`).
+- **Standalone installer smoke (`installer-smoke.yml`, `force=true`, `include_macos=true`) — run `52379596202`:**
+  `success` (5/5 jobs passed, 0 failed): `configure (matrix + per-job paths)`,
+  `fresh-install (ubuntu-latest)`, `fresh-install (macos-latest)`, and
+  `verify signed release wrapper` resolving and verifying latest published
+  release `v7.3.1` on `ubuntu-latest`.
+- **Post-merge macOS main sweep (`macos-main-sweep.yml`, push on `main`) — run `52379012942`:**
+  `success` (4/4 jobs passed, 0 failed): `duration snapshot` and
+  `whole suite on macOS (1..3)` (**50,713 passed, 0 failed, 255 skipped**).
+
+**Limits not proven by these CI runs:** hosted runners do not exercise physical
+microphones, speaker acoustics, native desktop window/clipboard interactions on
+a physical Mac or Linux Wayland/X11 session, or packaged desktop installer
+trust flows. `installer-smoke.yml` covers Linux and macOS fresh-install plus
+Linux signed-release verification (`release qualification` was skipped in
+`52379591648`); Windows code signing (SmartScreen / Smart App Control) and
+macOS notarization / Gatekeeper acceptance remain unverified until signing
+credentials are active (see `docs/code-signing-policy.md`).

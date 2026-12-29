@@ -37,6 +37,7 @@ KNOWN: frozenset[str] = frozenset(
         "costs",
         "clis",
         "cli-test-hub",
+        "code-review",
         "board",
         "languages",
         "profile",
@@ -74,8 +75,6 @@ KNOWN: frozenset[str] = frozenset(
         # The marketplace, in the app: community plugins and skills in one
         # storefront.
         "marketplace",
-        # My Pets: the desktop pet, its look, and the pets the user created.
-        "pets",
         # Designs: the person's own colours and animated backgrounds, and the
         # way back to the standard look. A Settings-hub page.
         "designs",
@@ -84,6 +83,9 @@ KNOWN: frozenset[str] = frozenset(
         "notifications",
         # Keyboard shortcuts: every shortcut in one place, with a key tester.
         "shortcuts",
+        # The learning book: what all four learning loops learned and changed,
+        # on one page.
+        "learning-book",
         # Built for you: what the self-building loop made, with pause and undo.
         "self-build",
         # Self-improvement: what the assistant measured and changed in itself,
@@ -287,6 +289,12 @@ _ALIASES: dict[str, str] = {
     "voice input keys": "voice-api-keys",
     "spracheingabe-schlüssel": "voice-api-keys",  # i18n-allow: input vocab
     "claves de entrada de voz": "voice-api-keys",  # i18n-allow: input vocab
+    # The learning book: everything the learning loops learned and changed.
+    "learning book": "learning-book",
+    "the learning book": "learning-book",
+    "what you learned": "learning-book",
+    "lernbuch": "learning-book",  # i18n-allow: input vocab
+    "libro de aprendizaje": "learning-book",  # i18n-allow: input vocab
     # The marketplace. "store"/"shop" are the words people actually reach for,
     # and none of these names anything else in the app.
     "built for you": "self-build",
@@ -309,10 +317,6 @@ _ALIASES: dict[str, str] = {
     "marktplatz": "marketplace",  # i18n-allow: input vocab
     "mercado": "marketplace",  # i18n-allow: input vocab
     "tienda": "marketplace",  # i18n-allow: input vocab
-    # My Pets. Only phrases that name the app's own pet: the bare word "pets"
-    # is already the section id, and anything broader ("animals") would pull
-    # ordinary questions about animals onto a settings page.
-    "my pets": "pets",
     "notifications": "notifications",
     "notification settings": "notifications",
     "quiet hours": "notifications",
@@ -326,14 +330,6 @@ _ALIASES: dict[str, str] = {
     "vertrauen": "trust",  # i18n-allow: input vocab
     "datenschutz": "trust",  # i18n-allow: input vocab
     "privacidad": "trust",  # i18n-allow: input vocab
-    "my pet": "pets",
-    "desktop pet": "pets",
-    "desktop pets": "pets",
-    "haustier": "pets",  # i18n-allow: input vocab
-    "meine pets": "pets",  # i18n-allow: input vocab
-    "mein haustier": "pets",  # i18n-allow: input vocab
-    "mis mascotas": "pets",  # i18n-allow: input vocab
-    "mascota de escritorio": "pets",  # i18n-allow: input vocab
     # Designs. Only phrases that name the app's own designs: a bare "design"
     # or "theme" would pull ordinary questions onto a settings page, and
     # "look" is the orb's.

@@ -931,6 +931,31 @@ def _claude_account_file(config_dir: Path) -> Path:
     return claude_account_file(config_dir)
 
 
+def claude_extra_enabled(home: Path) -> bool:
+    """Only live, affirmative credit eligibility permits an extra usage offer."""
+    from dodaios.claude_credentials import claude_login_in
+
+    login = claude_login_in(home)
+    if login.status != "valid":
+        return False
+    bearer = login.access_token or _claude_keychain_bearer(home)
+    if not bearer:
+        return False
+    payload = _http_get_json(
+        _CLAUDE_PLAIN_USAGE_URL,
+        {
+            "Authorization": f"Bearer {bearer}",
+            "anthropic-beta": _CLAUDE_OAUTH_BETA,
+            "Accept": "application/json",
+        },
+    )
+    extra = payload.get("extra_usage") if isinstance(payload, dict) else None
+    if not isinstance(extra, dict) or extra.get("is_enabled") is not True:
+        return False
+    limit, used = extra.get("monthly_limit"), extra.get("used_credits")
+    return limit is None or (isinstance(used, (int, float)) and used < limit)
+
+
 def _claude_usage(account: AgentAccount) -> AccountUsage:
     """Usage for ONE Claude seat: the live endpoint, else its own disk cache."""
     from dodaios.claude_credentials import claude_login_in
@@ -1081,22 +1106,9 @@ def _codex_rate_limit_windows(rate_limits: Any) -> tuple[UsageWindow, ...]:
     return tuple(windows)
 
 
-def _codex_answer_limits(payload: Any) -> Any:
-    """The limits in the usage endpoint's answer, in the shape a transcript has them.
-
-    Seen on 2026-12-01: ``rate_limit`` with ``primary_window`` and
-    ``secondary_window``, each with ``limit_window_seconds``, ``reset_at`` and
-    ``reset_after_seconds``. An answer in a transcript's own shape, directly or
-    under ``rate_limits``, is taken as it is.
-    """
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("rate_limits") is not None:
-        return payload["rate_limits"]
-    block = payload.get("rate_limit")
-    if not isinstance(block, dict):
-        return payload
-    limits: dict[str, Any] = {"plan_type": payload.get("plan_type")}
+def _codex_block_to_limits(block: dict[str, Any]) -> dict[str, Any]:
+    """Convert a live-endpoint ``rate_limit`` object into ``primary``/``secondary`` shape."""
+    limits: dict[str, Any] = {}
     for slot in ("primary", "secondary"):
         window = block.get(f"{slot}_window")
         if not isinstance(window, dict):
@@ -1114,6 +1126,65 @@ def _codex_answer_limits(payload: Any) -> Any:
             "resets_in_seconds": window.get("reset_after_seconds"),
         }
     return limits
+
+
+def _codex_answer_limits(payload: Any) -> Any:
+    """The limits in the usage endpoint's answer, in the shape a transcript has them.
+
+    Seen on 2026-12-01: ``rate_limit`` with ``primary_window`` and
+    ``secondary_window``, each with ``limit_window_seconds``, ``reset_at`` and
+    ``reset_after_seconds``. An answer in a transcript's own shape, directly or
+    under ``rate_limits``, is taken as it is.
+    """
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("rate_limits") is not None:
+        return payload["rate_limits"]
+    block = payload.get("rate_limit")
+    if not isinstance(block, dict):
+        return payload
+    limits: dict[str, Any] = {"plan_type": payload.get("plan_type")}
+    limits.update(_codex_block_to_limits(block))
+    return limits
+
+
+def _codex_additional_windows(payload: Any) -> tuple[UsageWindow, ...]:
+    """Model-scoped Codex budgets (``additional_rate_limits``) as ``weekly_scoped`` rows.
+
+    Shown in the expanded usage popover beside the main Codex bar without
+    replacing the compact weekly chip or moving unrelated models off the seat.
+    """
+    if not isinstance(payload, dict):
+        return ()
+    entries = payload.get("additional_rate_limits")
+    if not isinstance(entries, list):
+        return ()
+    scoped: list[UsageWindow] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        label = str(entry.get("limit_name") or entry.get("metered_feature") or "").strip()
+        if not label:
+            continue
+        block = entry.get("rate_limit")
+        raw = _codex_block_to_limits(block) if isinstance(block, dict) else entry.get("rate_limits")
+        windows = _codex_rate_limit_windows(raw)
+        if not windows:
+            continue
+        # Prefer the longest (weekly) window when a scoped bucket reports both
+        # a short and a weekly window; otherwise keep its tightest window.
+        chosen = max(windows, key=lambda w: (w.window_minutes or 0, w.percent))
+        scoped.append(
+            UsageWindow(
+                kind="weekly_scoped",
+                percent=chosen.percent,
+                severity=chosen.severity,
+                resets_at=chosen.resets_at,
+                window_minutes=chosen.window_minutes,
+                scope_label=label,
+            )
+        )
+    return tuple(scoped)
 
 
 def _codex_rollout_files(codex_home: Path) -> list[Path]:
@@ -1239,11 +1310,12 @@ def _codex_usage(account: AgentAccount) -> AccountUsage:
             limits = _codex_answer_limits(payload)
             windows = _codex_rate_limit_windows(limits)
             if windows:
+                scoped = _codex_additional_windows(payload)
                 return AccountUsage(
                     account_id=account.id,
                     platform=account.platform,
                     status="ok",
-                    windows=windows,
+                    windows=(*windows, *scoped),
                     source="live",
                     as_of=time.time(),
                     plan=_codex_plan_name(limits),
@@ -1415,6 +1487,25 @@ def read_usage(account: AgentAccount) -> AccountUsage:
         )
 
 
+def cached_usage(
+    account: AgentAccount, *, ttl: float = USAGE_TTL_S * 5.0
+) -> AccountUsage | None:
+    """Return the most recent in-memory or remembered usage reading with zero network IO.
+
+    Used by hot paths (default coding-agent selection, live lead context) that
+    must never stall on an HTTP round-trip or scan large transcript directories.
+    """
+    hit = _CACHE.get(account, ttl)
+    if hit is not None:
+        return hit
+    if account.platform == "claude":
+        try:
+            return _remembered_usage(account, None)
+        except Exception as exc:  # broad-except: a corrupt cache never breaks selection
+            logger.debug("Agent usage: remembered cache read failed ({})", type(exc).__name__)
+    return None
+
+
 def collect(
     accounts: list[AgentAccount],
     *,
@@ -1456,6 +1547,7 @@ __all__ = [
     "WARNING_PERCENT",
     "AccountUsage",
     "UsageWindow",
+    "cached_usage",
     "claude_resets",
     "clear_cache",
     "collect",

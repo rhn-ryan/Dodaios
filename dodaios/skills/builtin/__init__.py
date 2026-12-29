@@ -15,6 +15,8 @@ List of bundled skills:
   - personal-data-hygiene
                       keeps real names, paths, hosts, emails and credentials
                       out of tracked files, commits and published artifacts
+  - peer-build        start a Peers team build (independent plans, challenge, build, review)
+  - planner-builder   start a Planner & Builder (planner-worker) team build
   - plugin-<id>       Paired skills for marketplace plugins (2026-06-07): each
                       teaches the router which voice/chat intents reach the
                       connected plugin's tools (gmail, github, stripe, ...).
@@ -30,52 +32,21 @@ BUILTIN_SKILLS_DIR = Path(__file__).resolve().parent
 # SkillRegistry never loads them — the paired capabilities would never register
 # and the connected plugins would stay unreachable in a real boot.
 _PLUGIN_PAIRED_SKILLS: tuple[str, ...] = (
-    "plugin-gmail",
     "plugin-github",
     "plugin-stripe",
     "plugin-notion",
     "plugin-slack",
     "plugin-linear",
     "plugin-discord",
-    "plugin-asana",
     "plugin-supabase",
     "plugin-cloudflare",
-    "plugin-google_calendar",
-    "plugin-google_drive",
     "plugin-vercel",
-    "plugin-todoist",
-    "plugin-clickup",
-    "plugin-dropbox",
-    "plugin-canva",
-    "plugin-airtable",
-    "plugin-cal_com",
-    "plugin-home_assistant",
-    "plugin-spotify",
-    "plugin-youtube_music",
-    "plugin-higgsfield",
-    "plugin-agentmail",
     "plugin-amd_gpu",
-    "plugin-apollo",
     "plugin-aws",
     "plugin-azure",
     "plugin-figma",
     "plugin-gitlab",
     "plugin-google_cloud",
-    "plugin-granola",
-    "plugin-buffer",
-    "plugin-hubspot",
-    "plugin-linkedin",
-    "plugin-meta",
-    "plugin-microsoft_todo",
-    "plugin-onedrive",
-    "plugin-onenote",
-    "plugin-outlook",
-    "plugin-salesforce",
-    "plugin-sharepoint",
-    "plugin-teams",
-    "plugin-x",
-    "plugin-youtube_studio",
-    "plugin-zoom",
     "plugin-atlassian",
 )
 
@@ -109,6 +80,8 @@ BUILTIN_SKILL_NAMES: tuple[str, ...] = (
     # one had named. Shipped as a skill so the rule is in every install and
     # listed in every chat prompt instead of living in one maintainer's head.
     "personal-data-hygiene",
+    "peer-build",
+    "planner-builder",
 ) + _PLUGIN_PAIRED_SKILLS
 
 

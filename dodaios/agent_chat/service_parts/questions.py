@@ -376,7 +376,9 @@ class QuestionsMixin(_HostBase):
             return {"consumed": True, "question_id": newest_id}
         async with self._turn_prompt_lock():
             card = _s.turn_prompts.newest_open_ask(
-                self.store.list_events(session_id, tail=self._TURN_PROMPT_TAIL)
+                await asyncio.to_thread(
+                    self.store.list_events, session_id, tail=self._TURN_PROMPT_TAIL
+                )
             )
             if card is None:
                 return {"consumed": False, "question_id": None}
@@ -396,6 +398,16 @@ class QuestionsMixin(_HostBase):
         return [
             qid for qid, q in self._questions.items() if q.session_id == session_id and not q.done
         ]
+
+    def cancel_question(self, session_id: str, question_id: str) -> bool:
+        """Close one open question card as cancelled (e.g. settled elsewhere)."""
+        open_q = self._open_card(session_id, question_id)
+        if open_q is None:
+            return False
+        open_q.closing = _s.CANCELLED
+        open_q.wake.set()
+        self._questions.pop(question_id, None)
+        return True
 
     def _cancel_questions(self, session_id: str) -> None:
         # Tolerates a service built without __init__ (test doubles), like _controls.

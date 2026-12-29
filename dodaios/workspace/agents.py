@@ -424,6 +424,9 @@ _CLAUDE_PICKS = LaunchPicks(
     provider="claude-api",
     model_args=("--model", picks_value),
     effort_args=("--effort", picks_value),
+    effort_overrides=(
+        ("ultracode", ("--effort", "xhigh", "--settings", '{"ultracode": true}')),
+    ),
     permission_args=flag_modes(
         "--permission-mode",
         "default",
@@ -479,14 +482,16 @@ _GROK_PICKS = LaunchPicks(
     ),
 )
 
-#: OpenCode and Kimi bring their own models, so no list is offered; the shape
-#: check in ``launch_picks`` stands in.
+#: OpenCode publishes live models via ``opencode models`` (``opencode-cli``);
+#: linking its provider row exposes those live models and its own ladder.
 _OPENCODE_PICKS = LaunchPicks(
+    provider="opencode",
     model_args=("--model", picks_value),
     permission_args=(("auto", ("--auto",)),),
-    ladder="api",
 )
 
+#: Kimi brings its own models, so no list is offered; the shape check in
+#: ``launch_picks`` stands in.
 _KIMI_PICKS = LaunchPicks(
     model_args=("--model", picks_value),
     permission_args=(("auto", ("--auto",)),),
@@ -681,7 +686,17 @@ _AGENTS: dict[str, WorkspaceAgent] = {
         homepage="https://antigravity.google",
         description="Google's terminal coding agent — billed against the Google subscription.",
         install=_antigravity_install(),
+        # Force alternate-screen rendering so embedded panes fill the whole tile
+        # and reflow cleanly across grid resizes instead of pinning to the top rows.
+        launch_args=("--settings", '{"altScreenMode":"always"}'),
         trust=ANTIGRAVITY_TRUST,
+        # Official Windows installs place a ``.cmd`` shim in ``<root>/shim/``
+        # beside ``<root>/bin/agy.exe``; invoking the binary directly avoids
+        # wedging ``cmd.exe`` between ConPTY and the TUI.
+        win_shim=WinShim(
+            relative_path=("..", "bin", "agy.exe"),
+            kind="exe",
+        ),
         # No AccountSpec: ``GEMINI_HOME`` is shared; ``agy`` has no ``login`` subcommand.
         extra_path_dirs=("~/.local/bin",),
         file_reference="at",
@@ -934,7 +949,7 @@ def behind_win_shim(spec: WorkspaceAgent, shim: str) -> tuple[str, ...] | None:
         return None
     prefix = Path(shim).resolve().parent
     for relative_path in (layout.relative_path, *layout.fallback_relative_paths):
-        target = prefix.joinpath(*relative_path)
+        target = prefix.joinpath(*relative_path).resolve()
         if not target.is_file():
             continue
         if layout.kind == "exe":

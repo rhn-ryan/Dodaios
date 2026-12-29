@@ -16,6 +16,17 @@ else:
 class CancelMixin(_HostBase):
     """Cancelling turns and waiting for them to end."""
 
+    async def stop_activity(self, session_id: str, turn_id: str, task_id: str) -> bool:
+        """Stop one live activity. Never fall back to cancelling the turn."""
+        run = self._running.get(session_id)
+        if (
+            not turn_id or not task_id or run is None or run.turn_id != turn_id
+            or run.finished or run.detached or run.cancel.is_set()
+            or run.task is None or run.task.done() or run.activity_stop is None
+        ):
+            return False
+        return await run.activity_stop(task_id)
+
     def signal_cancel(self, session_id: str, *, expected_turn_id: str | None = None) -> bool:
         """Stop planning synchronously before releasing an in-flight tool reply."""
         run = self._running.get(session_id) or getattr(self, "_preparing", {}).get(session_id)
@@ -80,23 +91,33 @@ class CancelMixin(_HostBase):
         """
         if hasattr(self, "_controls"):
             await self._controls.close()
-        from dodaios.agent_chat import turn_host_client
+        from dodaios.agent_chat import send_queue, turn_host_client
 
+        # Stop queue drain tasks without dropping persisted waiting messages:
+        # they resume in order after the restart (behind any reattached turn).
+        await send_queue.detach_all(self)
         await self._stop_reattach()
         hosted = turn_host_client.live_turn_ids()
         detached: list[asyncio.Task[None]] = []
-        for run in list(self._running.values()):
-            if run.turn_id in hosted and run.task is not None and not run.task.done():
+        for sid, run in list(self._running.items()):
+            if run.task is None or run.task.done():
+                continue
+            if run.turn_id in hosted or self._is_remote_persistent_turn(sid, run.turn_id):
                 run.detached = True
                 run.task.cancel()
                 detached.append(run.task)
         if detached:
             await asyncio.gather(*detached, return_exceptions=True)
             _s.log.info(
-                "agent chat: %d thread turn(s) keep running in the turn host", len(detached)
+                "agent chat: %d turn(s) keep running in the turn host or remotely", len(detached)
             )
         turn_host_client.detach_all()
         for sid in list(dict.fromkeys([*self._running, *self._preparing])):
+            if sid in self._held_for_reattach:
+                continue
+            run = self._running.get(sid)
+            if run is not None and getattr(run, "detached", False):
+                continue
             await self.cancel(sid)
 
     async def _stop_reattach(self) -> None:
@@ -109,11 +130,22 @@ class CancelMixin(_HostBase):
         could have carried on (2026-11-09). They stay open in the store and
         the host keeps their CLIs for the next process.
         """
-        task = self._reattach_task
-        if task is not None and not task.done():
+        pending: list[Any] = [
+            t
+            for t in (
+                self._reattach_task,
+                getattr(self, "_remote_reattach_task", None),
+                *list(getattr(self, "_remote_reattach_tasks", ())),
+            )
+            if t is not None and not t.done()
+        ]
+        for task in pending:
             task.cancel()
-            waited = task if isinstance(task, asyncio.Future) else asyncio.wrap_future(task)
-            await asyncio.gather(waited, return_exceptions=True)
+        if pending:
+            waited = [
+                t if isinstance(t, asyncio.Future) else asyncio.wrap_future(t) for t in pending
+            ]
+            await asyncio.gather(*waited, return_exceptions=True)
         for session_id in list(self._held_for_reattach):
             held = self._running.get(session_id)
             if held is not None and held.task is None:

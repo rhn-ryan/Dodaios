@@ -13,7 +13,7 @@ import { ScrollToEndButton } from "@/components/ui/scroll-to-end-button";
 import { Greeting } from "@/components/home/Greeting";
 import { PetMark } from "@/components/pets/PetMark";
 import { VoiceGlow } from "@/components/home/VoiceGlow";
-import { LookSlot } from "@/components/looks/LookSlot";
+import { MovableLookStage } from "@/components/looks/MovableLookStage";
 import { useSpokenCursor } from "@/components/home/useSpokenCursor";
 import { TurnSteps, traceWorthShowing } from "@/components/home/TurnSteps";
 import { traceModel } from "@/lib/thinkingSteps";
@@ -57,12 +57,14 @@ export function VoiceStage({ onExit }: { onExit?: () => void } = {}) {
   const voiceState = useEventStore((s) => s.voiceState);
   const transcript = useHomeStore((s) => s.transcript);
   const liveReply = useHomeStore((s) => s.liveReply);
+  const liveReplySpokenChars = useHomeStore((s) => s.liveReplySpokenChars);
+  const liveReplyLineId = useHomeStore((s) => s.liveReplyLineId);
   const transcription = useEventStore((s) => s.transcription);
   const transcriptionFinal = useEventStore((s) => s.transcriptionFinal);
   const { connected, warming } = useVoiceReadiness();
   const { active, connecting } = useVoiceCall();
   const { config: wakeConfig } = useWakeWord();
-  const wakePhrase = wakeConfig?.phrase.trim() || "";
+  const wakePhrase = wakeConfig?.enabled && wakeConfig.wake_available ? wakeConfig.phrase : "";
 
   // Steps blocks with nothing to show (a sub-second brain call, no tools)
   // are dropped so an empty block never leaves a blank gap in the lane.
@@ -103,9 +105,9 @@ export function VoiceStage({ onExit }: { onExit?: () => void } = {}) {
         data-testid="voice-stage"
         data-empty="true"
       >
-        <LookSlot state={voiceState ?? "idle"} className="absolute inset-x-0 bottom-0 h-[38vh] w-full">
+        <MovableLookStage state={voiceState ?? "idle"}>
           <VoiceGlow active={active} thinking={voiceState === "thinking"} />
-        </LookSlot>
+        </MovableLookStage>
         <div className="relative flex w-full max-w-[680px] flex-1 flex-col justify-center gap-7 px-6 pb-[14vh]">
           <Greeting subtitle={t("home.voice_subtitle")} />
           <VoiceBar hint={hint} onExit={onExit} />
@@ -120,9 +122,9 @@ export function VoiceStage({ onExit }: { onExit?: () => void } = {}) {
       data-testid="voice-stage"
       data-empty="false"
     >
-      <LookSlot state={voiceState ?? "idle"} className="absolute inset-x-0 bottom-0 h-[38vh] w-full">
+      <MovableLookStage state={voiceState ?? "idle"}>
         <VoiceGlow active={active} thinking={voiceState === "thinking"} />
-      </LookSlot>
+      </MovableLookStage>
       <ScrollArea ref={rootRef} className="relative min-h-0 w-full flex-1" data-testid="voice-transcript">
         <div
           ref={contentRef}
@@ -151,13 +153,22 @@ export function VoiceStage({ onExit }: { onExit?: () => void } = {}) {
                 attachments={m.attachments}
                 lineId={m.id}
                 user={m.who === "user"}
+                estimatedSpokenChars={m.who === "assistant" ? m.estimatedSpokenChars : undefined}
                 playbackEligible={active && lastIsAnswer && i === lines.length - 1}
               />
             ),
           )}
           {liveLine && <TranscriptLine who={t("home.transcript_you")} text={liveLine} user live />}
           {liveAnswer && (
-            <TranscriptLine who={assistantName} text={liveAnswer} user={false} live playbackEligible={active} />
+            <TranscriptLine
+              who={assistantName}
+              text={liveAnswer}
+              lineId={liveReplyLineId || "__live-assistant__"}
+              estimatedSpokenChars={liveReplySpokenChars ?? undefined}
+              user={false}
+              live
+              playbackEligible={active}
+            />
           )}
           {active && (voiceState === "thinking" || voiceState === "speaking") && !traceShowsPet && (
             <div className="pl-0.5" data-testid="voice-turn-indicator" aria-hidden>
@@ -193,6 +204,7 @@ export function TranscriptLine({
   live = false,
   playbackEligible = false,
   lineId = "",
+  estimatedSpokenChars,
   attachments = [],
 }: {
   who: string;
@@ -201,9 +213,10 @@ export function TranscriptLine({
   live?: boolean;
   playbackEligible?: boolean;
   lineId?: string;
+  estimatedSpokenChars?: number;
   attachments?: UserAttachment[];
 }) {
-  const spoken = useSpokenCursor(text, !user && playbackEligible, lineId);
+  const spoken = useSpokenCursor(text, !user && playbackEligible, lineId) ?? estimatedSpokenChars ?? null;
   const reading = !user && spoken !== null;
   return (
     <div
@@ -222,6 +235,9 @@ export function TranscriptLine({
         {reading ? (
           <>
             <span data-testid="spoken-part">{text.slice(0, spoken)}</span>
+            {spoken < text.length && (
+              <span data-spoken-caret="true" className="inline-block h-[1em] w-0 align-baseline" aria-hidden />
+            )}
             <span className="text-muted-foreground" data-testid="unspoken-part">
               {text.slice(spoken)}
             </span>

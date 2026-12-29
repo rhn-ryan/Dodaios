@@ -231,6 +231,34 @@ def test_messages_from_events_rebuilds_rounds_and_closes_dangling_calls():
     assert "cancelled" in json.dumps(msgs[-1].content)
 
 
+def test_legacy_reused_ids_pair_only_with_results_from_their_own_turn():
+    events = [
+        make_event("tool_result", {"turn_id": "trimmed", "call_id": "reused", "output": "orphan"}),
+        make_event("tool_call", {"turn_id": "cancelled", "call_id": "reused", "name": "Read"}),
+        make_event("turn_finished", {"turn_id": "cancelled", "status": "cancelled"}),
+        make_event("user_message", {"text": "Try again."}),
+        make_event("tool_call", {"turn_id": "retry", "call_id": "reused", "name": "Read"}),
+        make_event("tool_result", {"turn_id": "retry", "call_id": "reused", "output": "read"}),
+        make_event("tool_call", {"turn_id": "retry", "call_id": "", "name": "Ls"}),
+        make_event("tool_result", {"turn_id": "retry", "call_id": "", "output": "listed"}),
+    ]
+    for seq, event in enumerate(events, 1):
+        event["seq"] = seq
+
+    history = messages_from_events(events)
+
+    assert history == messages_from_events(events)
+    assert history[3:] == messages_from_events(events, max_events=4)
+    assert [m.role for m in history] == [
+        "assistant", "tool", "user", "assistant", "tool", "assistant", "tool",
+    ]
+    ids = [m.content[0]["id"] for m in history if m.role == "assistant"]
+    assert len(set(ids)) == 3 and all(ids)
+    assert [(m.tool_call_id, m.content) for m in history if m.role == "tool"] == [
+        (ids[0], "[cancelled before it ran]"), (ids[1], "read"), (ids[2], "listed"),
+    ]
+
+
 # ---------------------------------------------------------- CLI shapes
 
 
@@ -424,7 +452,7 @@ def test_codex_stream_translation_maps_items_to_tools():
         {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 4}},
     ]
     kinds = [ev["kind"] for obj in lines for ev in translate_codex_line(obj, st)]
-    assert kinds == ["tool_call", "tool_result", "reasoning", "assistant_text"]
+    assert kinds == ["tool_call", "tool_result", "reasoning", "assistant_text", "usage_delta"]
     assert st.vendor_session == "th-9"
     assert st.usage == {"input_tokens": 10, "output_tokens": 4}
     assert st.emitted_text
@@ -761,3 +789,38 @@ def test_claude_live_usage_follows_the_stream_and_the_message_end():
         },
     }
     assert [ev for ev in translate_claude_line(tiny, quiet) if ev["kind"] == "usage_delta"] == []
+
+
+def test_codex_marks_commentary_phase_and_content_text_skips_reasoning_blocks():
+    from dodaios.agent_chat.runner_cli.claude_stream import _content_text
+
+    st = _CodexState(turn_id="t-phase")
+    commentary = translate_codex_line(
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "m1",
+                "type": "agent_message",
+                "phase": "commentary",
+                "text": "Inspecting the tests first.",
+            },
+        },
+        st,
+    )
+    final = translate_codex_line(
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "m2",
+                "type": "agent_message",
+                "phase": "final_answer",
+                "text": "All tests pass.",
+            },
+        },
+        st,
+    )
+    assert commentary[0]["payload"]["phase"] == "commentary"
+    assert "phase" not in final[0]["payload"]
+    assert _content_text([{"type": "think", "think": "Private reasoning"}]) == ""
+    mixed = [{"type": "thinking", "text": "Private"}, {"type": "text", "text": "Ok"}]
+    assert _content_text(mixed) == "Ok"

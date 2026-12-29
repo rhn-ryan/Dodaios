@@ -238,7 +238,7 @@ ROWS = [
 
 
 @pytest.fixture
-def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+def client(monkeypatch: pytest.MonkeyPatch, approved_chat_folder) -> TestClient:
     async def seats() -> list[dict]:
         return [dict(row) for row in ROWS]
 
@@ -344,7 +344,14 @@ def test_a_seat_lists_its_models_without_the_hidden_ones() -> None:
         "hidden_models": ["b"],
     }
     assert team_thread_routes._model_options(row) == [
-        {"id": "a", "label": "Model A", "efforts": ["low", "high"], "tier": "", "note": ""},
+        {
+            "id": "a",
+            "label": "Model A",
+            "efforts": ["low", "high"],
+            "default_effort": "",
+            "tier": "",
+            "note": "",
+        },
     ]
 
 

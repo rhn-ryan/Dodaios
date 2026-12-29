@@ -43,26 +43,28 @@ Living context for external agents syncing this fork (`origin` -> `rhn-ryan/Doda
 - **Sync invariants:** Preserve Freebuff in `CLI_BINARIES`, non-blocking PTY reads, unlimited fallback chain, and `execution_status`/`available` fields on `CuratedModel`.
 
 ### 3. FreeLLMApi (FLA) & NVIDIA NIM Provider Support
-- **Context:** Adds FreeLLMApi as a custom provider (routing, availability helpers, API runner wiring) and updates NVIDIA NIM's default model after upstream/vendor retirement of `nvidia/nemotron-3-super-120b-a12b`.
+- **Context:** Adds FreeLLMApi as a custom provider (routing, availability helpers, API runner wiring) and updates NVIDIA NIM's default model after upstream/vendor retirement of `nvidia/nemotron-3-super-120b-a12b`. On `sync/upstream-20261229`, upstream changed `GATEWAY_DEFAULTS["nvidia"]` in `dodaios/core/model_selection.py` to `moonshotai/kimi-k3.1-pro` while the fork kept `nvidia/nemotron-3.5-super-vl-120b-a12b` in `dodaios/plugins/brain/nvidia.py`.
 - **Key commits / PRs:** `84b4b3b2`, `a0173153`, `323e3622`, `a635fd09`
 - **Files:**
   - `dodaios/plugins/brain/freellmapi.py`
-  - `dodaios/plugins/brain/nvidia.py` (default model: `nvidia/nemotron-3.5-super-vl-120b-a12b`)
+  - `dodaios/plugins/brain/nvidia.py` (`DEFAULT_MODEL`: `nvidia/nemotron-3.5-super-vl-120b-a12b`)
+  - `dodaios/core/model_selection.py` (upstream `GATEWAY_DEFAULTS["nvidia"]`: `moonshotai/kimi-k3.1-pro`)
   - `dodaios/providers/catalog.py`
   - `dodaios/agent_chat/runner_api.py`
   - `dodaios/ui/web/frontend/src/lib/freellmapiRouting.ts`
 - **Sync invariants:** Keep `freellmapi` registered in `dodaios/providers/catalog.py` and keep NVIDIA NIM default at `nvidia/nemotron-3.5-super-vl-120b-a12b` (do not revert to retired `nemotron-3-super-120b-a12b`).
 
 ### 4. Headless Voice Pipeline, Wake Word Reliability & Activations UI i18n
-- **Context:** Restores headless voice (`headless_voice.py`) that an earlier upstream sync deleted, hardens wake-word detection against false activations (Strict mode, Vosk + `stt_match` fallback for OOV phrases like "Hey Inaya"), and fixes missing `settings_view.wake_word.activations.*` i18n keys in `WakeActivationsPanel`.
+- **Context:** Restores headless voice (`headless_voice.py`) that an earlier upstream sync deleted, previously hardened custom wake-word detection, and fixes missing `settings_view.wake_word.activations.*` i18n keys in `WakeActivationsPanel`. On `sync/upstream-20261229`, the fork adopted upstream's bundled `"Dodaios"` wake engine (`DodaiosWakeProvider` / `resolve_wake_plan()`), removed `dodaios/speech/rolling_whisper_wake.py`, adapted `dodaios/speech/headless_voice.py` to `resolve_wake_plan()`, and retained both the `settings_view.wake_word.activations.*` i18n keys and the exported `WakeActivation` interface.
 - **Key commits / PRs:** `93e9d2ff`, `74a44a9d`, `3fb63cff`, `e60c8dc1`, `78d4ecf1`, `1566f485`, `681e5e99`, `39d4eadc`, `f8a120c0` (PR #6)
 - **Files:**
-  - `dodaios/speech/headless_voice.py`, `pipeline.py`, `rolling_whisper_wake.py`, `wake_candidates.py`, `wake_phrase.py`, `wake_phrase_quality.py`
+  - `dodaios/speech/headless_voice.py`, `pipeline.py`, `wake_candidates.py`, `wake_phrase.py`, `wake_phrase_quality.py` (`rolling_whisper_wake.py` removed in `sync/upstream-20261229`)
+  - `dodaios/plugins/wake/dodaios_provider.py` (`DodaiosWakeProvider`)
   - `dodaios/audio/vad.py`
   - `dodaios/ui/web/frontend/src/views/settings/WakeActivationsPanel.tsx`, `SettingsView.tsx`, `hooks/useWakeWord.ts`
   - `dodaios/ui/web/frontend/src/i18n/locales/{en,de,es,pt,zh}.json`
-  - `tests/unit/speech/test_wake_*.py`, `test_rolling_whisper_wake_noise_gates.py`, `dodaios/ui/web/frontend/src/i18n/wake-activations-i18n-parity.test.ts`
-- **Sync invariants:** Keep `headless_voice.py` and its launcher call site; keep Vosk -> `stt_match` fallback; keep all `settings_view.wake_word.activations.*` keys across all 5 locales.
+  - `tests/unit/speech/test_wake_*.py`, `dodaios/ui/web/frontend/src/i18n/wake-activations-i18n-parity.test.ts`
+- **Sync invariants:** Keep `headless_voice.py` (using `resolve_wake_plan()`) and its launcher call site; keep the bundled `"Dodaios"` wake engine (`DodaiosWakeProvider`); keep the exported `WakeActivation` interface and all `settings_view.wake_word.activations.*` keys across all 5 locales.
 
 ### 5. Skill Usage Ledger & Personal Data Hygiene
 - **Context:** Tracks local skill usage and enforces personal-data hygiene rules for the repo.
@@ -73,11 +75,11 @@ Living context for external agents syncing this fork (`origin` -> `rhn-ryan/Doda
   - `AGENTS.md`
 
 ### 6. Live Browser-Voice Call Mode & Mute Freeze Fix
-- **Context:** Prevents live browser-voice calls (`/ws/audio`) from hanging or crashing on mic/speaker mute toggles, audio backpressure, or WebSocket teardown.
+- **Context:** Prevents live browser-voice calls (`/ws/audio`) from hanging or crashing on mic/speaker mute toggles, audio backpressure, or WebSocket teardown. On `sync/upstream-20261229`, `dodaios/realtime/session.py` (`RealtimeVoiceSession`) was removed upstream and replaced by `dodaios/live/`.
 - **Key commits / PRs:** `9b5e37d9` (PR #9)
 - **Files:**
   - `dodaios/browser_voice/route.py`, `output_control.py`
-  - `dodaios/live/native.py`, `session.py`, `subscription.py`
+  - `dodaios/live/native.py`, `session.py`, `subscription.py` (replacing removed `dodaios/realtime/session.py`)
   - `dodaios/ui/web/server_parts/websocket.py`
   - `dodaios/ui/web/frontend/src/lib/realtimeAudio.ts`, `components/home/useCallMute.ts`
 - **Sync invariants:** Keep `_SafeWebSocket` teardown guards, `_drain_and_stop_sender()` racing `audio_queue.join()` against sender failure, `socket.onclose` resolving `this.finalized` immediately, and serialized `POST /api/voice/mic-mute` toggles.

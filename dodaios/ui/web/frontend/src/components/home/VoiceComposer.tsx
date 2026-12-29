@@ -2,16 +2,22 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "re
 import { Keyboard, Loader2, Mic, Paperclip, Sparkles } from "lucide-react";
 import { ChatAttachmentStrip } from "@/components/agentchat/ChatAttachmentStrip";
 import { releaseHeldFiles, useChatAttachments } from "@/components/agentchat/useChatAttachments";
+import {
+  formatPullRequestPlainText,
+  insertTextAtSelection,
+  type PullRequestDragPayload,
+} from "@/components/agentic/threads/prMentions";
 import { useEventStore } from "@/store/events";
 import { useHomeStore } from "@/store/home";
 import { useVoiceCall } from "@/components/agentic/useVoiceCall";
 import { useVoiceReadiness } from "@/hooks/useVoiceReadiness";
 import { useVoiceEngineDisplay } from "@/hooks/useVoiceEngineDisplay";
 import { usePromptMode } from "@/hooks/usePromptMode";
-import { fetchVoiceComposerSession, submitVoiceComposer } from "@/lib/voiceApi";
+import { fetchVoiceComposerSession, submitVoiceComposer, warmVoiceCall } from "@/lib/voiceApi";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { attachFilePasteBridge } from "@/lib/editActions";
+import { WinterComposerHat } from "@/components/designs/WinterComposerHat";
 
 /** One voice bar; typing and files enter the existing call. */
 export function VoiceComposer({ hint, onExit }: { hint: string; onExit?: () => void }) {
@@ -51,11 +57,27 @@ export function VoiceComposer({ hint, onExit }: { hint: string; onExit?: () => v
     (message: string, severity: "warning" | "error") => pushToast(severity, message),
     [pushToast],
   );
+  const onDropPullRequest = useCallback(
+    (pr: PullRequestDragPayload) => {
+      const box = inputRef.current;
+      const placed = insertTextAtSelection(
+        value,
+        formatPullRequestPlainText(pr),
+        box?.selectionStart ?? null,
+        box?.selectionEnd ?? null,
+      );
+      setValue(placed.text);
+      box?.focus();
+      requestAnimationFrame(() => box?.setSelectionRange(placed.caret, placed.caret));
+    },
+    [value],
+  );
   const files = useChatAttachments(
     { sessionId: null, voiceSessionId: composerSession ?? undefined,
       cwd: "", provider: "", surface: "jarvis" },
     onAttachProblem,
     { owner: useHomeStore, key: composerSession ?? "pending-voice" },
+    onDropPullRequest,
   );
 
   useEffect(() => {
@@ -117,9 +139,10 @@ export function VoiceComposer({ hint, onExit }: { hint: string; onExit?: () => v
 
   return (
     <div className="flex flex-col gap-1.5" data-testid="voice-composer" data-active={active || undefined}>
-      <div data-tour="voice-bar"
-        className={cn("rounded-[22px] border border-border bg-card px-2.5 py-2.5 shadow-rim",
-          files.dragging && "border-primary")}>
+      <div data-tour="voice-bar" data-winter-composer="true"
+        className={cn("relative rounded-[22px] border border-border bg-card px-2.5 py-2.5 shadow-rim",
+          (files.dragging || files.prDragging) && "border-primary")}>
+        <WinterComposerHat size="sm" />
         <div className="flex items-center gap-1">
           {onExit && (
             <button type="button" onClick={() => active ? inputRef.current?.focus() : onExit()}
@@ -169,6 +192,7 @@ export function VoiceComposer({ hint, onExit }: { hint: string; onExit?: () => v
             </button>
           ) : (
             <button type="button" onClick={onCall} disabled={busy || !connected}
+              onPointerEnter={() => warmVoiceCall()} onFocus={() => warmVoiceCall()}
               aria-label={t("home.bar_start")} title={t("home.bar_start")} data-testid="voice-call-start"
               className="ml-0.5 inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-foreground px-3 text-sm font-medium text-background transition-colors hover:bg-foreground/85 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
               {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Mic className="h-4 w-4" aria-hidden />}
@@ -176,7 +200,7 @@ export function VoiceComposer({ hint, onExit }: { hint: string; onExit?: () => v
             </button>
           )}
         </div>
-        {(files.attachments.length > 0 || files.analyzing > 0) && (
+        {(files.attachments.length > 0 || files.pending.length > 0 || files.analyzing > 0) && (
           <div className="mt-2 border-t border-border pt-2"
             onClick={(event) => {
               // Passive previews return typing to this composer; controls keep their own focus.
@@ -185,8 +209,8 @@ export function VoiceComposer({ hint, onExit }: { hint: string; onExit?: () => v
                 inputRef.current?.focus({ preventScroll: true });
               }
             }}>
-            <ChatAttachmentStrip attachments={files.attachments} previews={files.previews}
-              analyzing={files.analyzing} onRemove={files.remove} look="thumbnail" />
+            <ChatAttachmentStrip attachments={files.attachments} pending={files.pending} previews={files.previews}
+              analyzing={files.analyzing} onRemove={files.remove} onRemovePending={files.removePending} look="thumbnail" />
           </div>
         )}
       </div>

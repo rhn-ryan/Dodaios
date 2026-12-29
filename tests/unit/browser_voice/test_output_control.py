@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+
 from dodaios.browser_voice.output_control import BrowserOutputControl
 from dodaios.core.bus import EventBus
 from dodaios.core.events import VoiceSpeakerMuteChanged
@@ -131,3 +133,34 @@ async def test_close_during_pending_speaker_mute_skips_stale_send():
         control.close()
     await pending
     assert len(messages) == before
+
+
+async def test_cancelled_socket_waiter_never_writes_after_clear_or_close():
+    entered, release, queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    frames = []
+
+    async def write(frame):
+        frames.append(frame["type"])
+        if frame["type"] == "transcript":
+            entered.set()
+            await release.wait()
+
+    output = BrowserOutputControl(bus=None, pipeline=None, send_json=write, send_binary=write)
+    await output.start()
+
+    async def audio():
+        queued.set()
+        await output.send_json({"type": "audio_timed"})
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(output.send_json({"type": "transcript"}))
+        await entered.wait()
+        waiting = tasks.create_task(audio())
+        await queued.wait()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        tasks.create_task(output.send_json({"type": "audio_clear"}))
+        release.set()
+    output.close()
+    assert frames == ["output_state", "transcript", "audio_clear"]

@@ -14,6 +14,10 @@ Endpoints (mounted by the WebServer in ``_build_app()``):
     GET  /api/voice/voices  → the voices the CURRENT voice path can speak with
                               (realtime provider or classic TTS) and the one
                               in use; PUT picks one.
+    GET  /api/voice/gemini/options → the choices for calls on a Google
+                              subscription (voice, interruptions, speed,
+                              thinking model, own rules); PUT saves them.
+    GET  /api/voice/gemini/models  → the thinking models the Google account lists.
 
 The click path is deliberately the SAME one the call hotkey and the chats
 "Speak in this conversation" button take — ``SpeechPipeline.request_voice_session``
@@ -30,7 +34,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from dodaios.ui.web.antigravity_voice import antigravity_voice_call
@@ -120,7 +124,7 @@ async def voice_state(request: Request) -> dict[str, Any]:
     sessions = active()
     if sessions:
         phase = getattr(sessions[0], "phase", "listening")
-        if phase not in {"speaking", "thinking", "listening"}:
+        if phase not in {"speaking", "thinking", "listening", "connecting"}:
             phase = "speaking" if sessions[0].playback_active else "listening"
         return {
             "available": True,
@@ -146,8 +150,39 @@ async def voice_state(request: Request) -> dict[str, Any]:
     }
 
 
+class VoiceCallBody(BaseModel):
+    """Optional chat binding carried on ``POST /api/voice/call`` to avoid a serial PUT."""
+
+    model_config = ConfigDict(extra="ignore")
+    bind: bool = False
+    session_id: str | None = Field(default=None, max_length=128)
+    voice_session_id: str | None = Field(default=None, max_length=128)
+
+
+def _bind_voice_chat_inline(request: Request, body: VoiceCallBody) -> None:
+    """Mirror ``PUT /api/agent-chat/voice-chat`` in-process before arming the call."""
+    try:
+        from dodaios.ui.web import agent_chat_routes as _r
+
+        svc = _r._service(request)
+        voice_session = None if body.session_id else (body.voice_session_id or "").strip() or None
+        history = None
+        if voice_session is not None:
+            history = _r._archived_voice_history(request, voice_session)
+            if history is None:
+                return
+        svc.bind_voice_chat(
+            body.session_id or None, voice_session=voice_session, voice_history=history
+        )
+    except Exception as exc:  # broad-except: call still starts even if inline binding fails
+        log.debug("Inline voice-chat binding skipped (%s)", type(exc).__name__)
+
+
 @router.post("/call")
-async def voice_call(request: Request) -> dict[str, Any]:
+async def voice_call(
+    request: Request,
+    body: VoiceCallBody | None = None,
+) -> dict[str, Any]:
     """Start a voice conversation — functionally the wake word, by click.
 
     ``armed`` is ``False`` when the pipeline refused — that is an answer, not
@@ -156,6 +191,7 @@ async def voice_call(request: Request) -> dict[str, Any]:
     stopped the start. ``reason`` is ``""`` when the call was armed.
     """
     from dodaios.core.google_access import subscription_selected
+    from dodaios.core.voice_startup import run_startup_io
     from dodaios.ui.web.surface_security import is_loopback_request
 
     if subscription_selected(_config(request)) and not is_loopback_request(request.scope):
@@ -163,6 +199,8 @@ async def voice_call(request: Request) -> dict[str, Any]:
     pipeline = _pipeline()
     if pipeline is None or not hasattr(pipeline, "start_voice_session"):
         raise HTTPException(status_code=503, detail="voice-pipeline-unavailable")
+    if body is not None and body.bind:
+        await run_startup_io(_bind_voice_chat_inline, request, body)
     reason = str(pipeline.start_voice_session() or "")
     return {"armed": not reason, "reason": reason}
 
@@ -216,8 +254,94 @@ def gemini_voice_access(request: Request) -> dict[str, Any]:
     return {"mode": access_mode(_config(request)), "installed": bool(client_path())}
 
 
+class GeminiCallOptions(BaseModel):
+    """The person's choices for calls on their Google subscription."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    voice: str = Field(default="", max_length=40)
+    interruptions: bool = False
+    speed: float = Field(default=1.0, ge=0.5, le=3.0)
+    thinking_model: str = Field(default="", max_length=120)
+    instructions: str = Field(default="", max_length=4000)
+
+
+def _gemini_options(config: Any) -> dict[str, Any]:
+    from dataclasses import asdict
+
+    from dodaios.core.google_access import (
+        FAST_THINKING_MODEL,
+        SPEED_RANGE,
+        VOICES,
+        call_options,
+    )
+
+    return {
+        "options": asdict(call_options(config)),
+        "voices": list(VOICES),
+        "speed_range": list(SPEED_RANGE),
+        "default_thinking_model": FAST_THINKING_MODEL,
+    }
+
+
+@router.get("/gemini/options")
+def gemini_voice_options(request: Request) -> dict[str, Any]:
+    """What a subscription call may be set to, and what is saved. Reads settings only."""
+    return _gemini_options(_config(request))
+
+
+@router.put("/gemini/options")
+def set_gemini_voice_options(body: GeminiCallOptions, request: Request) -> dict[str, Any]:
+    """Save the subscription call choices; the next call starts with them."""
+    from dodaios.core.google_access import clean_call_options, set_call_options
+
+    chosen = clean_call_options(
+        body.voice, body.interruptions, body.speed, body.thinking_model, body.instructions,
+    )
+    if chosen.voice != body.voice.strip() or chosen.thinking_model != body.thinking_model.strip():
+        raise HTTPException(status_code=400, detail="unknown-voice-or-model")
+    try:
+        set_call_options(chosen)
+    except (OSError, ValueError) as exc:
+        log.warning("Gemini call options not saved (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="settings-not-saved") from exc
+    google = getattr(_config(request), "google", None)
+    if google is not None:
+        google.live_voice = chosen.voice
+        google.live_interruptions = chosen.interruptions
+        google.live_speed = chosen.speed
+        google.live_thinking_model = chosen.thinking_model
+        google.live_instructions = chosen.instructions
+    try:
+        from dodaios.speech.google_call_standby import standby
+
+        standby.nudge(immediate=True)
+    except Exception as exc:  # broad-except: standby refresh is best-effort
+        log.debug("Google standby refresh after options save skipped (%s)", type(exc).__name__)
+    return _gemini_options(_config(request))
+
+
+@router.get("/gemini/models")
+async def gemini_thinking_models() -> dict[str, Any]:
+    """The thinking models the signed-in Google account lists, from its own client."""
+    from dodaios.live.google_access import client_models
+
+    return {"models": list(await client_models())}
+
+
+async def _warm_audio_route(app: Any) -> None:
+    """Load the lazy audio endpoint before the first local socket waits on it."""
+    for route in app.router.routes:
+        if getattr(route, "name", None) == "lazy:browser-voice":
+            try:
+                await route.ensure_materialized()
+            except Exception:  # broad-except: the real handshake can retry a cold route
+                log.debug("Voice route preparation failed", exc_info=True)
+            return
+
+
 @router.post("/warm")
-async def voice_warm(request: Request) -> dict[str, bool]:
+async def voice_warm(request: Request, background_tasks: BackgroundTasks) -> dict[str, bool]:
     """Warm what the next call needs; answers at once (issue #154).
 
     The composer calls this when the pointer reaches the call button. The
@@ -227,6 +351,8 @@ async def voice_warm(request: Request) -> dict[str, bool]:
     from dodaios.speech.call_warmup import call_warmer
 
     started = await call_warmer().kick(_pipeline(), _config(request))
+    if started:
+        background_tasks.add_task(_warm_audio_route, request.app)
     return {"warming": started}
 
 
@@ -259,7 +385,16 @@ def _voice_path(cfg: Any, pipeline: Any) -> tuple[str, str]:
         if not mode:
             mode = str(status.get("configured_mode") or "")
     if not mode:
-        mode = str(getattr(getattr(cfg, "voice", None), "mode", "") or "pipeline")
+        configured_mode = str(getattr(getattr(cfg, "voice", None), "mode", "") or "").strip()
+        if configured_mode:
+            mode = configured_mode
+        else:
+            realtime = getattr(getattr(cfg, "brain", None), "realtime", None)
+            mode = (
+                "realtime"
+                if str(getattr(realtime, "provider", "") or "").strip()
+                else "pipeline"
+            )
     if mode != "realtime":
         return "tts", ""
     if not provider:
@@ -310,6 +445,17 @@ def voice_voices(request: Request) -> dict[str, Any]:
             "current": current, "default": "", "applies": "next_call",
         }
     if path == "realtime":
+        from dodaios.core.google_access import VOICES, call_options, subscription_selected
+
+        if subscription_selected(cfg):
+            return {
+                "path": path,
+                "provider": provider,
+                "voices": [{"id": name, "label": name} for name in VOICES],
+                "current": call_options(cfg).voice,
+                "default": "",
+                "applies": "next_call",
+            }
         from dodaios.brain.model_catalog import REALTIME_VOICES
         from dodaios.ui.web.provider_routes import _current_realtime_selection
 
@@ -370,6 +516,42 @@ async def voice_voices_set(body: VoiceChoice, request: Request) -> dict[str, Any
             "voice": voice, "applies": "next_call",
         }
     if path == "realtime":
+        from dodaios.core.google_access import (
+            VOICES,
+            call_options,
+            set_call_options,
+            subscription_selected,
+        )
+
+        if subscription_selected(cfg):
+            if voice not in VOICES:
+                raise HTTPException(status_code=422, detail="unknown-voice")
+            from dataclasses import replace
+
+            updated = replace(call_options(cfg), voice=voice)
+            try:
+                set_call_options(updated)
+            except (OSError, ValueError) as exc:
+                log.warning("Gemini subscription voice not saved (%s)", type(exc).__name__)
+                raise HTTPException(status_code=500, detail="settings-not-saved") from exc
+            google = getattr(cfg, "google", None)
+            if google is not None:
+                google.live_voice = updated.voice
+            try:
+                from dodaios.speech.google_call_standby import standby
+
+                standby.nudge(immediate=True)
+            except Exception as exc:  # broad-except: standby refresh is best-effort
+                log.debug(
+                    "Google standby refresh after voice save skipped (%s)", type(exc).__name__
+                )
+            return {
+                "ok": True,
+                "path": path,
+                "provider": provider,
+                "voice": updated.voice,
+                "applies": "next_call",
+            }
         from dodaios.ui.web.provider_routes import RealtimeOptionsBody, set_realtime_options
 
         await set_realtime_options(provider, RealtimeOptionsBody(voice=voice), request)

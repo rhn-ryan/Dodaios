@@ -81,6 +81,24 @@ def pytest_configure(config) -> None:  # noqa: ANN001
     )
 
 
+#: pytest sets ``PYTEST_CURRENT_TEST=<test id> (teardown)``, and Windows refuses a
+#: ``name=value`` longer than 32767 characters: a test with a longer id errors there
+#: and passes everywhere else.
+_LONGEST_TEST_ID = 32_767 - len("PYTEST_CURRENT_TEST=") - len(" (teardown)")
+
+
+def pytest_collection_modifyitems(config, items) -> None:  # noqa: ANN001, ARG001
+    """Refuse, on every platform, a test id too long for Windows: give the test short
+    ``ids=`` instead of an id pytest spells out of a long parameter."""
+    long_ids = [item.nodeid for item in items if len(item.nodeid) > _LONGEST_TEST_ID]
+    if long_ids:
+        raise pytest.UsageError(
+            f"{len(long_ids)} test id(s) longer than {_LONGEST_TEST_ID} characters error "
+            "on Windows (PYTEST_CURRENT_TEST); give them short ids: "
+            + ", ".join(nodeid[:120] + "..." for nodeid in long_ids[:5])
+        )
+
+
 def _repo_data_dir_leftovers() -> list[str]:
     """What a session left in ``<repo>/data`` when it started without one.
 
@@ -462,6 +480,10 @@ def _agentic_ide_history_in_tmp(tmp_path_factory, monkeypatch):  # noqa: ANN001
     monkeypatch.setattr(prompt_history, "_store_dir", lambda: root / "prompt_history")
     monkeypatch.setattr(pane_sessions, "_state_dir", lambda: root / "pane_sessions")
     monkeypatch.setattr(recents, "_temp_roots", list)
+    # Saves the registry staged but had not written yet belong to the test
+    # that made them; left queued they would be written into the next one.
+    with resume_store._PENDING_LOCK:
+        resume_store._PENDING.clear()
     yield root
 
 
@@ -573,6 +595,24 @@ def _macos_shell_registration_in_tmp(tmp_path_factory, monkeypatch):  # noqa: AN
     # bundle is (re)built; a suite that does so must not skew a real launch's decision.
     monkeypatch.setattr(mab, "_rebuild_marker_path", lambda: agents / "macos-bundle-rebuild.json")
     yield agents
+
+
+@pytest.fixture(autouse=True)
+def _github_names_offline(monkeypatch):  # noqa: ANN001
+    """Keep the GitHub rename lookup off the network.
+
+    A folder's repository label is the name GitHub gives it today
+    (``github_link.current_repository``), which asks GitHub once per repository.
+    Every suite that connects a folder with a GitHub remote would reach out
+    (and read the developer's real ``gh`` login). Here GitHub knows nothing, so
+    each name stays as written; ``test_github_current_name`` puts the real
+    lookup back on a mock transport.
+    """
+    from dodaios.agentic_ide import github_link
+
+    monkeypatch.setattr(github_link, "_lookup_current_name", lambda _repo: None)
+    monkeypatch.setattr(github_link, "_current_names", {})
+    yield
 
 
 @pytest.fixture(autouse=True)

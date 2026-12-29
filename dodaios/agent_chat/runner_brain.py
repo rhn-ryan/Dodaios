@@ -46,6 +46,7 @@ from dodaios.agent_chat.tool_catalog import ToolChoice
 from dodaios.agent_chat.tools import summarize_call
 from dodaios.brain.loop_control import PHASE_ACT, LoopControl
 from dodaios.brain.turn_override import TurnOverride
+from dodaios.core.model_selection import GATEWAY_DEFAULTS
 from dodaios.core.protocols import BrainMessage, ReasoningEffort, Tool, current_chat_turn
 from dodaios.i18n import is_known_language, is_supported_locale
 
@@ -537,6 +538,19 @@ class _StepMirror:
 # ------------------------------------------------------------------- turn
 
 
+async def _resolve_session_model(session: AgentChatSession, brain: Any) -> AgentChatSession:
+    if not callable(getattr(brain, "generate", None)):
+        raise ValueError("Dodaios' brain is still starting up. Give it a moment and send again.")
+    if (session.model or "").strip() or session.provider not in GATEWAY_DEFAULTS:
+        return session
+    from dodaios.brain.gateway_models import gateway_model
+
+    model = await gateway_model(getattr(brain, "_config", None), session.provider)
+    if not model:
+        raise ValueError("Choose a model for this provider before sending a message.")
+    return replace(session, model=model)
+
+
 async def run_brain_turn(
     handle: TurnHandle,
     text: str,
@@ -570,12 +584,12 @@ async def run_brain_turn(
         )
 
     brain = brain_manager()
-    if brain is None or not callable(getattr(brain, "generate", None)):
-        await finish(
-            "error", {}, "Dodaios' brain is still starting up. Give it a moment and send again."
-        )
+    try:
+        session = await _resolve_session_model(session, brain)
+    except ValueError as exc:
+        log.info("Skipped chat turn for %s: %s", session.provider, exc)
+        await finish("error", {}, str(exc))
         return
-
     cwd = Path(session.cwd or Path.home())
     stance = handle.stance or "ask"
     kit_tools, system_extra = await kit_payload(session, brain)
@@ -650,6 +664,11 @@ async def run_brain_turn(
         except ValueError as exc:
             await finish("error", {}, str(exc))
             return
+    from dodaios.agent_chat.draft_cards import DRAFT_PROTOCOL
+
+    system_extra = "\n\n".join(
+        filter(None, (system_extra, DRAFT_PROTOCOL, handle.progress_guide))
+    )
     override = build_override(
         session,
         brain,
@@ -724,12 +743,15 @@ async def run_brain_turn(
         await emit("assistant_text", {"turn_id": turn_id, "message_id": message_id, "text": said})
         message_id = uuid.uuid4().hex
 
+    from dodaios.agent_chat.network_resume import brain_network_retry
+
+    retry_model = brain_network_retry(handle)
     override = replace(
         override,
         loop_control=(
-            replace(override.loop_control, on_phase=close_block)
+            replace(override.loop_control, on_phase=close_block, retry_model=retry_model)
             if override.loop_control is not None
-            else LoopControl(on_phase=close_block)
+            else LoopControl(on_phase=close_block, retry_model=retry_model)
         ),
     )
 
@@ -901,6 +923,7 @@ async def _generate(
     pending_before = set(getattr(brain, "_ide_background_tasks", ()))
     # The task inherits the credential override through its context copy, so
     # the scoped brain instance resolves the Agents-tab key on first use.
+    memory_watch = None
     with override_provider_secrets(overrides):
         lead_thread = session.surface == "jarvis" and _is_lead(session.session_id)
         if session.surface == "society" or lead_thread:
@@ -964,6 +987,8 @@ async def _generate(
                             },
                         )
                     )
+        # Opened here, before the task, so the task's context copy carries it.
+        memory_watch = _brain_memory_watch(session, handle)
         task: asyncio.Task[str] = asyncio.create_task(
             brain.generate(text, **kwargs), name=f"agent-chat-brain-{handle.turn_id[:8]}"
         )
@@ -994,6 +1019,27 @@ async def _generate(
         raise asyncio.CancelledError
     finally:
         waiter.cancel()
+        _close_memory_watch(memory_watch)
+        from dodaios.agent_chat.memories_used import drain_memories_used
+
+        await drain_memories_used()
+
+
+def _brain_memory_watch(session: Any, handle: Any) -> Any:
+    """Listen for this turn's prompt, except a society turn, which does not recall."""
+    if session.surface == "society":
+        return None
+    from dodaios.agent_chat.memories_used import open_memory_watch
+
+    return open_memory_watch("brain", handle.emit, handle.turn_id)
+
+
+def _close_memory_watch(token: Any) -> None:
+    if token is None:
+        return
+    from dodaios.agent_chat.memories_used import close_memory_watch
+
+    close_memory_watch(token)
 
 
 def _is_lead(session_id: str) -> bool:

@@ -23,6 +23,7 @@ import {
 import { useEventStore, type VoiceState } from "@/store/events";
 import { useHomeStore } from "@/store/home";
 import { setReloadHold } from "@/lib/reloadHold";
+import { discardHandoff, registerHandoffOwner } from "@/lib/voiceHandoff";
 import { registerRealtimeAudioPreparation } from "@/lib/realtimeAudioPreparation";
 import { cn } from "@/lib/utils";
 import {
@@ -176,7 +177,9 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
   // repaint a five-segment meter.
   const levelRef = useRef(0);
   const clientRef = useRef<RealtimeAudioClient | null>(null);
-  const events = useEventStore((store) => store.events);
+  const lastBrowserVoiceEvent = useEventStore((store) =>
+    store.events.length === 0 ? null : store.lastBrowserVoiceEvent,
+  );
   const solo = useEventStore((store) => store.solo);
   const embedded = hasEmbeddedDesktopBridge();
   // The desktop's main window owns the media; its tool windows never do. An
@@ -218,6 +221,12 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
       return registerRealtimeAudioPreparation();
     }
   }, [visible, realtimeAvailable, supportIssue, wakeOwner, controlOnly]);
+
+  useEffect(() => {
+    if (embedded && wakeOwner && browserAudio && realtimeAvailable && !supportIssue && state !== "connecting" && state !== "connected") {
+      return registerHandoffOwner(requiresWebRtcOffer);
+    }
+  }, [embedded, wakeOwner, browserAudio, realtimeAvailable, supportIssue, requiresWebRtcOffer, state]);
 
   const supportMessage = useCallback(
     (issue: BrowserRealtimeSupportIssue) =>
@@ -294,6 +303,7 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
     };
     let client: RealtimeAudioClient;
     let connected = false;
+    let recovering = false;
     const isCurrent = () =>
       connectionGenerationRef.current === generation && clientRef.current === client;
     const acknowledgeStartupFailure = () => {
@@ -305,11 +315,10 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
     };
     client = new RealtimeAudioClient(
       {
-        onTranscript: (text, isFinal, role) => {
+        // Live captions arrive via the event bus. Decline the socket mirror
+        // so sending a second copy cannot delay the first playback packet.
+        onTranscript: callBrowserAudio ? undefined : (text, isFinal, role) => {
           if (!isCurrent()) return;
-          // Live adapters project all speaker snapshots onto the shared bus.
-          // Keeping a second local caption would overwrite the conversation.
-          if (callBrowserAudio) return;
           if (role === "user") setTranscription(text, isFinal);
           if (role === "user" && isFinal) setVoice("thinking");
         },
@@ -349,16 +358,17 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
             (typeof payload.error === "string" ? payload.error.trim() : "") ||
               (typeof payload.reason === "string" ? payload.reason.trim() : ""),
           );
+          if (recovering && ["audio_clear", "tts_cancel", "turn_complete", "tts_end", "listening"].includes(status)) return;
           if (status === "audio_ready") {
+            recovering = false;
             connected = true;
             initialNativeStartPending.current = false;
-            setState("connected");
             const provider =
               typeof payload.provider === "string" ? payload.provider : "";
-            if (provider) setEffectiveProvider(provider);
+            setEffectiveProvider(provider);
             setState("connected");
             setNotice("");
-            setVoice("listening");
+            setVoice("listening", { provider, model: typeof payload.model === "string" ? payload.model : "" });
           } else if (status === "provider_fallback") {
             // The call just moved to a DIFFERENT provider family — which can
             // mean different billing. Saying nothing here is an AP-22
@@ -408,6 +418,7 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
             // Release the microphone and return to idle.
             void stop();
           } else if (status === "reconnecting") {
+            recovering = true;
             setState("connecting");
             setVoice("connecting");
           } else if (status === "thinking") {
@@ -557,9 +568,7 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
 
   useEffect(() => {
     if (!browserAudio || !wakeOwner) return;
-    // EventStore prepends events. Reversing picked the oldest request and
-    // swallowed every subsequent start/stop until it aged out of the store.
-    const event = events.find(e => e.name === "BrowserVoiceRequested");
+    const event = lastBrowserVoiceEvent;
     if (!event || event.id === handledRequest.current || Date.now() - event.ts > 45_000) return;
     const action = (event.payload as { action?: string })?.action;
     const requestId = startupRequestId(event.payload);
@@ -622,9 +631,10 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
       // call. Legacy backends retain their existing uncorrelated stop behavior.
       if (requestId && requestId !== nativeRequestRef.current && requestId !== pendingStart.current?.requestId) return;
       pendingStart.current = null;
+      discardHandoff();
       void stop();
     }
-  }, [events, browserAudio, wakeOwner, canStartInBackground, realtimeAvailable, start, stop, state, setVoice, t]);
+  }, [lastBrowserVoiceEvent, browserAudio, wakeOwner, canStartInBackground, realtimeAvailable, start, stop, state, setVoice, t]);
 
   useEffect(() => {
     // This surface owns BOTH directions while it is live: it holds the
@@ -636,7 +646,7 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
   }, [state, callSurface]);
 
   useEffect(() => {
-    if (!callSurface) void stop();
+    if (!callSurface && clientRef.current) void stop();
   }, [stop, callSurface]);
 
   // This document owns the call: an automatic reload (a rebuilt bundle) would
@@ -659,7 +669,10 @@ export function BrowserRealtimeControl({ controlOnly = false }: { controlOnly?: 
       clientRef.current = null;
       setBrowserVoiceInputOwnership(false);
       setBrowserVoiceOutputOwnership(false);
-      if (client) void client.disconnect();
+      if (client) {
+        useEventStore.getState().setVoice("idle");
+        void client.disconnect();
+      }
     },
     [],
   );

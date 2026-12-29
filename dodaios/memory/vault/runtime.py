@@ -25,8 +25,10 @@ VAULT_FILENAME = "vault.db"
 
 _HEADER = (
     "## What you know about the user (long-term memory)\n"
-    "Use it when it helps; never recite it. Search it with memory-search for "
-    "anything not listed here."
+    "Follow stored preferences and standing instructions consistently across "
+    "conversations unless the user explicitly overrides or revokes them; use "
+    "other facts when helpful and never recite them unprompted. Search with "
+    "memory-search for anything not listed here."
 )
 
 _active: MemoryVault | None = None
@@ -66,11 +68,17 @@ def open_from_config(config: Any) -> MemoryVault | None:
     return vault
 
 
+def _bump_locked() -> None:
+    global _generation
+    _generation += 1
+    _cache.clear()
+
+
 def set_active(vault: MemoryVault | None) -> None:
     global _active
     with _lock:
         old, _active = _active, vault
-        changed()
+        _bump_locked()
     if old is not None and old is not vault:
         try:
             old.close()
@@ -84,9 +92,8 @@ def active() -> MemoryVault | None:
 
 def changed() -> None:
     """Drop the cached prompt block; called after every write."""
-    global _generation
-    _generation += 1
-    _cache.clear()
+    with _lock:
+        _bump_locked()
 
 
 def budget_chars(*, compact: bool = False) -> int:
@@ -102,32 +109,40 @@ def prompt_block(*, compact: bool = False, vault: MemoryVault | None = None) -> 
     the cache: the cache belongs to live turns.
     """
     replay = vault is not None or overlay.replaying()
-    vault = vault or _active
-    if vault is None:
-        return ""
-    if not replay:
-        cached = _cache.get(compact)
-        if cached is not None and cached[0] == _generation:
-            return cached[1]
+    with _lock:
+        target = vault or _active
+        if target is None:
+            return ""
+        gen = _generation
+        if not replay:
+            cached = _cache.get(compact)
+            if cached is not None and cached[0] == gen:
+                return cached[1]
     try:
-        body = vault.profile_block(max_chars=_budgets["compact" if compact else "full"])
+        body = target.profile_block(max_chars=_budgets["compact" if compact else "full"])
     except Exception:  # broad-except: a vault fault never breaks a prompt build
         log.warning("memory vault: could not build the prompt block", exc_info=True)
         return ""
     block = f"{_HEADER}\n{body}" if body else ""
     if not replay:
-        _cache[compact] = (_generation, block)
+        with _lock:
+            if _generation == gen and _active is target:
+                _cache[compact] = (gen, block)
     return block
 
 
 # Words that hint at a kind, in the shipped input languages.
 _WORDS = {
     "procedural": (
-        "always never don't stop immer nie niemals siempre nunca"  # i18n-allow
+        "always never don't stop avoid reply answer format "
+        "immer nie niemals künftig zukünftig antworte vermeide duze sieze "  # i18n-allow
+        "siempre nunca"  # i18n-allow
     ),
     "preference": (
-        "like love hate prefer favorite favourite "
-        "mag liebe hasse lieber bevorzuge prefiero gusta"  # i18n-allow
+        "like love hate prefer prefers preferred favorite favourite concise brief detailed "
+        "emojis smalltalk "
+        "mag liebe hasse lieber bevorzuge bevorzugt kurz ausführlich direkt "  # i18n-allow
+        "prefiero gusta"  # i18n-allow
     ),
     "relationship": (
         "wife husband partner girlfriend boyfriend mother father mom dad sister brother "
@@ -332,12 +347,15 @@ def remember_explicitly(
     source: str = "remember tool",
     kind: str | None = None,
     anchor: dict[str, Any] | None = None,
+    replaces_id: str | None = None,
 ) -> WriteResult:
     """Save an explicit "remember that ..." in the user's own words.
 
     ``anchor`` says where it was said (``session_id``, ``turn_id``,
     ``message_seq``); without one, the chat turn running right now is used,
-    so the memory links back to the message. Raises ``LookupError`` while no
+    so the memory links back to the message. When ``replaces_id`` names a
+    current memory, it is superseded in place so history stays intact and
+    conflicting preferences do not accumulate. Raises ``LookupError`` while no
     vault runs.
     """
     vault = _active
@@ -345,13 +363,28 @@ def remember_explicitly(
         raise LookupError("the memory vault is not running")
     where = dict(anchor) if anchor else _running_turn_anchor()
     where.pop("user", None)
-    result = vault.remember(
-        content,
-        kind or guess_kind(content),
-        origin="user",
-        source={**where, "via": source, "evidence": evidence[:500]},
-    )
-    if result.action == "added":
+    src = {**where, "via": source, "evidence": evidence[:500]}
+    resolved_kind = kind or guess_kind(content)
+    target_id = (replaces_id or "").strip()
+    result: WriteResult | None = None
+    if target_id:
+        existing = vault.get(target_id)
+        if existing is not None and existing.is_current(vault.now()):
+            result = vault.supersede(
+                target_id,
+                content,
+                kind=kind or None,
+                origin="user",
+                source=src,
+            )
+    if result is None:
+        result = vault.remember(
+            content,
+            resolved_kind,
+            origin="user",
+            source=src,
+        )
+    if result.action in ("added", "superseded") or result.pinned_changed:
         changed()
     return result
 
@@ -462,7 +495,10 @@ def agent_block(*, max_chars: int = AGENT_BLOCK_MAX_CHARS) -> str:
     except Exception:  # broad-except: the agents work on without the user's preferences
         log.debug("memory vault: agent block unavailable", exc_info=True)
         return ""
-    memories.sort(key=lambda m: (not m.pinned, m.kind != "procedural", m.recorded_at))
+    memories.sort(
+        key=lambda m: (m.pinned, m.kind == "procedural", m.recorded_at),
+        reverse=True,
+    )
     header = (
         "## How the user wants things done\n"
         "From the user's own memory, read-only; follow it unless the task says otherwise."
