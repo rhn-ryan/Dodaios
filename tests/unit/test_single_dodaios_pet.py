@@ -1,4 +1,4 @@
-"""Unit tests for fixed 'Dodaios' assistant name and single official Dodaios pet."""
+"""Unit tests for wake-word-derived assistant name and single official Dodaios pet."""
 from __future__ import annotations
 
 import io
@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from dodaios.brain.assistant_name import (
-    FIXED_ASSISTANT_NAME,
+    DEFAULT_ASSISTANT_NAME,
     agent_brand,
     agent_brand_from_name,
     resolve_assistant_name,
@@ -95,26 +95,35 @@ def pets_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace
 
 
 # ---------------------------------------------------------------------------
-# Fixed assistant name
+# Wake-word-derived assistant name with default fallback
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "cfg",
+    ("cfg", "expected"),
     [
-        None,
-        SimpleNamespace(),
-        SimpleNamespace(trigger=SimpleNamespace(wake_word=SimpleNamespace(phrase="Hey Jarvis"))),
-        SimpleNamespace(trigger=SimpleNamespace(wake_word=SimpleNamespace(phrase="Hey Athena"))),
-        SimpleNamespace(persona=SimpleNamespace(name="Friday")),
+        (None, DEFAULT_ASSISTANT_NAME),
+        (SimpleNamespace(), DEFAULT_ASSISTANT_NAME),
+        (
+            SimpleNamespace(
+                trigger=SimpleNamespace(wake_word=SimpleNamespace(phrase="Hey Jarvis"))
+            ),
+            "Jarvis",
+        ),
+        (
+            SimpleNamespace(
+                trigger=SimpleNamespace(wake_word=SimpleNamespace(phrase="Hey Athena"))
+            ),
+            "Athena",
+        ),
+        (SimpleNamespace(persona=SimpleNamespace(name="Friday")), DEFAULT_ASSISTANT_NAME),
     ],
 )
-def test_assistant_name_is_always_dodaios(cfg: Any) -> None:
-    assert FIXED_ASSISTANT_NAME == "Dodaios"
-    assert resolve_assistant_name(cfg) == "Dodaios"
-    assert agent_brand(cfg) == "Dodaios-Agent"
-    assert agent_brand_from_name("Anything") == "Dodaios-Agent"
-    assert agent_brand_from_name("") == "Dodaios-Agent"
+def test_assistant_name_follows_wake_phrase_with_default_fallback(cfg: Any, expected: str) -> None:
+    assert resolve_assistant_name(cfg) == expected
+    assert agent_brand(cfg) == f"{expected}-Agent"
+    assert agent_brand_from_name("Athena") == "Athena-Agent"
+    assert agent_brand_from_name("") == f"{DEFAULT_ASSISTANT_NAME}-Agent"
 
 
 # ---------------------------------------------------------------------------
