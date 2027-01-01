@@ -308,6 +308,58 @@ _SYNTH_CALLBACK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_int, c.c_void_p)
 _NULL_SYNTH_CALLBACK = _SYNTH_CALLBACK()
 
 
+INAYA_TARGETS = ("Hey Inaya", "Inaya", "Hey I na ya", "Hey Naya")
+INAYA_CLOSE = (
+    "maya",
+    "nina",
+    "anna",
+    "hannah",
+    "anaya",
+    "tanya",
+    "sonia",
+    "nokia",
+    "india",
+    "aya",
+    "hey maya",
+    "hey anna",
+    "hey hannah",
+    "hey nina",
+    "hi maya",
+    "i know ya",
+    "in area",
+    "a higher",
+    "hi there",
+    "hey guys",
+    "hey jarvis",
+    "hey siri",
+    "hey google",
+    "hey alexa",
+    "good morning",
+    "open terminal",
+    "mute mic",
+    "turn up",
+    "in a year",
+    "banana",
+)
+INAYA_TEST_CLOSE = (
+    "amaya",
+    "soraya",
+    "mireya",
+    "hey tanya",
+    "hey sonia",
+    "in my ear",
+    "i am here",
+    "no way",
+    "okay now",
+    "hi anna",
+    "hey there",
+    "right now",
+    "my idea",
+    "a layer",
+    "in iron",
+)
+
+
 @contextmanager
 def _espeak_data_dir(raw_path: str) -> Iterator[str]:
     """Keep the path passed to espeak_Initialize under eSpeak NG's 160-byte buffer."""
@@ -365,7 +417,7 @@ def _configure_espeak_api(synth: Any) -> None:
     synth.espeak_Terminate.restype = c.c_int
 
 
-def render(out: Path, split: str) -> None:
+def render(out: Path, split: str, preset: str = "dodaios") -> None:
     synth = espeakng_loader.load_library()
     _configure_espeak_api(synth)
     with _espeak_data_dir(espeakng_loader.get_data_path()) as data_path:
@@ -384,9 +436,16 @@ def render(out: Path, split: str) -> None:
 
             synth.espeak_SetSynthCallback(capture)
             variants = {"train": TRAIN, "dev": DEV, "test": TEST}[split]
-            prompts = (
-                (TARGETS, TEST_CLOSE, TEST_OTHER) if split == "test" else (TARGETS, CLOSE, OTHER)
-            )
+            if preset == "inaya":
+                prompts = (
+                    (INAYA_TARGETS, INAYA_TEST_CLOSE, TEST_OTHER)
+                    if split == "test"
+                    else (INAYA_TARGETS, INAYA_CLOSE, OTHER)
+                )
+            else:
+                prompts = (
+                    (TARGETS, TEST_CLOSE, TEST_OTHER) if split == "test" else (TARGETS, CLOSE, OTHER)
+                )
             target_repeats = 12 if split == "train" else 8
             rng = np.random.default_rng(132)
             clips = {}
@@ -423,5 +482,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("split", choices=["train", "dev", "test"])
     parser.add_argument("output", type=Path)
+    parser.add_argument("--preset", choices=["dodaios", "inaya"], default="dodaios")
     args = parser.parse_args()
-    render(args.output, args.split)
+    render(args.output, args.split, preset=args.preset)

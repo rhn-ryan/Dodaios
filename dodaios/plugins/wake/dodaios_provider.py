@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import AsyncIterator, Callable
 from copy import copy
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -127,12 +128,16 @@ def _has_voicing(pcm: np.ndarray, floor: int = 16) -> bool:
 class Detector:
     """One second of audio, evaluated every 60 ms with two-hit confirmation."""
 
-    def __init__(self, threshold: float = PRODUCTION_WAKE_THRESHOLD) -> None:
+    def __init__(
+        self,
+        threshold: float = PRODUCTION_WAKE_THRESHOLD,
+        model_path: str | Path | None = None,
+    ) -> None:
         self.reference: PlaybackReference | None = None
         self.output_active: Callable[[], bool] | None = None
         self.guard_unmonitored_output = False
         self.threshold = threshold
-        data = read_wake_model()
+        data = Path(model_path).read_bytes() if model_path else read_wake_model()
         with np.load(io.BytesIO(data), allow_pickle=False) as archive:
             self.params = [(archive[f"w{i}"], archive[f"b{i}"]) for i in range(4)]
         self.reset()
@@ -208,12 +213,18 @@ class DodaiosWakeProvider:
         activation_threshold: float = PRODUCTION_WAKE_THRESHOLD,
         cooldown_s: float = 2.0,
         compare_output: bool = False,
+        model_path: str | Path | None = None,
+        keyword: str | None = None,
     ) -> None:
         self._compare_output = compare_output and sys.platform in ("win32", "linux")
         self._guard_unmonitored_output = compare_output and sys.platform == "darwin"
         self._echo_windows = 0
         self._threshold = activation_threshold
         self._cooldown_s = cooldown_s
+        self._model_path = str(model_path) if model_path else None
+        if keyword:
+            self.supported_keywords = (keyword,)
+            self._keywords = (keyword,)
         self._model: Detector | None = None
         self._scores: asyncio.Queue[float | None] = asyncio.Queue(maxsize=1)
         self._last_trigger = -float("inf")
@@ -222,7 +233,7 @@ class DodaiosWakeProvider:
 
     async def start(self) -> None:
         if self._model is None:
-            self._model = await asyncio.to_thread(Detector, self._threshold)
+            self._model = await asyncio.to_thread(Detector, self._threshold, self._model_path)
 
     async def stop(self) -> None:
         self._model = None

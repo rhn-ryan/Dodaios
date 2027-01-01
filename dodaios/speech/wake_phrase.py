@@ -373,7 +373,7 @@ def resolve_wake_plan(
 
     # 0. Bundled "dodaios" detector when selected explicitly, or in "auto" mode
     # when the phrase is the bundled word and no custom ONNX model is set.
-    if engine_pref == "dodaios" or (
+    if (engine_pref == "dodaios" and not custom_path) or (
         engine_pref == "auto"
         and not custom_path
         and phrase.lower() == DEFAULT_WAKE_PHRASE.lower()
@@ -423,6 +423,23 @@ def resolve_wake_plan(
             custom_missing = True
             log.warning("Custom wake ONNX not found: %s", custom_path)
             # fall through — try STT match, else degrade.
+        elif custom_path.lower().endswith(".npz") and (
+            engine_pref == "dodaios" or custom_model_matches_phrase(custom_path, phrase)
+        ):
+            return WakeWordPlan(
+                phrase=phrase,
+                engine="dodaios",
+                oww_model_path=custom_path,
+                oww_keyword=canonical,
+                threshold=threshold,
+                matcher=matcher,
+                needs_local_whisper=False,
+                degraded=False,
+                message=f"Custom NPZ wake model: {custom_path}",
+                message_code="custom_onnx",
+                message_params={"path": str(custom_path)},
+                verify_prefix=False,
+            )
         elif engine_pref == "custom_onnx" or custom_model_matches_phrase(
             custom_path, phrase
         ):

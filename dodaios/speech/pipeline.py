@@ -1365,8 +1365,16 @@ class SpeechPipeline(
         # trigger re-arms with the new Call/Hangup/Talk combos — a keybind change
         # takes effect WITHOUT an app restart (mirrors the wake live-reload).
         self._hotkey_reload_event = asyncio.Event()
+        _custom_npz = (
+            self._wake_plan.oww_model_path
+            if self._wake_plan.engine == "dodaios"
+            and str(self._wake_plan.oww_model_path or "").lower().endswith(".npz")
+            else None
+        )
         self._wake = wake if wake is not None else DodaiosWakeProvider(
-            compare_output=bool(getattr(getattr(config, "audio", None), "echo_cancellation", True))
+            compare_output=bool(getattr(getattr(config, "audio", None), "echo_cancellation", True)),
+            model_path=_custom_npz,
+            keyword=self._wake_plan.phrase if _custom_npz else None,
         )
         self._base_brain: BrainCallback = brain_callback or _echo_brain
         self._brain: BrainCallback = self._base_brain
