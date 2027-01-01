@@ -284,7 +284,7 @@ class DodaiosWakeProvider:
                     if score >= self._threshold and now - self._last_trigger >= self._cooldown_s:
                         self._last_trigger = now
                         self._triggers += 1
-                        yield DEFAULT_WAKE_PHRASE
+                        yield self.supported_keywords[0]
         finally:
             if model.reference:
                 model.reference.close()

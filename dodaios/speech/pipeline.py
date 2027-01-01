@@ -79,6 +79,7 @@ from dodaios.core.turn_language import (
     normalize_language_tag,
     resolve_output_language,
 )
+from dodaios.core.wake_constants import PRODUCTION_WAKE_THRESHOLD
 from dodaios.i18n import catalog as i18n_catalog
 from dodaios.plugins.stt.fwhisper import FasterWhisperProvider
 from dodaios.plugins.tts.gemini_flash_tts import GeminiFlashTTS
@@ -1372,6 +1373,9 @@ class SpeechPipeline(
             else None
         )
         self._wake = wake if wake is not None else DodaiosWakeProvider(
+            activation_threshold=(
+                float(self._wake_plan.threshold) if _custom_npz else PRODUCTION_WAKE_THRESHOLD
+            ),
             compare_output=bool(getattr(getattr(config, "audio", None), "echo_cancellation", True)),
             model_path=_custom_npz,
             keyword=self._wake_plan.phrase if _custom_npz else None,
