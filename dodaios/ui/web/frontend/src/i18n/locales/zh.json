@@ -3873,7 +3873,8 @@
         "no_phrase": "尚未设置唤醒词。",
         "not_in_vocab": "“{phrase}”不在 {language} 模型的词汇表中。",
         "model_ready": "唤醒模型已就绪。",
-        "model_download_failed": "暂时无法下载唤醒模型，系统会自动重试。在此之前唤醒词使用备用方式。"
+        "model_download_failed": "暂时无法下载唤醒模型，系统会自动重试。在此之前唤醒词使用备用方式。",
+        "stt_match_vosk_oov": "{language} 的 Vosk 模型已安装，但“{phrase}”不在其词表中——改为使用本地 Whisper 转写匹配。请使用自定义 .onnx 唤醒模型或选择 Vosk 词表内的短语以获得可靠检测。"
       },
       "hint": {
         "connect_mic": "请连接或启用麦克风。",

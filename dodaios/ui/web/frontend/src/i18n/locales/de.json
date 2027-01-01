@@ -3873,7 +3873,8 @@
         "no_phrase": "Kein Wake-Word festgelegt.",
         "not_in_vocab": "„{phrase}“ ist nicht im Wortschatz des Modells für {language}.",
         "model_ready": "Wake-Modell bereit.",
-        "model_download_failed": "Das Wake-Modell konnte gerade nicht heruntergeladen werden; es wird automatisch erneut versucht. Bis dahin nutzt das Wake-Word den Ausweichpfad."
+        "model_download_failed": "Das Wake-Modell konnte gerade nicht heruntergeladen werden; es wird automatisch erneut versucht. Bis dahin nutzt das Wake-Word den Ausweichpfad.",
+        "stt_match_vosk_oov": "Das Vosk-Modell für {language} ist bereits installiert, aber „{phrase}“ fehlt im Vokabular — stattdessen wird der lokale Whisper-Transkriptabgleich genutzt. Für eine zuverlässige Erkennung nutze ein eigenes .onnx-Wake-Modell oder eine Phrase aus dem Vosk-Vokabular."
       },
       "hint": {
         "connect_mic": "Schließe ein Mikrofon an oder aktiviere es.",

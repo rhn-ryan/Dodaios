@@ -3873,7 +3873,8 @@
         "no_phrase": "No wake word set.",
         "not_in_vocab": "'{phrase}' is not in the {language} model's vocabulary.",
         "model_ready": "Wake model ready.",
-        "model_download_failed": "Could not download the wake model right now; it will retry automatically. The wake word uses the fallback path until then."
+        "model_download_failed": "Could not download the wake model right now; it will retry automatically. The wake word uses the fallback path until then.",
+        "stt_match_vosk_oov": "The Vosk model for {language} is already installed, but '{phrase}' is not in its vocabulary — using local-Whisper transcript match instead. Add a custom .onnx wake model or pick a phrase in Vosk's vocabulary for reliable detection."
       },
       "hint": {
         "connect_mic": "Connect/enable a mic.",

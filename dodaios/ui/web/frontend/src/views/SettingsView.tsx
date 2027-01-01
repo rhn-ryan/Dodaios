@@ -575,7 +575,7 @@ function WakeWordPanel() {
                 </p>
               )}
 
-              {result.degraded && (
+              {result.degraded && result.message_code !== "stt_match_vosk_oov" && (
                 <div className="mt-stack">
                   {wakeModelDownload.state === "idle" && (
                     <Button size="sm" onClick={() => void onDownloadWakeModel()}>

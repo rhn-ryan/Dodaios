@@ -3873,7 +3873,8 @@
         "no_phrase": "Não há nenhuma palavra de ativação definida.",
         "not_in_vocab": "«{phrase}» não está no vocabulário do modelo de {language}.",
         "model_ready": "Modelo de ativação pronto.",
-        "model_download_failed": "Não foi possível transferir o modelo de ativação agora; vai ser tentado de novo automaticamente. Até lá, a palavra de ativação usa a via alternativa."
+        "model_download_failed": "Não foi possível transferir o modelo de ativação agora; vai ser tentado de novo automaticamente. Até lá, a palavra de ativação usa a via alternativa.",
+        "stt_match_vosk_oov": "O modelo Vosk para {language} já está instalado, mas «{phrase}» não está no seu vocabulário — a usar a correspondência de transcrição do Whisper local. Usa um modelo .onnx personalizado ou uma frase do vocabulário Vosk para maior fiabilidade."
       },
       "hint": {
         "connect_mic": "Liga ou ativa um microfone.",

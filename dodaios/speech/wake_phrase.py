@@ -485,6 +485,7 @@ def resolve_wake_plan(
     lang_norm = (language or "auto").strip().lower().split("-")[0]
     lang_is_concrete = bool(lang_norm) and lang_norm != "auto"
     vosk_model = None
+    _oov_in_auto = False
     if phrase and engine_pref in ("auto", "vosk_kws"):
         if vosk_available is None:
             import importlib.util as _ilu
@@ -586,6 +587,27 @@ def resolve_wake_plan(
             )
             message_code = "custom_onnx_other_phrase"
             message_params = {"model_file": Path(custom_path).name, "phrase": phrase}
+        elif _oov_in_auto:
+            # The Vosk model IS already installed, but this phrase is outside
+            # its lexicon. Do NOT tell the user to download Vosk again — that
+            # creates an endless 'Download wake model' loop.
+            degraded = True
+            _lang = language or "the configured language"
+            message = (
+                f"The Vosk model for {_lang} is already installed, but '{phrase}' "
+                "is not in its vocabulary — using local-Whisper transcript match "
+                "instead. Add a custom .onnx wake model or pick a phrase in "
+                "Vosk's vocabulary for reliable detection."
+            )
+            message_code = "stt_match_vosk_oov"
+            message_params = {"phrase": phrase, "language": str(_lang)}
+            log.warning(
+                "Wake word '%s' is out-of-vocabulary for the installed Vosk "
+                "model (%s) — using stt_match instead of prompting to "
+                "re-download Vosk.",
+                phrase,
+                _lang,
+            )
         else:
             # A custom word served ONLY by the transcribe-and-match path is
             # UNRELIABLE for hard proper nouns (AP-27): the base model garbles
@@ -666,6 +688,7 @@ WAKE_PLAN_MESSAGE_CODES: tuple[str, ...] = (
     "vosk_kws",
     "custom_onnx_missing",
     "custom_onnx_other_phrase",
+    "stt_match_vosk_oov",
     "stt_match_unreliable",
     "stt_match_unreliable_any_language",
     "needs_local_model",
