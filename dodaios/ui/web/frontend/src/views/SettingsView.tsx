@@ -23,6 +23,7 @@ import {
   type WakeWordSaveResult,
 } from "@/hooks/useWakeWord";
 import { WakeActivationsPanel } from "@/views/settings/WakeActivationsPanel";
+import { WakeTrainerPanel } from "@/views/settings/WakeTrainerPanel";
 import { deriveAssistantName } from "@/lib/deriveAssistantName";
 import { backendMessage } from "@/lib/backendMessage";
 import { WAKE_ENGINES, WAKE_ENGINE_I18N_KEY } from "@/constants/wakeEngines";
@@ -650,6 +651,7 @@ function WakeWordPanel() {
             onEnableStrictMode={() => void onEnableStrictMode()}
             strictEnabling={enablingStrict}
           />
+          <WakeTrainerPanel />
         </div>
       </SettingsCard>
     </SettingsSection>

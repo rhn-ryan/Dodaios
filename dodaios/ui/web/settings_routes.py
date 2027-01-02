@@ -1483,6 +1483,86 @@ def set_wake_strict_mode(body: WakeStrictModeBody, request: Request) -> dict[str
     }
 
 
+class WakeTrainerRecordBody(BaseModel):
+    kind: Literal["pos", "neg"] = "pos"
+    seconds: float = 2.0
+
+
+class WakeTrainerStartBody(BaseModel):
+    epochs: int = 12
+    threshold: float = 0.80
+
+
+class WakeTrainerPromoteBody(BaseModel):
+    candidate_path: str
+
+
+class WakeTrainerCleanupBody(BaseModel):
+    scope: Literal["temp", "old_backups", "synth_cache", "neg_clips"]
+
+
+@router.get("/wake-word/trainer/status")
+async def get_wake_trainer_status() -> dict[str, object]:
+    from dodaios.speech.wake_trainer import get_wake_trainer
+
+    return await asyncio.to_thread(get_wake_trainer().get_status)
+
+
+@router.post("/wake-word/trainer/record")
+async def record_wake_trainer_sample(body: WakeTrainerRecordBody) -> dict[str, object]:
+    from dodaios.speech.wake_trainer import get_wake_trainer
+
+    try:
+        return await asyncio.to_thread(
+            get_wake_trainer().record_sample, body.kind, body.seconds
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.delete("/wake-word/trainer/last-pos")
+async def undo_wake_trainer_last_pos() -> dict[str, object]:
+    from dodaios.speech.wake_trainer import get_wake_trainer
+
+    return await asyncio.to_thread(get_wake_trainer().undo_last_pos)
+
+
+@router.post("/wake-word/trainer/train")
+async def start_wake_trainer_job(body: WakeTrainerStartBody) -> dict[str, object]:
+    from dodaios.speech.wake_trainer import get_wake_trainer
+
+    try:
+        return await asyncio.to_thread(
+            get_wake_trainer().start_finetune, body.epochs, body.threshold
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/wake-word/trainer/promote")
+async def promote_wake_trainer_model(body: WakeTrainerPromoteBody) -> dict[str, object]:
+    from dodaios.speech.wake_trainer import get_wake_trainer
+
+    try:
+        return await asyncio.to_thread(get_wake_trainer().promote, body.candidate_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/wake-word/trainer/cleanup")
+async def cleanup_wake_trainer_storage(body: WakeTrainerCleanupBody) -> dict[str, object]:
+    from dodaios.speech.wake_trainer import get_wake_trainer
+
+    try:
+        return await asyncio.to_thread(get_wake_trainer().cleanup, body.scope)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 class WakeActivationFeedbackBody(BaseModel):
     verdict: Literal["me", "not_me"] = Field(
         ..., description="Whether this activation was the person (me) or not."
