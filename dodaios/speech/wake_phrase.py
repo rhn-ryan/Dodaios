@@ -431,7 +431,7 @@ def resolve_wake_plan(
                 engine="dodaios",
                 oww_model_path=custom_path,
                 oww_keyword=canonical,
-                threshold=0.70,
+                threshold=0.80,
                 matcher=matcher,
                 needs_local_whisper=False,
                 degraded=False,
